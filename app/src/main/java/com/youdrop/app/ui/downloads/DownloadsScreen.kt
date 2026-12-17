@@ -551,7 +551,14 @@ fun DownloadCard(
     val statusDisplayText = when {
         task.status == TaskStatus.MERGING -> "Merging audio and video..."
         task.status == TaskStatus.PAUSED -> "Paused"
-        task.status == TaskStatus.FAILED -> "Download interrupted • Tap retry"
+        task.status == TaskStatus.FAILED -> {
+            val reason = task.errorMessage
+                ?.lineSequence()
+                ?.map { it.trim().replace(Regex("^ERROR:\\s*", RegexOption.IGNORE_CASE), "").trim() }
+                ?.lastOrNull { it.isNotBlank() && !it.startsWith("WARNING:", ignoreCase = true) }
+                ?.takeIf { !it.equals("Download failed", ignoreCase = true) }
+            if (reason != null) "Failed: ${reason.take(140)}" else "Download interrupted • Tap retry"
+        }
         isConnecting -> {
             val totalSuffix = if (totalStr.isNotEmpty()) " • $totalStr" else ""
             // Surface the engine's real stage ("Preparing...", "Connecting...") instead of flipping

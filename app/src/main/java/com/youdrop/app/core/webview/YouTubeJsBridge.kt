@@ -38,9 +38,14 @@ class YouTubeJsBridge(
     }
 
     @JavascriptInterface
-    fun onSessionTokens(poToken: String?, visitorData: String?) {
-        Timber.d("YouTubeJsBridge: onSessionTokens received (poToken=%b, visitorData=%b)", !poToken.isNullOrBlank(), !visitorData.isNullOrBlank())
-        WebViewSessionManager.updateSessionTokens(poToken, visitorData)
+    fun onSessionTokens(poToken: String?, visitorData: String?, clientName: String?) {
+        Timber.d(
+            "YouTubeJsBridge: onSessionTokens received (poToken=%b, visitorData=%b, client=%s)",
+            !poToken.isNullOrBlank(),
+            !visitorData.isNullOrBlank(),
+            clientName ?: "unknown"
+        )
+        WebViewSessionManager.updateSessionTokens(poToken, visitorData, clientName)
     }
 
     /**

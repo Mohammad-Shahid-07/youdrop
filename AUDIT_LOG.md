@@ -2771,3 +2771,61 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - [x] Pre-API-29 `MediaMuxer` unsupported codecs bypass cleanly to FFmpeg with explicit `-f` format and preserved `LD_LIBRARY_PATH`; AVIF `Accept` header gated to API 31+; `MainActivity` edge-to-edge bar contrast synced with dark/light app theme.
 - [x] `:app:compileDebugKotlin`, `:app:lintAnalyzeDebug --offline`, `:app:assembleRelease` (`lintVitalRelease`), `aapt` manifest check, and `apksigner` signature checks passed.
 - [ ] On-device or emulator Android 9 (API 28) runtime smoke test (permission prompt, public download export, FFmpeg muxing, `FileProvider` open/play, dark/light edge-to-edge bars) and `:app:lintDebug` / `:app:testDebugUnitTest` execution (`RZCW415JDCZ` disconnected before installation).
+
+---
+
+## Audit Entry - December 17, 2026: YouTube Downloads Routed Through yt-dlp in Both Engine Modes
+
+- **Date/Time**: 2026-12-17T12:27:53+05:30
+- **Scope**: Fix YouTube downloads failing in both selectable engines (**Fast** and **Compatibility**) with `Download interrupted • Tap retry` by routing YouTube exclusively through yt-dlp with its current OTA-updated defaults, removing stale hardcoded player-client/player-skip args, correcting WebView PO Token handling, and surfacing the real failure reason.
+
+### 1. Root Cause
+
+- `youtubedl-android 0.18.1` bundles `yt-dlp 2025.11.12`, and the app OTA-updates it to nightly (verified on `2026.12.12` / `2026.12.14`). On 2026 yt-dlp, the app's hardcoded Stage 1 args (`youtube:player_client=ios,tv;player_skip=webpage,configs`) and Stage 2 args (`youtube:player_client=tv,mweb,web;player_skip=webpage,configs`) fail with `ERROR: [youtube] ...: No player URL available` because `player_skip=configs` removes the player JS URL that yt-dlp 2026 now requires (`player_ytcfg` is empty).
+- Native Stage 0 pre-flight and downloaders (`FastDirectDownloader` / legacy NewPipe `DirectJvmStreamDownloader`) depended on stale VisionOS/InnerTube/direct stream URLs that YouTube rejects (HTTP 403), causing the generic interrupted status.
+- The WebView JS captured `serviceIntegrityDimensions.poToken` without the originating `context.client.clientName`, and `WebViewSessionManager.getExtractorArgs()` blindly emitted it as `po_token=mweb.gvs+<token>`. A PO Token is only valid for the client/context that minted it.
+- `runDownloadSession` added an explicit `--js-runtimes quickjs:<libqjs.so>` even though the `youtubedl-android` wrapper always injects that option (plus `--ffmpeg-location`).
+- `DownloadsScreen` rendered only `Download interrupted • Tap retry` for failed tasks, hiding `task.errorMessage`.
+
+### 2. Timestamp & Target Files/Components
+
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`** — YouTube now skips the native direct engines entirely; removed the pre-flight InnerTube re-resolution path, dead `selectReResolvedVideo` / `selectReResolvedAudio` helpers, and the 6s pre-flight timeout constant; removed duplicate `--js-runtimes` option and `qjsPath` plumbing; Stage 1 runs yt-dlp defaults with no extractor args; Stage 2 runs yt-dlp defaults with WebView cookies, User-Agent, `visitor_data`, and client-scoped PO Token plus a rebuilt safe format selector; concurrency is mode-based for both stages (`-N 8` Fast, `-N 1` Compatibility, with Aria2c gated to `concurrency > 1`).
+- **`app/src/main/java/com/youdrop/app/core/webview/WebViewSessionManager.kt`** — Added `poTokenClient` to `SessionTokens` and `currentPoTokenClient` state; `updateSessionTokens(poToken, visitorData, clientName)` validates/normalizes the client name (maps `tvhtml5` → `tv`, ignores a PO Token with no client); `getExtractorArgs()` now emits `po_token=<client>.player+<token>` only when both token and client are known, and always preserves `visitor_data`.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsBridge.kt`** — `onSessionTokens` accepts a third `clientName` argument and forwards it to `WebViewSessionManager.updateSessionTokens`.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`** — `extractTokensFromPayload` now extracts `payload.context.client.clientName` alongside `serviceIntegrityDimensions.poToken` and `context.client.visitorData`, and passes it through the bridge.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`** — Failed `DownloadCard` status now shows `Failed: <concise reason>` from `task.errorMessage` (with `ERROR:` prefix stripped, `WARNING:` lines ignored, fallback to `Download interrupted • Tap retry` when no real message exists).
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEnginePreferences.kt`** — Updated documentation to describe Fast (`-N 8`) vs Compatibility (`-N 1`) yt-dlp strategies and the authenticated fallback.
+- **`app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`** — Updated Fast/Compatibility labels and footer to describe yt-dlp concurrency and the automatic public → signed-in fallback instead of legacy native extractors.
+
+### 3. Architecture & State Flow
+
+- **YouTube download path (both modes)**:
+  1. `executeDownload` detects YouTube (`youtube.com`, `youtu.be`, `youtube-nocookie.com`) and sets `nativeAttempts = emptyList()`, so no InnerTube pre-flight, `FastDirectDownloader`, or `DirectJvmStreamDownloader` attempt runs for YouTube.
+  2. **Stage 1 (public)** calls `runDownloadSession` with `extractorArgs = null`, `useCookies = false`, `userAgent = null`, the task's stored format selector, and `concurrency = 8` (Fast) or `1` (Compatibility). yt-dlp selects its own current default clients and downloads webpage/configs for JS challenge solving using the wrapper-provided QuickJS runtime.
+  3. **Stage 2 (authenticated fallback)** runs if Stage 1 fails: cookies exported from `CookieManager` to a Netscape file, `NetworkConstants.activeUserAgent`, `WebViewSessionManager.getExtractorArgs()` (visitorData plus client-scoped player PO Token when available), a rebuilt `FormatSelectorBuilder` selector, and the same mode concurrency. Pausing during Stage 2 resumes Stage 2 directly via the `.youdrop-active-engine` marker (`ytdlp2`).
+- **Non-YouTube path**: Stage 0 native `FastDirectDownloader` remains only for non-YouTube direct-URL tasks (legacy `DirectJvmStreamDownloader` is now effectively unreachable because it requires YouTube while YouTube skips native attempts); then yt-dlp Stage 1 → Stage 2 as above.
+- **Resume & progress**: `.youdrop-active-engine` markers (`ytdlp1`/`ytdlp2`), `--continue`, `.part` preservation, and progress/merger parsing are unchanged.
+
+### 4. Verification
+
+- **Host yt-dlp 2026.12.12 checks (pre-change investigation)**:
+  - `youtube:player_client=ios,tv;player_skip=webpage,configs` and `youtube:player_client=tv,mweb,web;player_skip=webpage,configs` → `ERROR: [youtube] dQw4w9WgXcQ: No player URL available`.
+  - Same client lists without `player_skip` resolve format 18 only; yt-dlp defaults resolve the broad format list.
+  - Default clients + app H.264/AAC selector (`bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/...`) selected `136+140`, downloaded and merged a 29,969,206-byte MP4 on host.
+- **Static & Release Build Verification Executed (post-edit)**:
+  - `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain` → `BUILD SUCCESSFUL` (73 tasks; only pre-existing deprecation warning at `YouTubeBrowserScreen.kt:386`).
+  - `git diff --check` clean.
+- **Not Verified**:
+  - No Android device/emulator connected (`adb devices` empty), so live on-device Stage 1 / Stage 2 download, PO Token capture from WebView, and failed-card error display remain to be smoke-tested on device.
+
+### 5. Supervisor Review Checklist
+
+- [x] YouTube downloads skip InnerTube pre-flight and both native downloaders in Fast and Compatibility modes.
+- [x] No hardcoded `player_client` or `player_skip=webpage,configs` extractor args remain in the codebase.
+- [x] Fast uses `-N 8`; Compatibility uses single-connection `-N 1` across both yt-dlp stages (Aria2c disabled when concurrency is 1).
+- [x] Duplicate app-side `--js-runtimes quickjs:...` removed; wrapper-injected QuickJS/FFmpeg options remain intact.
+- [x] PO Token is only emitted as `po_token=<client>.player+<token>` when the originating `clientName` was captured; `visitor_data` and cookies are preserved; no `mweb.gvs` mislabeling remains.
+- [x] Failed download cards surface a concise real error from `task.errorMessage`; `QueueDrawerModal` remains consistent.
+- [x] `DownloadEnginePreferences`, `SettingsScreen`, and `DownloadEngineExecutor` docs/UI describe yt-dlp Fast vs Compatibility behavior.
+- [x] `:app:compileDebugKotlin`, `:app:lintAnalyzeDebug`, and `:app:assembleRelease` (`lintVitalRelease`) passed.
+- [ ] On-device smoke test of Fast and Compatibility YouTube downloads, authenticated fallback, and failure message display.

@@ -450,11 +450,11 @@ fun SettingsScreen(
                     listOf(
                         DownloadEngineMode.FAST to (
                             "Fast" to
-                                "Parallel segmented downloads. Recommended for almost every video."
+                                "yt-dlp with 8 parallel fragments. Recommended for almost every video."
                             ),
                         DownloadEngineMode.COMPATIBILITY to (
                             "Compatibility" to
-                                "Older extractor with a slower transfer. Use it only when the Fast engine cannot finish a video."
+                                "Single-connection yt-dlp. Slower, but more reliable on restrictive networks or if Fast fails."
                             )
                     ).forEach { (mode, labels) ->
                         val selected = engineMode == mode
@@ -537,7 +537,7 @@ fun SettingsScreen(
                     }
 
                     Text(
-                        text = "If the selected engine fails, the other engine runs automatically, then yt-dlp. You can switch this at any time; running downloads keep their engine.",
+                        text = "Both options use yt-dlp with its current defaults. If the public attempt fails, YouDrop retries automatically with your signed-in session and a safe fallback format. You can switch at any time; running downloads keep their mode.",
                         fontSize = 10.sp,
                         color = currentTheme.textMuted
                     )

@@ -171,17 +171,23 @@ object YouTubeJsScripts {
         try {
             var poToken = null;
             var visitorData = null;
+            var clientName = null;
 
             if (payload.serviceIntegrityDimensions && payload.serviceIntegrityDimensions.poToken) {
                 poToken = payload.serviceIntegrityDimensions.poToken;
             }
-            if (payload.context && payload.context.client && payload.context.client.visitorData) {
-                visitorData = payload.context.client.visitorData;
+            if (payload.context && payload.context.client) {
+                if (payload.context.client.visitorData) {
+                    visitorData = payload.context.client.visitorData;
+                }
+                if (payload.context.client.clientName) {
+                    clientName = payload.context.client.clientName;
+                }
             }
 
             if (poToken || visitorData) {
                 if (window.YouDropBridge && window.YouDropBridge.onSessionTokens) {
-                    window.YouDropBridge.onSessionTokens(poToken || '', visitorData || '');
+                    window.YouDropBridge.onSessionTokens(poToken || '', visitorData || '', clientName || '');
                 }
             }
         } catch (e) {

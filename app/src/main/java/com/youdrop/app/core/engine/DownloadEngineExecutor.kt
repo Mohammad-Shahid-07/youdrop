@@ -3,11 +3,8 @@ package com.youdrop.app.core.engine
 import android.content.Context
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
-import com.youdrop.app.core.extractor.AudioQualityOption
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.extractor.FormatSelectorBuilder
-import com.youdrop.app.core.extractor.InnerTubeFastClient
-import com.youdrop.app.core.extractor.VideoQualityOption
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.network.NetworkConstants
 import com.youdrop.app.core.storage.MediaStoreExporter
@@ -20,7 +17,6 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.abs
 
 data class ProgressUpdate(
     val progress: Float,
@@ -36,19 +32,23 @@ data class ProgressUpdate(
 )
 
 /**
- * 2026 High-Performance Native yt-dlp Execution Engine (Seal / YTDLnis Architecture):
+ * 2026 yt-dlp Execution Engine (Seal / YTDLnis Architecture):
  *
- * Stage 1 (Fast Public Mobile Client): Native android,ios client (-N 8 concurrent fragments, --throttled-rate 100K,
- * socket timeout 8s, persistent base.js cache). Starts in ~1.5s without JS decipher cold-start.
+ * YouTube downloads are routed exclusively through the bundled + OTA-updated yt-dlp binary.
+ * Native direct-stream downloaders (legacy VisionOS/NewPipe URL extraction) are never used for
+ * YouTube because YouTube rejects those stale clients/URLs with HTTP 403. yt-dlp picks its own
+ * up-to-date default clients and downloads the webpage/configs needed for player challenge solving.
  *
- * Stage 2 (Authenticated Fallback): Cookies + PO Token + QuickJS runtime for bot-locked, private, or age-restricted videos.
+ * Stage 1 (Public): yt-dlp with 2026 defaults and the wrapper-provided QuickJS runtime
+ * (--js-runtimes quickjs:<libqjs.so>). Fast mode uses -N 8 concurrent fragments; Compatibility
+ * mode uses a single connection.
+ *
+ * Stage 2 (Authenticated Fallback): Cookies + visitorData + client-scoped PO Token captured from
+ * the live WebView session for private, age-restricted, or bot-checked videos.
  *
  * External Downloader: Turbo-accelerated Aria2c multi-connection downloading when enabled.
  */
 object DownloadEngineExecutor {
-
-    /** Upper bound for the pre-flight player fetch; every engine can extract on its own after it. */
-    private const val PREFLIGHT_RESOLVE_TIMEOUT_MS = 6_000L
 
     /**
      * The engine that last owned [task].id's sandbox. Pausing during a merge used to lose this
@@ -95,10 +95,10 @@ object DownloadEngineExecutor {
             onProgress(ProgressUpdate(startP, if (startP > 0f) "Resuming..." else "Connecting...", -1L, TaskStatus.DOWNLOADING, activeConnections = 0))
 
             val targetHeight = task.targetHeight ?: 1080
-            val qjsFile = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
-            val hasQjs = qjsFile.exists()
             val cleanUrl = DualEngineMetadataResolver.sanitizeMediaUrl(task.url)
-            val isYouTube = cleanUrl.contains("youtube.com") || cleanUrl.contains("youtu.be")
+            val isYouTube = cleanUrl.contains("youtube.com") ||
+                cleanUrl.contains("youtu.be") ||
+                cleanUrl.contains("youtube-nocookie.com")
 
             // Audio-only formats such as MP3/FLAC require a real transcode, which only yt-dlp
             // can perform. Never let a native engine substitute a raw M4A/Opus stream for them.
@@ -113,83 +113,29 @@ object DownloadEngineExecutor {
                     !task.videoCodecPreference.equals("VP9", ignoreCase = true))
 
             // =================================================================
-            // STAGE 0: Native direct engines — selected engine first, then fallback
+            // STAGE 0: Native direct engines (non-YouTube only)
+            //
+            // YouTube downloads never enter this stage. The legacy VisionOS/NewPipe/direct
+            // stream extractors produce URLs that YouTube now rejects (HTTP 403), so YouTube
+            // always runs yt-dlp with its own current defaults instead.
             // =================================================================
-            var directVideo = task.directVideoUrl ?: task.resolvedVideoStreamUrl
-            var directAudio = if (task.isDirectMuxed) null else (task.directAudioUrl ?: task.resolvedAudioStreamUrl)
+            val directVideo = task.directVideoUrl ?: task.resolvedVideoStreamUrl
+            val directAudio = if (task.isDirectMuxed) null else (task.directAudioUrl ?: task.resolvedAudioStreamUrl)
 
-            val isVideoNeeded = !task.isAudioOnly
-            val isAudioNeeded = task.isAudioOnly || (!task.isDirectMuxed && directVideo != null)
-
-            val isVideoValid = !isVideoNeeded || FastDirectDownloader.isStreamUrlValid(directVideo)
-            val isAudioValid = !isAudioNeeded || FastDirectDownloader.isStreamUrlValid(directAudio)
-            val needsReResolution = isYouTube && nativeAudioCompatible && (!isVideoValid || !isAudioValid)
-
-            // Read the resume marker before the pre-flight: a yt-dlp resume never uses native
-            // stream URLs, so it should not pay for a player fetch it will not consume.
+            // Read the resume marker: a yt-dlp resume never uses native stream URLs.
             val resumeEngine = readActiveEngine(workDir) ?: inferResumeEngine(workDir)
             val resumeWithYtDlp = resumeEngine == RESUME_ENGINE_YTDLP_FAST ||
                 resumeEngine == RESUME_ENGINE_YTDLP_AUTH
 
-            // If direct URLs are missing or expired, re-resolve while honoring the user's
-            // video codec and exact audio-track choices.
-            if (needsReResolution && !resumeWithYtDlp) {
-                val vid = DualEngineMetadataResolver.extractVideoId(cleanUrl)
-                if (vid != null) {
-                    // Pre-flight resolution must never hold the transfer hostage: both native engines
-                    // and yt-dlp can extract on their own, so a slow player fetch is abandoned.
-                    onProgress(
-                        ProgressUpdate(0f, "Preparing...", -1L, TaskStatus.DOWNLOADING, activeConnections = 0)
-                    )
-                    val resolveStarted = System.currentTimeMillis()
-                    try {
-                        val payload = com.youdrop.app.core.webview.DownloadTriggerPayload(
-                            url = "https://www.youtube.com/watch?v=$vid",
-                            itemType = "VIDEO",
-                            title = task.title,
-                            inlinePlayerJson = null
-                        )
-                        val resolved = kotlinx.coroutines.withTimeoutOrNull(PREFLIGHT_RESOLVE_TIMEOUT_MS) {
-                            DualEngineMetadataResolver.resolve(payload)
-                        }
-                        Timber.i(
-                            "DownloadEngine: pre-flight resolve %s in %d ms",
-                            if (resolved == null) "timed out" else "finished",
-                            System.currentTimeMillis() - resolveStarted
-                        )
-                        if (resolved != null) {
-                            val matchedVideo = selectReResolvedVideo(
-                                resolved.videoOptions,
-                                targetHeight,
-                                task.videoCodecPreference
-                            )
-                            val matchedAudio = selectReResolvedAudio(resolved.audioOptions, task, matchedVideo)
-
-                            directVideo = matchedVideo?.directStreamUrl
-                            directAudio = if (matchedVideo?.isMuxed == true) null
-                                else (matchedAudio?.directStreamUrl ?: matchedVideo?.matchedAudioStreamUrl)
-                            Timber.i(
-                                "DownloadEngine: Re-resolved direct streams for %s (video=%b %s, audio=%b %s)",
-                                vid,
-                                directVideo != null,
-                                matchedVideo?.vcodec,
-                                directAudio != null,
-                                matchedAudio?.audioTrackName ?: matchedAudio?.extension
-                            )
-                        }
-                    } catch (e: Exception) {
-                        Timber.w(e, "DownloadEngine: Direct stream re-resolution failed for %s", vid)
-                    }
-                }
-            }
-
             val engineMode = DownloadEnginePreferences.getMode(context)
             val fastFirst = engineMode == DownloadEngineMode.FAST
+            val downloadConcurrency = if (fastFirst) 8 else 1
             Timber.i(
-                "DownloadEngine: Primary engine = %s, resume marker = %s for task %s",
+                "DownloadEngine: Mode = %s, resume marker = %s for task %s (youtube=%b)",
                 engineMode.name,
                 resumeEngine ?: "none",
-                task.id
+                task.id,
+                isYouTube
             )
 
             // Fast parallel segmented engine.
@@ -297,6 +243,11 @@ object DownloadEngineExecutor {
             }
 
             val nativeAttempts: List<Pair<String, suspend () -> File?>> = when {
+                // YouTube downloads always go straight to yt-dlp.
+                isYouTube -> {
+                    Timber.i("DownloadEngine: YouTube URL; skipping native engines for task %s", task.id)
+                    emptyList()
+                }
                 // The task was mid-transfer inside yt-dlp. Native engines cannot reuse yt-dlp's
                 // per-format files, so running one now would restart the transfer from zero and
                 // can even overwrite the streams that are waiting to be merged.
@@ -354,25 +305,31 @@ object DownloadEngineExecutor {
             cleanSandboxForRetry(workDir)
 
             // =================================================================
-            // STAGE 1: Fast Public Mobile Client Path (starts in 2–4s fallback)
-            // Uses ios,tv with player_skip=webpage,configs + QuickJS immediately
+            // STAGE 1: Public yt-dlp defaults
+            // No hardcoded player_client / player_skip overrides: yt-dlp chooses its own current
+            // clients and downloads the webpage/configs needed to solve player challenges.
+            // Fast mode uses -N 8 concurrent fragments; Compatibility uses one connection.
             // =================================================================
             // A task paused inside Stage 2 must not re-run Stage 1: its partial format files
             // belong to Stage 2's selector, and Stage 1 would download a different set first.
             if (resumeEngine != RESUME_ENGINE_YTDLP_AUTH) {
                 try {
-                    Timber.i("DownloadEngine [Stage 1]: Fast Mobile Client yt-dlp (ios,tv) for task %s", task.id)
+                    Timber.i(
+                        "DownloadEngine [Stage 1]: yt-dlp defaults (%s, -N %d) for task %s",
+                        engineMode.name,
+                        downloadConcurrency,
+                        task.id
+                    )
                     markActiveEngine(workDir, RESUME_ENGINE_YTDLP_FAST)
                     return@withContext runDownloadSession(
                         context = context,
                         workDir = workDir,
                         task = task,
-                        concurrency = 8,
+                        concurrency = downloadConcurrency,
                         useCookies = false,
                         userAgent = null,
-                        extractorArgs = if (isYouTube) "youtube:player_client=ios,tv;player_skip=webpage,configs" else null,
+                        extractorArgs = null,
                         formatSelector = task.formatSelector,
-                        qjsPath = if (hasQjs) qjsFile.absolutePath else null,
                         onProgress = onProgress
                     )
                 } catch (e: Exception) {
@@ -396,11 +353,11 @@ object DownloadEngineExecutor {
 
             // =================================================================
             // STAGE 2: Authenticated Cookie Fallback (Age-restricted / Private / Bot-locked)
-            // Uses tv,mweb,web + player_skip=webpage,configs + cookies + poToken + QuickJS
+            // Uses yt-dlp defaults + live WebView cookies + visitorData + client-scoped PO Token
+            // (never a mismatched hardcoded client) + a safe format selector.
             // =================================================================
             cleanSandboxForRetry(workDir)
-            val poArgs = WebViewSessionManager.getExtractorArgs()?.removePrefix("youtube:")?.let { ";$it" } ?: ""
-            val authExtractorArgs = if (isYouTube) "youtube:player_client=tv,mweb,web;player_skip=webpage,configs$poArgs" else null
+            val authExtractorArgs = if (isYouTube) WebViewSessionManager.getExtractorArgs() else null
             val safeFormat = if (task.isAudioOnly) {
                 FormatSelectorBuilder.buildAudioSelector(task.outputExt)
             } else {
@@ -412,19 +369,21 @@ object DownloadEngineExecutor {
                     task.mergeAudioBitrateKbps
                 )
             }
-
-            Timber.i("DownloadEngine [Stage 2]: Authenticated fallback (tv,mweb,web) for task %s", task.id)
+            Timber.i(
+                "DownloadEngine [Stage 2]: Authenticated fallback (yt-dlp defaults, cookies, -N %d) for task %s",
+                downloadConcurrency,
+                task.id
+            )
             markActiveEngine(workDir, RESUME_ENGINE_YTDLP_AUTH)
             return@withContext runDownloadSession(
                 context = context,
                 workDir = workDir,
                 task = task,
-                concurrency = 4,
+                concurrency = downloadConcurrency,
                 useCookies = true,
                 userAgent = NetworkConstants.activeUserAgent,
                 extractorArgs = authExtractorArgs,
                 formatSelector = safeFormat,
-                qjsPath = if (hasQjs) qjsFile.absolutePath else null,
                 onProgress = onProgress
             )
 
@@ -453,7 +412,6 @@ object DownloadEngineExecutor {
         userAgent: String?,
         extractorArgs: String?,
         formatSelector: String,
-        qjsPath: String? = null,
         onProgress: suspend (ProgressUpdate) -> Unit
     ): File {
         val cleanUrl = com.youdrop.app.core.extractor.DualEngineMetadataResolver.sanitizeMediaUrl(task.url)
@@ -486,10 +444,8 @@ object DownloadEngineExecutor {
                 )
             )
 
-            // QuickJS Explicit Path
-            if (!qjsPath.isNullOrBlank()) {
-                addOption("--js-runtimes", "quickjs:$qjsPath")
-            }
+            // QuickJS runtime is injected by youtubedl-android itself
+            // (--js-runtimes quickjs:<nativeLibraryDir>/libqjs.so); do not duplicate it here.
 
             // User-Agent (only passed if explicitly specified)
             if (!userAgent.isNullOrBlank()) {
@@ -509,8 +465,10 @@ object DownloadEngineExecutor {
                 addOption("--extractor-args", extractorArgs)
             }
 
-            // Downloader & Concurrency (Aria2c turbo or native concurrent fragments)
-            if (task.useAria2c) {
+            // Downloader & Concurrency (Aria2c turbo or native concurrent fragments).
+            // Compatibility mode (concurrency == 1) stays single-connection even if Aria2c
+            // was enabled earlier on the task.
+            if (task.useAria2c && concurrency > 1) {
                 val aria2cFile = File(context.applicationInfo.nativeLibraryDir, "libaria2c.so")
                 if (aria2cFile.exists()) {
                     addOption("--downloader", "aria2c")
@@ -733,107 +691,6 @@ object DownloadEngineExecutor {
 
         Timber.i("Download task %s produced media file: %s (%d bytes)", task.id, finalFile.name, finalFile.length())
         return finalFile
-    }
-
-    /**
-     * Re-resolves a video stream while respecting the user's codec preference. Prefers an exact
-     * height match, then the highest available height at or below the requested one.
-     */
-    private fun selectReResolvedVideo(
-        options: List<VideoQualityOption>,
-        targetHeight: Int,
-        codecPreference: String?
-    ): VideoQualityOption? {
-        if (options.isEmpty()) return null
-        val exact = options.filter { it.height == targetHeight }
-        val atOrBelow = options.filter { it.height <= targetHeight }
-        val normalizedCodec = codecPreference?.takeIf { it.isNotBlank() && !it.equals("Auto", true) }
-
-        fun matchingCodec(pool: List<VideoQualityOption>): VideoQualityOption? =
-            normalizedCodec?.let { codec -> pool.firstOrNull { it.vcodec.equals(codec, true) } }
-
-        return matchingCodec(exact)
-            ?: exact.firstOrNull { it.vcodec.equals("H.264", true) }
-            ?: exact.firstOrNull()
-            ?: matchingCodec(atOrBelow)
-            ?: atOrBelow.firstOrNull()
-            ?: options.firstOrNull()
-    }
-
-    /**
-     * Re-resolves the muxed audio stream using the exact track chosen in the picker, falling back
-     * to the default/original track and a container compatible with the video output.
-     */
-    private fun selectReResolvedAudio(
-        options: List<AudioQualityOption>,
-        task: DownloadTaskEntity,
-        matchedVideo: VideoQualityOption?
-    ): AudioQualityOption? {
-        if (options.isEmpty()) return null
-
-        if (task.isAudioOnly) {
-            val extension = task.outputExt.lowercase()
-            val bitrate = task.mergeAudioBitrateKbps
-            val bitrateMatches: (AudioQualityOption) -> Boolean = { option ->
-                bitrate == null || abs(option.bitrateKbps - bitrate) <= 16
-            }
-            return options.firstOrNull { it.extension.equals(extension, true) && it.isOriginalOrDefault && bitrateMatches(it) }
-                ?: options.firstOrNull { it.extension.equals(extension, true) && bitrateMatches(it) }
-                ?: options.firstOrNull { it.extension.equals(extension, true) && it.isOriginalOrDefault }
-                ?: options.firstOrNull { it.extension.equals(extension, true) }
-                ?: options.firstOrNull { it.isOriginalOrDefault }
-                ?: options.first()
-        }
-
-        val preferredExtension = task.mergeAudioExtension
-            ?.lowercase()
-            ?.takeIf { it == "m4a" || it == "opus" }
-            ?: if (matchedVideo?.vcodec?.equals("VP9", ignoreCase = true) == true) {
-                "opus"
-            } else if ((matchedVideo?.container ?: "mp4").equals("mp4", true)) {
-                "m4a"
-            } else {
-                "opus"
-            }
-        val compatible = options.filter { it.extension.equals(preferredExtension, true) }
-        val pool = compatible.ifEmpty { options }
-
-        val trackId = task.mergeAudioTrackId
-        val trackName = task.mergeAudioTrackName
-        val language = task.mergeAudioLanguage
-        val bitrate = task.mergeAudioBitrateKbps
-        // Player-response and NewPipe bitrates for the same stream can differ by a few kbps.
-        val bitrateMatches: (AudioQualityOption) -> Boolean = { option ->
-            bitrate == null || abs(option.bitrateKbps - bitrate) <= 16
-        }
-        val matchesRequestedTrack: (AudioQualityOption) -> Boolean = { option ->
-            (!trackId.isNullOrBlank() && option.audioTrackId == trackId) ||
-                (!trackName.isNullOrBlank() && option.audioTrackName?.equals(trackName, true) == true) ||
-                (!language.isNullOrBlank() && option.audioLanguage
-                    ?.substringBefore('-')
-                    ?.equals(language.substringBefore('-'), true) == true)
-        }
-        val hasTrackRequest = !trackId.isNullOrBlank() || !trackName.isNullOrBlank() || !language.isNullOrBlank()
-        if (hasTrackRequest) {
-            pool.filter { matchesRequestedTrack(it) && bitrateMatches(it) }
-                .firstOrNull { it.isOriginalOrDefault }
-                ?.let { return it }
-            pool.filter { matchesRequestedTrack(it) && bitrateMatches(it) }
-                .maxByOrNull { it.bitrateKbps }
-                ?.let { return it }
-            pool.filter { matchesRequestedTrack(it) }.maxByOrNull { it.bitrateKbps }?.let { return it }
-            options.filter { matchesRequestedTrack(it) }.maxByOrNull { it.bitrateKbps }?.let { return it }
-        }
-
-        // No track metadata (or no match): honor the exact bitrate the user saw in the picker.
-        if (bitrate != null) {
-            options.filter { bitrateMatches(it) && it.extension.equals(preferredExtension, true) }
-                .maxByOrNull { it.bitrateKbps }
-                ?.let { return it }
-        }
-
-        return pool.filter { it.isOriginalOrDefault }.maxByOrNull { it.bitrateKbps }
-            ?: pool.maxByOrNull { it.bitrateKbps }
     }
 
     /**

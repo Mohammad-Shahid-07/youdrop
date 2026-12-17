@@ -7,15 +7,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import timber.log.Timber
 
 /**
- * Global app-wide selection of which native download path is attempted first.
+ * Global app-wide selection of the yt-dlp download strategy used for every task.
  *
  * There is deliberately no per-download engine prompt: every task reads this single persisted
- * preference. FAST is the default: parallel segmented range downloader (FastDirectDownloader).
- * COMPATIBILITY prefers the legacy NewPipe + sequential range downloader, which is slower
- * on throttled CDNs but survives more edge cases (age-gated clients, rare containers).
+ * preference. FAST is the default: yt-dlp with 8 concurrent fragments (-N 8) for maximum
+ * throughput. COMPATIBILITY uses a single-connection yt-dlp transfer (-N 1), which is slower
+ * but avoids parallel-range throttling and edge cases on restrictive networks.
  *
- * Whichever mode is selected, the other engine is attempted second before handing the
- * task over to yt-dlp, so a user choice can never make a download strictly worse.
+ * Both modes let yt-dlp choose its own current default YouTube clients (no hardcoded player
+ * client overrides). If the public attempt fails, an authenticated fallback retries with the
+ * live WebView cookies, visitorData, and client-scoped PO Token.
  */
 enum class DownloadEngineMode(val displayName: String) {
     FAST("Fast"),

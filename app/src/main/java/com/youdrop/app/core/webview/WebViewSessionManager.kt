@@ -19,6 +19,7 @@ object WebViewSessionManager {
 
     data class SessionTokens(
         val poToken: String? = null,
+        val poTokenClient: String? = null,
         val visitorData: String? = null,
         val updatedAt: Long = 0L
     ) {
@@ -61,6 +62,11 @@ object WebViewSessionManager {
     var currentPoToken: String? = null
         private set
 
+    /** yt-dlp client key that emitted the intercepted /youtubei/v1/player request (web, mweb, ...). */
+    @Volatile
+    var currentPoTokenClient: String? = null
+        private set
+
     @Volatile
     var currentVisitorData: String? = null
         private set
@@ -73,22 +79,35 @@ object WebViewSessionManager {
     var latestPlayerResponseJson: String? = null
         private set
 
-    fun updateSessionTokens(poToken: String?, visitorData: String?) {
+    fun updateSessionTokens(poToken: String?, visitorData: String?, clientName: String? = null) {
         val cleanPoToken = poToken?.takeIf { it.isNotBlank() }
         val cleanVisitorData = visitorData?.takeIf { it.isNotBlank() }
+        val cleanClient = clientName
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.matches(Regex("[a-z0-9_]{2,32}")) }
+            ?.let { raw -> if (raw == "tvhtml5") "tv" else raw }
 
-        if (cleanPoToken != null) currentPoToken = cleanPoToken
+        if (cleanPoToken != null && cleanClient != null) {
+            currentPoToken = cleanPoToken
+            currentPoTokenClient = cleanClient
+        } else if (cleanPoToken != null) {
+            // A PO Token is only valid for the client that minted it. Never guess a context.
+            Timber.w("WebViewSessionManager: Ignoring PO Token without a known client name")
+        }
         if (cleanVisitorData != null) currentVisitorData = cleanVisitorData
 
         _sessionTokens.value = SessionTokens(
             poToken = currentPoToken,
+            poTokenClient = currentPoTokenClient,
             visitorData = currentVisitorData,
             updatedAt = System.currentTimeMillis()
         )
 
         Timber.d(
-            "WebViewSessionManager: Tokens updated | poToken=%s, visitorData=%s",
+            "WebViewSessionManager: Tokens updated | poToken=%s, client=%s, visitorData=%s",
             currentPoToken?.take(16)?.plus("...") ?: "none",
+            currentPoTokenClient ?: "none",
             currentVisitorData ?: "none"
         )
     }
@@ -105,17 +124,21 @@ object WebViewSessionManager {
 
     fun getExtractorArgs(): String? {
         val po = currentPoToken
+        val client = currentPoTokenClient
         val visitor = currentVisitorData
 
         if (po.isNullOrBlank() && visitor.isNullOrBlank()) return null
 
         val parts = mutableListOf<String>()
-        if (!po.isNullOrBlank()) {
-            parts.add("po_token=mweb.gvs+$po")
+        if (!po.isNullOrBlank() && !client.isNullOrBlank()) {
+            // Tokens captured from the serviceIntegrityDimensions.poToken field of a live
+            // /youtubei/v1/player request are PLAYER-context tokens bound to that client.
+            parts.add("po_token=$client.player+$po")
         }
         if (!visitor.isNullOrBlank()) {
             parts.add("visitor_data=$visitor")
         }
+        if (parts.isEmpty()) return null
         return "youtube:" + parts.joinToString(";")
     }
 
