@@ -2897,6 +2897,7 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `git diff --check` clean.
 - Release APKs rebuilt (2026-12-20 18:46): arm64-v8a 64,793,617 bytes; armeabi-v7a 57,624,871 bytes; x86_64 67,800,698 bytes; universal 225,255,084 bytes. arm64-v8a staged at `C:\Users\Tofik\AppData\Local\Temp\opencode\youdrop-phase02\youdrop-phase02-arm64-v8a-release.apk` (SHA-256 `DF8819FD32D07C8F344C143188A44C5B846F51BE065677146CAB4A59A7AEF1E0`).
 - JS injection script syntax verified with `node --check` (`JS syntax OK`).
+- **Published pre-release**: tag `v0.01-native-direct` (commit `a6ad671dd91a6fe702e9f546de352f50adb9ec48`) pushed to `origin/v2`; GitHub pre-release at `https://github.com/Mohammad-Shahid-07/youdrop/releases/tag/v0.01-native-direct` contains only the arm64-v8a APK (`YouDrop-v0.01-native-direct-arm64-v8a.apk`, 64,793,617 bytes, SHA-256 `df8819fd32d07c8f344c143188a44c5b846f51be065677146cab4a59a7aef1e0`) plus `SHA256SUMS.txt`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`. The original `v0.01` release and assets were not modified.
 - **Not verified on-device**: `adb devices` shows no attached device, so live PO Token capture, native VisionOS/FastDirect download, 403 refresh/fallback, and Settings copy export still require device smoke testing (capture `adb logcat` or use Settings -> Copy Debug Diagnostics).
 
 ### 7. Supervisor Review Checklist
