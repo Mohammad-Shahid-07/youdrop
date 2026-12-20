@@ -1,5 +1,6 @@
 package com.youdrop.app.core.database
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -57,6 +58,18 @@ data class DownloadTaskEntity(
     val resolvedAudioStreamUrl: String? = null,
     val directVideoUrl: String? = null,
     val directAudioUrl: String? = null,
+    /** Client that minted directVideoUrl / directAudioUrl (VISIONOS/IOS/ANDROID/WEB/WEBVIEW/NEWPIPE). */
+    val directVideoClientKey: String? = null,
+    val directVideoFormatId: String? = null,
+    val directVideoContainer: String? = null,
+    val directVideoCodec: String? = null,
+    val directAudioClientKey: String? = null,
+    val directAudioFormatId: String? = null,
+    val directAudioContainer: String? = null,
+    val directAudioCodec: String? = null,
+    /** Redacted, timestamped resolution/download timeline persisted for the debug export. */
+    @ColumnInfo(defaultValue = "")
+    val diagnosticsLog: String = "",
     val isDirectMuxed: Boolean = false,
     val videoCodecPreference: String? = null,
     val mergeAudioTrackId: String? = null,

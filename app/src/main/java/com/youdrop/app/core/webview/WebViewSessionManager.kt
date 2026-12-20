@@ -88,12 +88,12 @@ object WebViewSessionManager {
             ?.takeIf { it.matches(Regex("[a-z0-9_]{2,32}")) }
             ?.let { raw -> if (raw == "tvhtml5") "tv" else raw }
 
-        if (cleanPoToken != null && cleanClient != null) {
+        if (cleanPoToken != null) {
             currentPoToken = cleanPoToken
-            currentPoTokenClient = cleanClient
-        } else if (cleanPoToken != null) {
-            // A PO Token is only valid for the client that minted it. Never guess a context.
-            Timber.w("WebViewSessionManager: Ignoring PO Token without a known client name")
+            // A page response can omit context.client.clientName even when it carries a valid
+            // serviceIntegrityDimensions.poToken. Keep the token instead of dropping it; the
+            // WebView's player request is WEB unless a more specific client was observed.
+            currentPoTokenClient = cleanClient ?: currentPoTokenClient ?: "web"
         }
         if (cleanVisitorData != null) currentVisitorData = cleanVisitorData
 

@@ -2,6 +2,7 @@ package com.youdrop.app.ui.modal
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.extractor.AudioQualityOption
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
@@ -418,6 +419,37 @@ class QualityPickerViewModel : ViewModel() {
         val mergeAudioUrl = mergeAudio?.directStreamUrl
             ?: chosenVideo?.matchedAudioStreamUrl
 
+        val directVideoClientKey = if (!isAudio) chosenVideo?.clientKey else null
+        val directVideoFormatId = if (!isAudio) chosenVideo?.formatId else null
+        val directVideoContainer = if (!isAudio) chosenVideo?.container else null
+        val directVideoCodec = if (!isAudio) chosenVideo?.vcodec else null
+
+        val matchedAudioClientKey = mergeAudio?.clientKey ?: chosenVideo?.matchedAudioClientKey
+        val matchedAudioFormatId = mergeAudio?.formatId ?: chosenVideo?.matchedAudioFormatId
+        val matchedAudioContainer = mergeAudio?.container ?: chosenVideo?.matchedAudioContainer
+        val matchedAudioCodec = mergeAudio?.acodec ?: chosenVideo?.matchedAudioCodec
+
+        val directAudioClientKey = when {
+            isAudio -> chosenAudio?.clientKey
+            chosenVideo?.isMuxed == true -> null
+            else -> matchedAudioClientKey
+        }
+        val directAudioFormatId = when {
+            isAudio -> chosenAudio?.formatId
+            chosenVideo?.isMuxed == true -> null
+            else -> matchedAudioFormatId
+        }
+        val directAudioContainer = when {
+            isAudio -> chosenAudio?.container
+            chosenVideo?.isMuxed == true -> null
+            else -> matchedAudioContainer
+        }
+        val directAudioCodec = when {
+            isAudio -> chosenAudio?.acodec
+            chosenVideo?.isMuxed == true -> null
+            else -> matchedAudioCodec
+        }
+
         return DownloadRequestSpec(
             url = cleanUrl,
             title = info.title,
@@ -444,6 +476,17 @@ class QualityPickerViewModel : ViewModel() {
             resolvedAudioStreamUrl = if (isAudio) chosenAudio?.directStreamUrl else if (chosenVideo?.isMuxed == true) null else mergeAudioUrl,
             directVideoUrl = if (!isAudio) chosenVideo?.directStreamUrl else null,
             directAudioUrl = if (isAudio) chosenAudio?.directStreamUrl else if (chosenVideo?.isMuxed == true) null else mergeAudioUrl,
+            directVideoClientKey = directVideoClientKey,
+            directVideoFormatId = directVideoFormatId,
+            directVideoContainer = directVideoContainer,
+            directVideoCodec = directVideoCodec,
+            directAudioClientKey = directAudioClientKey,
+            directAudioFormatId = directAudioFormatId,
+            directAudioContainer = directAudioContainer,
+            directAudioCodec = directAudioCodec,
+            resolutionDiagnostics = DownloadDiagnostics.trimLog(
+                info.diagnostics.map { DownloadDiagnostics.redact(it) }
+            ),
             isDirectMuxed = if (isAudio) true else (chosenVideo?.isMuxed ?: false),
             videoCodecPreference = if (isBatch) state.batchVideoCodec.takeIf { it != "Auto" } else chosenVideo?.vcodec,
             mergeAudioTrackId = if (isBatch || isAudio || !explicitAudioPick) null else mergeAudio?.audioTrackId,

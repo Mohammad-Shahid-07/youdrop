@@ -3,6 +3,8 @@ package com.youdrop.app.core.engine
 import android.content.Context
 import com.youdrop.app.App
 import com.youdrop.app.core.database.DownloadTaskEntity
+import com.youdrop.app.core.extractor.DirectStreamSource
+import com.youdrop.app.core.extractor.InnerTubeFastClient
 import com.youdrop.app.core.network.NetworkConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -50,11 +52,28 @@ object DirectJvmStreamDownloader {
         context: Context,
         task: DownloadTaskEntity,
         workDir: File,
+        videoSource: DirectStreamSource? = null,
+        audioSource: DirectStreamSource? = null,
         isCancelled: () -> Boolean = { false },
         onProgress: suspend (progress: Float, etaSeconds: Long, speedText: String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val initP = task.progressPercent.coerceAtLeast(1f)
         onProgress(initP, -1L, if (task.progressPercent > 2f) "Resuming..." else "Connecting...")
+
+        // Native YouTube downloads must reuse the exact URL/client that the picker resolved.
+        // Resolving StreamInfo here again minted fresh URLs for a different client and produced
+        // the 403s that disabled this engine.
+        if (videoSource != null || audioSource != null) {
+            return@withContext downloadFromSources(
+                context = context,
+                task = task,
+                workDir = workDir,
+                videoSource = videoSource,
+                audioSource = audioSource,
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+        }
 
         val streamInfo = StreamInfo.getInfo(ServiceList.YouTube, task.url)
         val durationSec = streamInfo.duration.coerceAtLeast(1L)
@@ -77,6 +96,137 @@ object DirectJvmStreamDownloader {
             } else {
                 videoFile
             }
+        }
+    }
+
+    /**
+     * Downloads already-resolved direct streams using the exact client headers that minted
+     * them. Single-connection sequential transfer (2 MB chunks), then FFmpeg `-c copy` mux.
+     */
+    private suspend fun downloadFromSources(
+        context: Context,
+        task: DownloadTaskEntity,
+        workDir: File,
+        videoSource: DirectStreamSource?,
+        audioSource: DirectStreamSource?,
+        isCancelled: () -> Boolean,
+        onProgress: suspend (Float, Long, String) -> Unit
+    ): File {
+        if (task.isAudioOnly) {
+            val audio = audioSource ?: throw IllegalStateException("No direct audio source available")
+            val ext = if (audio.container == "webm") "webm" else task.outputExt.lowercase().ifBlank { "m4a" }
+            val outputFile = File(workDir, "output.$ext")
+            Timber.i("DirectJvm: Direct audio source itag=%s container=%s", audio.formatId, audio.container)
+            downloadStreamUrl(
+                url = audio.url,
+                outputFile = outputFile,
+                label = "Audio",
+                startProgress = 0f,
+                endProgress = 100f,
+                headers = headersFor(audio),
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+            return maybeCutSponsor(context, outputFile, task, isCancelled, onProgress)
+        }
+
+        val video = videoSource ?: throw IllegalStateException("No direct video source available")
+
+        // Pre-muxed progressive stream: nothing to mux, but a container change still needs a remux.
+        if (task.isDirectMuxed || audioSource == null) {
+            val ext = if (video.container == "webm") "webm" else "mp4"
+            val temp = File(workDir, "output.$ext")
+            Timber.i("DirectJvm: Direct muxed video source itag=%s container=%s", video.formatId, video.container)
+            downloadStreamUrl(
+                url = video.url,
+                outputFile = temp,
+                label = "Video",
+                startProgress = 0f,
+                endProgress = 100f,
+                headers = headersFor(video),
+                isCancelled = isCancelled,
+                onProgress = onProgress
+            )
+            val targetExt = task.outputExt.lowercase().ifBlank { ext }
+            val finalFile = if (targetExt == ext) {
+                temp
+            } else {
+                val target = File(workDir, "output.$targetExt")
+                if (target.exists()) target.delete()
+                if (!remuxSingle(context, temp, target, isCancelled)) {
+                    target.delete()
+                    throw IllegalStateException("Failed to remux $ext stream into $targetExt")
+                }
+                temp.delete()
+                target
+            }
+            return maybeCutSponsor(context, finalFile, task, isCancelled, onProgress)
+        }
+
+        val audio = audioSource
+        val tempVideo = File(workDir, "temp_video.${if (video.container == "webm") "webm" else "mp4"}")
+        val tempAudio = File(workDir, "temp_audio.${if (audio.container == "webm") "webm" else "m4a"}")
+
+        Timber.i("DirectJvm: Direct video itag=%s + audio itag=%s", video.formatId, audio.formatId)
+        downloadStreamUrl(
+            url = video.url,
+            outputFile = tempVideo,
+            label = "Video",
+            startProgress = 0f,
+            endProgress = 78f,
+            headers = headersFor(video),
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+        if (isCancelled()) throw InterruptedException("Download cancelled by user")
+
+        downloadStreamUrl(
+            url = audio.url,
+            outputFile = tempAudio,
+            label = "Audio",
+            startProgress = 78f,
+            endProgress = 92f,
+            headers = headersFor(audio),
+            isCancelled = isCancelled,
+            onProgress = onProgress
+        )
+        if (isCancelled()) throw InterruptedException("Download cancelled by user")
+
+        val muxed = muxAndFinalize(context, task, workDir, tempVideo, tempAudio, isCancelled, onProgress)
+        return maybeCutSponsor(context, muxed, task, isCancelled, onProgress)
+    }
+
+    private fun headersFor(source: DirectStreamSource): Map<String, String> =
+        InnerTubeFastClient.streamHeaders(source.url, source.clientKey, source.visitorData)
+
+    private suspend fun maybeCutSponsor(
+        context: Context,
+        file: File,
+        task: DownloadTaskEntity,
+        isCancelled: () -> Boolean,
+        onProgress: suspend (Float, Long, String) -> Unit
+    ): File = if (task.cutSponsor && !task.sponsorSegmentsJson.isNullOrBlank()) {
+        cutSponsorSegments(context, file, task.sponsorSegmentsJson, isCancelled, onProgress)
+    } else {
+        file
+    }
+
+    private fun remuxSingle(context: Context, inputFile: File, outputFile: File, isCancelled: () -> Boolean): Boolean {
+        return try {
+            val ffmpegBin = findFFmpegExecutable(context) ?: return false
+            val cmd = listOf(
+                ffmpegBin.absolutePath,
+                "-y",
+                "-i", inputFile.absolutePath,
+                "-c", "copy",
+                outputFile.absolutePath
+            )
+            val process = startFFmpegProcess(context, cmd, inputFile.parentFile)
+            val code = runProcessSafely(process, timeoutSeconds = 600L) { isCancelled() }
+            code == 0 && outputFile.exists() && outputFile.length() > 0
+        } catch (e: Exception) {
+            Timber.w(e, "DirectJvm: Single-stream remux failed")
+            false
         }
     }
 
@@ -304,6 +454,23 @@ object DirectJvmStreamDownloader {
         if (isCancelled()) throw InterruptedException("Download cancelled by user")
 
         // 3. Lossless Muxing (94% -> 100%)
+        return muxAndFinalize(context, task, workDir, tempVideo, tempAudio, isCancelled, onProgress)
+    }
+
+    /**
+     * Muxes the two complete streams with FFmpeg `-c copy` into the container promised by the
+     * picker, falling back to MKV/MP4 only as a last resort and never leaving a rejected
+     * container behind for MediaStoreExporter to pick up.
+     */
+    private suspend fun muxAndFinalize(
+        context: Context,
+        task: DownloadTaskEntity,
+        workDir: File,
+        tempVideo: File,
+        tempAudio: File,
+        isCancelled: () -> Boolean,
+        onProgress: suspend (Float, Long, String) -> Unit
+    ): File {
         onProgress(94f, 2L, "Merging audio and video...")
 
         // Honor the container promised by the picker: VP9+Opus in WebM, AVC/AV1+AAC in MP4,
@@ -529,12 +696,21 @@ object DirectJvmStreamDownloader {
         }
     }
 
+    private fun Request.Builder.applyStreamHeaders(headers: Map<String, String>): Request.Builder {
+        headers.forEach { (name, value) -> header(name, value) }
+        if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            header("User-Agent", NetworkConstants.activeUserAgent)
+        }
+        return this
+    }
+
     private suspend fun downloadStreamUrl(
         url: String,
         outputFile: File,
         label: String,
         startProgress: Float,
         endProgress: Float,
+        headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
@@ -543,11 +719,14 @@ object DirectJvmStreamDownloader {
         try {
             val testReq = Request.Builder()
                 .url(url)
-                .header("User-Agent", NetworkConstants.activeUserAgent)
+                .applyStreamHeaders(headers)
                 .header("Range", "bytes=0-1")
                 .build()
 
             probeClient.newCall(testReq).execute().use { response ->
+                if (response.code == 403 || response.code == 410) {
+                    throw FastDirectDownloader.StreamUrlDeadException("Stream URL rejected (HTTP ${response.code})")
+                }
                 if (response.code == 206) {
                     val cr = response.header("Content-Range")
                     totalBytes = cr?.substringAfter('/')?.toLongOrNull() ?: -1L
@@ -555,6 +734,8 @@ object DirectJvmStreamDownloader {
                     totalBytes = response.body?.contentLength() ?: -1L
                 }
             }
+        } catch (e: FastDirectDownloader.StreamUrlDeadException) {
+            throw e
         } catch (e: Exception) {
             Timber.d(e, "Range probe failed, attempting direct stream...")
         }
@@ -576,6 +757,7 @@ object DirectJvmStreamDownloader {
                 label = label,
                 startProgress = startProgress,
                 endProgress = endProgress,
+                headers = headers,
                 isCancelled = isCancelled,
                 onProgress = onProgress
             )
@@ -587,6 +769,7 @@ object DirectJvmStreamDownloader {
                 label = label,
                 startProgress = startProgress,
                 endProgress = endProgress,
+                headers = headers,
                 isCancelled = isCancelled,
                 onProgress = onProgress
             )
@@ -600,6 +783,7 @@ object DirectJvmStreamDownloader {
         label: String,
         startProgress: Float,
         endProgress: Float,
+        headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
@@ -627,7 +811,7 @@ object DirectJvmStreamDownloader {
                 val currentEnd = minOf(currentStart + CHUNK_SIZE - 1, totalBytes - 1)
                 val chunkReq = Request.Builder()
                     .url(url)
-                    .header("User-Agent", NetworkConstants.activeUserAgent)
+                    .applyStreamHeaders(headers)
                     .header("Range", "bytes=$currentStart-$currentEnd")
                     .build()
 
@@ -639,6 +823,9 @@ object DirectJvmStreamDownloader {
                     attempts++
                     try {
                         client.newCall(chunkReq).execute().use { res ->
+                            if (res.code == 403 || res.code == 410) {
+                                throw FastDirectDownloader.StreamUrlDeadException("Stream URL rejected (HTTP ${res.code})")
+                            }
                             if (res.code != 206 && (currentStart > 0 || currentEnd < totalBytes - 1)) {
                                 throw IllegalStateException("Expected HTTP 206 Partial Content for byte range $currentStart-$currentEnd, got HTTP ${res.code}")
                             } else if (!res.isSuccessful) {
@@ -674,6 +861,8 @@ object DirectJvmStreamDownloader {
                             }
                             success = true
                         }
+                    } catch (e: FastDirectDownloader.StreamUrlDeadException) {
+                        throw e
                     } catch (e: InterruptedException) {
                         throw e
                     } catch (e: Exception) {
@@ -699,6 +888,7 @@ object DirectJvmStreamDownloader {
         label: String,
         startProgress: Float,
         endProgress: Float,
+        headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
@@ -707,13 +897,16 @@ object DirectJvmStreamDownloader {
 
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", NetworkConstants.activeUserAgent)
+            .applyStreamHeaders(headers)
 
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
         }
 
         client.newCall(reqBuilder.build()).execute().use { res ->
+            if (res.code == 403 || res.code == 410) {
+                throw FastDirectDownloader.StreamUrlDeadException("Stream URL rejected (HTTP ${res.code})")
+            }
             if (!res.isSuccessful && res.code != 206) throw IllegalStateException("HTTP ${res.code} connecting to stream")
             val body = res.body ?: throw IllegalStateException("Empty body from stream")
             val isPartial = res.code == 206

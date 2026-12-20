@@ -1,5 +1,6 @@
 package com.youdrop.app.core.extractor
 
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.webview.DownloadTriggerPayload
 import com.youdrop.app.core.webview.WebViewSessionManager
 import kotlinx.coroutines.Dispatchers
@@ -58,6 +59,7 @@ object DualEngineMetadataResolver {
 
     suspend fun resolve(payload: DownloadTriggerPayload): ResolvedMediaInfo = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
+        val diagnostics = mutableListOf<String>()
         val targetPlaylistId = extractPlaylistId(payload.url)
         val cleanUrl = if (payload.itemType == "PLAYLIST" && targetPlaylistId != null) {
             "https://www.youtube.com/playlist?list=$targetPlaylistId"
@@ -78,6 +80,7 @@ object DualEngineMetadataResolver {
         // =====================================================================
         // TIER 1: In-Memory WebView Live JSON (<5ms, guaranteed exact CDN sizes & formats)
         // =====================================================================
+        var bestSingle: ResolvedMediaInfo.SingleVideo? = null
         if (effectiveItemType == "VIDEO" && targetVideoId != null) {
             val candidate = payload.inlinePlayerJson ?: if (WebViewSessionManager.latestVideoId == targetVideoId) {
                 WebViewSessionManager.latestPlayerResponseJson
@@ -93,14 +96,31 @@ object DualEngineMetadataResolver {
                             root = root,
                             targetVideoId = targetVideoId,
                             source = ResolutionSource.TIER_1_WEBVIEW_MEMORY,
-                            startTime = startTime
+                            startTime = startTime,
+                            clientKey = webViewClientKey(root),
+                            diagnostics = diagnostics
                         )
-                        if (memoryResult != null && (memoryResult.videoOptions.isNotEmpty() || memoryResult.audioOptions.isNotEmpty())) {
-                            Timber.i("DualEngine: Resolved %s via In-Memory Live Player Response in %d ms", targetVideoId, System.currentTimeMillis() - startTime)
-                            return@withContext memoryResult
+                        if (memoryResult != null) {
+                            bestSingle = memoryResult
+                            diagnostics += DownloadDiagnostics.formatAt(
+                                System.currentTimeMillis(),
+                                "resolver",
+                                "tier1-webview parsed: client=${memoryResult.videoOptions.firstOrNull()?.clientKey ?: "WEB"} " +
+                                    "videos=${memoryResult.videoOptions.size} audios=${memoryResult.audioOptions.size} " +
+                                    "video=${memoryResult.videoOptions.firstOrNull()?.let { "${it.height}p/${it.vcodec}/${it.container}/itag=${it.formatId ?: "-"}" } ?: "none"} " +
+                                    "audio=${memoryResult.audioOptions.firstOrNull()?.let { "${it.extension}/${it.bitrateKbps}k/itag=${it.formatId ?: "-"}" } ?: "none"}"
+                            )
+                            if (isCompleteSingle(memoryResult)) {
+                                Timber.i("DualEngine: Resolved %s via In-Memory Live Player Response in %d ms", targetVideoId, System.currentTimeMillis() - startTime)
+                                return@withContext memoryResult.copy(
+                                    resolutionTimeMs = System.currentTimeMillis() - startTime,
+                                    diagnostics = diagnostics.distinct()
+                                )
+                            }
                         }
                     }
                 } catch (e: Exception) {
+                    diagnostics += DownloadDiagnostics.format("tier1-webview parse failed: ${e.javaClass.simpleName}: ${e.message}")
                     Timber.w(e, "WebView memory parsing failed for %s", targetVideoId)
                 }
             }
@@ -109,21 +129,38 @@ object DualEngineMetadataResolver {
             // TIER 2: Fast InnerTube Client (<200ms, direct streams fallback)
             // =================================================================
             try {
-                val innerTubeJson = InnerTubeFastClient.fetchPlayerResponse(targetVideoId)
+                val outcome = InnerTubeFastClient.fetchPlayerResponseDetailed(targetVideoId)
+                diagnostics += outcome.attempts
+                val innerTubeJson = outcome.json
                 if (innerTubeJson != null) {
                     val fastResult = parsePlayerResponseJson(
                         payload = payload,
                         root = innerTubeJson,
                         targetVideoId = targetVideoId,
-                        source = ResolutionSource.TIER_2_NEWPIPE_JVM,
-                        startTime = startTime
+                        source = ResolutionSource.TIER_2_INNERTUBE,
+                        startTime = startTime,
+                        clientKey = outcome.clientKey ?: webViewClientKey(innerTubeJson),
+                        diagnostics = diagnostics
                     )
-                    if (fastResult != null && (fastResult.videoOptions.isNotEmpty() || fastResult.audioOptions.isNotEmpty())) {
-                        Timber.i("DualEngine: Resolved %s via InnerTube Fast Client in %d ms", targetVideoId, System.currentTimeMillis() - startTime)
-                        return@withContext fastResult
+                    if (fastResult != null) {
+                        diagnostics += DownloadDiagnostics.format(
+                            "tier2-innertube parsed: client=${outcome.clientKey ?: "-"} " +
+                                "videos=${fastResult.videoOptions.size} audios=${fastResult.audioOptions.size} " +
+                                "elapsed=${outcome.elapsedMs}ms"
+                        )
+                        val merged = bestSingle?.let { mergeSingleResults(it, fastResult) } ?: fastResult
+                        bestSingle = merged
+                        if (isCompleteSingle(merged)) {
+                            Timber.i("DualEngine: Resolved %s via InnerTube Fast Client in %d ms", targetVideoId, System.currentTimeMillis() - startTime)
+                            return@withContext merged.copy(
+                                resolutionTimeMs = System.currentTimeMillis() - startTime,
+                                diagnostics = diagnostics.distinct()
+                            )
+                        }
                     }
                 }
             } catch (e: Exception) {
+                diagnostics += DownloadDiagnostics.format("tier2-innertube failed: ${e.javaClass.simpleName}: ${e.message}")
                 Timber.w(e, "InnerTube Fast Client resolution failed for %s, falling back to NewPipe", targetVideoId)
             }
         }
@@ -303,7 +340,10 @@ object DualEngineMetadataResolver {
                         videoOptions = presets,
                         audioOptions = audioPresets,
                         source = ResolutionSource.TIER_2_NEWPIPE_JVM,
-                        resolutionTimeMs = elapsed
+                        resolutionTimeMs = elapsed,
+                        diagnostics = (diagnostics +
+                            DownloadDiagnostics.format("playlist resolved via ${if (targetPlaylistId != null) "DualEngine" else "page"}: items=${previewItems.size}"))
+                            .distinct()
                     )
                 }
 
@@ -326,7 +366,8 @@ object DualEngineMetadataResolver {
                         videoOptions = presets,
                         audioOptions = audioPresets,
                         source = ResolutionSource.TIER_2_NEWPIPE_JVM,
-                        resolutionTimeMs = elapsed
+                        resolutionTimeMs = elapsed,
+                        diagnostics = (diagnostics + DownloadDiagnostics.format("channel resolved via NewPipe")).distinct()
                     )
                 }
 
@@ -403,14 +444,23 @@ object DualEngineMetadataResolver {
                                     label = label,
                                     fps = vs.fps,
                                     vcodec = codecBadge,
-                                    container = "mp4",
+                                    container = if (vs.codec?.contains("vp9", ignoreCase = true) == true ||
+                                        vs.codec?.contains("vp09", ignoreCase = true) == true
+                                    ) "webm" else "mp4",
                                     videoOnlyBytes = rawVideoBytes,
                                     audioStreamBytes = bestAudioBytes,
                                     estimatedTotalBytes = combinedBytes,
                                     formatSelector = FormatSelectorBuilder.buildVideoSelector(resHeight),
-                                    directStreamUrl = vs.content ?: @Suppress("DEPRECATION") vs.url,
-                                    matchedAudioStreamUrl = bestAudio?.content ?: @Suppress("DEPRECATION") bestAudio?.url,
-                                    isMuxed = false
+                                    directStreamUrl = DirectStreamValidator.directUrl(vs.content ?: @Suppress("DEPRECATION") vs.url),
+                                    matchedAudioStreamUrl = DirectStreamValidator.directUrl(bestAudio?.content ?: @Suppress("DEPRECATION") bestAudio?.url),
+                                    isMuxed = false,
+                                    clientKey = "NEWPIPE",
+                                    provenance = ResolutionSource.TIER_2_NEWPIPE_JVM,
+                                    matchedAudioClientKey = "NEWPIPE",
+                                    matchedAudioContainer = if (bestAudio?.codec?.contains("opus", ignoreCase = true) == true ||
+                                        bestAudio?.format?.suffix?.equals("webm", true) == true
+                                    ) "webm" else "mp4",
+                                    matchedAudioCodec = if (bestAudio?.codec?.contains("opus", ignoreCase = true) == true) "Opus" else "AAC"
                                 )
                             }
 
@@ -435,17 +485,27 @@ object DualEngineMetadataResolver {
                                 bitrateKbps = bitrateKbps,
                                 estimatedBytes = aBytes,
                                 formatSelector = FormatSelectorBuilder.buildAudioSelector(ext),
-                                directStreamUrl = a.content ?: @Suppress("DEPRECATION") a.url,
+                                directStreamUrl = DirectStreamValidator.directUrl(a.content ?: @Suppress("DEPRECATION") a.url),
                                 audioTrackId = a.audioTrackId,
                                 audioTrackName = a.audioTrackName,
                                 audioLanguage = a.audioLocale?.toLanguageTag(),
                                 audioTrackType = a.audioTrackType?.name,
-                                isDefaultTrack = a.audioTrackType == AudioTrackType.ORIGINAL
+                                isDefaultTrack = a.audioTrackType == AudioTrackType.ORIGINAL,
+                                container = if (isOpus) "webm" else "mp4",
+                                mimeType = if (isOpus) "audio/webm; codecs=\"opus\"" else "audio/mp4; codecs=\"mp4a.40.2\"",
+                                clientKey = "NEWPIPE",
+                                provenance = ResolutionSource.TIER_2_NEWPIPE_JVM
                             )
                         }.distinctBy { "${it.trackKey}_${it.extension}_${it.bitrateKbps}" }
 
                         val elapsed = System.currentTimeMillis() - startTime
-                        return@withContext ResolvedMediaInfo.SingleVideo(
+                        diagnostics += DownloadDiagnostics.formatAt(
+                            System.currentTimeMillis(),
+                            "resolver",
+                            "tier3-newpipe parsed: videos=${videoOptions.size} audios=${audioOptions.size} " +
+                                "elapsed=${elapsed}ms"
+                        )
+                        val newPipeResult = ResolvedMediaInfo.SingleVideo(
                             videoId = streamInfo.id.orEmpty().ifBlank { targetVideoId.orEmpty() },
                             url = cleanUrl,
                             title = streamInfo.name.orEmpty().ifBlank { payload.title },
@@ -456,13 +516,31 @@ object DualEngineMetadataResolver {
                             audioOptions = audioOptions.ifEmpty { FormatSelectorBuilder.buildStandardPresets(durationSec).second },
                             sponsorSegments = emptyList(),
                             source = ResolutionSource.TIER_2_NEWPIPE_JVM,
-                            resolutionTimeMs = elapsed
+                            resolutionTimeMs = elapsed,
+                            diagnostics = diagnostics.distinct()
                         )
+                        val merged = bestSingle?.let { mergeSingleResults(it, newPipeResult) } ?: newPipeResult
+                        bestSingle = merged
+                        if (isCompleteSingle(merged)) {
+                            return@withContext merged.copy(
+                                resolutionTimeMs = System.currentTimeMillis() - startTime,
+                                diagnostics = diagnostics.distinct()
+                            )
+                        }
                     }
                 }
             }
         } catch (e: Exception) {
             Timber.w(e, "Tier 2/3 fallback failed for %s", payload.url)
+        }
+
+        if (bestSingle != null) {
+            val partial = bestSingle!!
+            val finalDiag = (partial.diagnostics + diagnostics).distinct()
+            return@withContext partial.copy(
+                resolutionTimeMs = System.currentTimeMillis() - startTime,
+                diagnostics = finalDiag
+            )
         }
 
         // =====================================================================
@@ -471,6 +549,11 @@ object DualEngineMetadataResolver {
         val effectiveDuration = payload.durationSeconds.takeIf { it > 0L } ?: 180L
         val (fallbackVideos, fallbackAudios) = FormatSelectorBuilder.buildStandardPresets(effectiveDuration)
         val elapsed = System.currentTimeMillis() - startTime
+        diagnostics += DownloadDiagnostics.formatAt(
+            System.currentTimeMillis(),
+            "resolver",
+            "tier3-smart-presets activated: duration=${effectiveDuration}s elapsed=${elapsed}ms"
+        )
         Timber.w("DualEngine: Activated Smart Presets for %s in %d ms (duration=%ds)", payload.url, elapsed, effectiveDuration)
 
         return@withContext ResolvedMediaInfo.FallbackPreset(
@@ -481,7 +564,8 @@ object DualEngineMetadataResolver {
             videoOptions = fallbackVideos,
             audioOptions = fallbackAudios,
             source = ResolutionSource.TIER_3_SMART_PRESET,
-            resolutionTimeMs = elapsed
+            resolutionTimeMs = elapsed,
+            diagnostics = diagnostics.distinct()
         )
     }
 
@@ -503,12 +587,123 @@ object DualEngineMetadataResolver {
         return candidate.bitrateKbps > current.bitrateKbps
     }
 
+    /**
+     * Determines which YouTube client minted the in-memory/player response. The in-page
+     * VISIONOS fetch tags its JSON explicitly; otherwise we read the `c=` parameter of the
+     * returned stream URLs, and finally fall back to the WebView's own client.
+     */
+    private fun webViewClientKey(root: JSONObject): String {
+        root.optString("__youdropClientKey").takeIf { it.isNotBlank() }
+            ?.let { return it.uppercase() }
+        val streaming = root.optJSONObject("streamingData")
+        val formats = streaming?.optJSONArray("adaptiveFormats")
+            ?: streaming?.optJSONArray("formats")
+        if (formats != null) {
+            for (i in 0 until minOf(formats.length(), 8)) {
+                val fmt = formats.optJSONObject(i) ?: continue
+                val url = fmt.optString("url")
+                if (url.isBlank()) continue
+                val c = Regex("[?&]c=([A-Za-z0-9_]+)").find(url)
+                    ?.groupValues?.getOrNull(1)
+                if (!c.isNullOrBlank()) return c.uppercase()
+            }
+        }
+        return "WEBVIEW"
+    }
+
+    private fun videoMergeKey(option: VideoQualityOption): String =
+        "${option.height}|${option.vcodec}|${if (option.fps >= 50) 60 else 30}"
+
+    private fun isUsableDirect(url: String?): Boolean =
+        !url.isNullOrBlank() && DirectStreamValidator.isEligibleUrl(url)
+
+    /**
+     * A single-video resolution is complete when at least one playable direct video URL and
+     * either a direct audio URL or a pre-muxed direct stream are available. Incomplete in-memory
+     * results are kept and merged with the InnerTube/NewPipe attempts.
+     */
+    private fun isCompleteSingle(result: ResolvedMediaInfo.SingleVideo): Boolean {
+        val hasMuxedVideo = result.videoOptions.any { it.isMuxed && isUsableDirect(it.directStreamUrl) }
+        val hasVideo = result.videoOptions.any { isUsableDirect(it.directStreamUrl) }
+        val hasAudio = result.audioOptions.any { isUsableDirect(it.directStreamUrl) }
+        return hasVideo && (hasAudio || hasMuxedVideo)
+    }
+
+    /**
+     * Combines two partial single-video resolutions. Formats are matched by resolution/codec/fps
+     * and by audio stream key; a freshly minted eligible direct URL wins over a missing/stale one.
+     */
+    private fun mergeSingleResults(
+        primary: ResolvedMediaInfo.SingleVideo,
+        secondary: ResolvedMediaInfo.SingleVideo
+    ): ResolvedMediaInfo.SingleVideo {
+        fun prefer(
+            existingDirect: Boolean,
+            candidateDirect: Boolean
+        ): Boolean = when {
+            candidateDirect && !existingDirect -> true
+            existingDirect && !candidateDirect -> false
+            candidateDirect -> true
+            else -> false
+        }
+
+        val mergedVideos = LinkedHashMap<String, VideoQualityOption>()
+        fun mergeVideo(option: VideoQualityOption) {
+            val key = videoMergeKey(option)
+            val existing = mergedVideos[key]
+            if (existing == null) {
+                mergedVideos[key] = option
+            } else {
+                val candidateDirect = isUsableDirect(option.directStreamUrl)
+                val existingDirect = isUsableDirect(existing.directStreamUrl)
+                mergedVideos[key] = if (prefer(existingDirect, candidateDirect)) option else existing
+            }
+        }
+        primary.videoOptions.forEach(::mergeVideo)
+        secondary.videoOptions.forEach(::mergeVideo)
+
+        val mergedAudios = LinkedHashMap<String, AudioQualityOption>()
+        fun mergeAudio(option: AudioQualityOption) {
+            val key = option.streamKey
+            val existing = mergedAudios[key]
+            if (existing == null) {
+                mergedAudios[key] = option
+            } else {
+                val candidateDirect = isUsableDirect(option.directStreamUrl)
+                val existingDirect = isUsableDirect(existing.directStreamUrl)
+                mergedAudios[key] = if (prefer(existingDirect, candidateDirect)) option else existing
+            }
+        }
+        primary.audioOptions.forEach(::mergeAudio)
+        secondary.audioOptions.forEach(::mergeAudio)
+
+        val videos = mergedVideos.values.sortedWith(
+            compareByDescending<VideoQualityOption> { it.height }
+                .thenBy { if (it.vcodec == "H.264") 0 else if (it.vcodec == "VP9") 1 else 2 }
+                .thenByDescending { it.fps }
+        )
+        return primary.copy(
+            title = primary.title.ifBlank { secondary.title },
+            author = primary.author.ifBlank { secondary.author },
+            durationSeconds = if (primary.durationSeconds > 0L) primary.durationSeconds else secondary.durationSeconds,
+            thumbnailUrl = primary.thumbnailUrl?.takeIf { it.isNotBlank() } ?: secondary.thumbnailUrl,
+            videoOptions = videos,
+            audioOptions = mergedAudios.values.toList(),
+            sponsorSegments = primary.sponsorSegments.ifEmpty { secondary.sponsorSegments },
+            source = if (primary.videoOptions.isNotEmpty() || primary.audioOptions.isNotEmpty()) primary.source else secondary.source,
+            resolutionTimeMs = maxOf(primary.resolutionTimeMs, secondary.resolutionTimeMs),
+            diagnostics = (primary.diagnostics + secondary.diagnostics).distinct()
+        )
+    }
+
     private fun parsePlayerResponseJson(
         payload: DownloadTriggerPayload,
         root: JSONObject,
         targetVideoId: String,
         source: ResolutionSource,
-        startTime: Long
+        startTime: Long,
+        clientKey: String,
+        diagnostics: MutableList<String>
     ): ResolvedMediaInfo.SingleVideo? {
         val videoDetails = root.optJSONObject("videoDetails") ?: return null
         val streamingData = root.optJSONObject("streamingData") ?: return null
@@ -538,6 +733,25 @@ object DualEngineMetadataResolver {
             ?: streamingData.optJSONArray("formats")
             ?: return null
 
+        val rejectedReasons = linkedSetOf<String>()
+        fun directFor(format: JSONObject): String? {
+            val raw = format.optString("url").takeIf { it.isNotBlank() }
+            val direct = DirectStreamValidator.directFormatUrl(format)
+            if (direct == null) {
+                if (raw == null && format.optString("signatureCipher").isNotBlank()) {
+                    rejectedReasons += "signatureCipher present"
+                } else if (raw != null) {
+                    rejectedReasons += DirectStreamValidator.eligibilityReason(raw)
+                }
+            }
+            return direct
+        }
+        fun formatIdOf(format: JSONObject): String? {
+            val raw = format.optString("itag")
+            return raw.takeIf { it.isNotBlank() && it != "null" }
+                ?: format.optInt("itag", 0).takeIf { it > 0 }?.toString()
+        }
+
         // 1. Process Audio Streams
         val audioList = mutableListOf<AudioQualityOption>()
         var bestM4aAudio: AudioQualityOption? = null
@@ -549,7 +763,7 @@ object DualEngineMetadataResolver {
             val mimeType = format.optString("mimeType")
             if (mimeType.startsWith("audio/")) {
                 val rawAudioUrl = format.optString("url").takeIf { it.isNotBlank() }
-                val directUrl = rawAudioUrl?.takeIf { it.startsWith("http") }
+                val directUrl = directFor(format)
 
                 // 3-Step Size Hierarchy
                 var contentLength = format.optString("contentLength").toLongOrNull() ?: format.optLong("contentLength", 0L)
@@ -592,7 +806,12 @@ object DualEngineMetadataResolver {
                     audioTrackName = trackName,
                     audioLanguage = language,
                     audioTrackType = if (isDefaultTrack) AudioTrackType.ORIGINAL.name else null,
-                    isDefaultTrack = isDefaultTrack
+                    isDefaultTrack = isDefaultTrack,
+                    container = if (isOpus) "webm" else "mp4",
+                    mimeType = mimeType,
+                    formatId = formatIdOf(format),
+                    clientKey = clientKey,
+                    provenance = source
                 )
                 audioList.add(audioOpt)
 
@@ -621,7 +840,7 @@ object DualEngineMetadataResolver {
                 if (height > 0) {
                     val fps = format.optInt("fps", 30)
                     val rawVideoUrl = format.optString("url").takeIf { it.isNotBlank() }
-                    val directUrl = rawVideoUrl?.takeIf { it.startsWith("http") }
+                    val directUrl = directFor(format)
 
                     // 3-Step Size Hierarchy
                     var contentLength = format.optString("contentLength").toLongOrNull() ?: format.optLong("contentLength", 0L)
@@ -701,7 +920,14 @@ object DualEngineMetadataResolver {
                             formatSelector = FormatSelectorBuilder.buildVideoSelector(height, codecBadge),
                             directStreamUrl = directUrl,
                             matchedAudioStreamUrl = pairedAudioUrl,
-                            isMuxed = false
+                            isMuxed = false,
+                            formatId = formatIdOf(format),
+                            clientKey = clientKey,
+                            provenance = source,
+                            matchedAudioFormatId = pairedAudio?.formatId,
+                            matchedAudioClientKey = pairedAudio?.clientKey,
+                            matchedAudioContainer = pairedAudio?.container,
+                            matchedAudioCodec = pairedAudio?.acodec
                         )
                     }
                 }
@@ -719,7 +945,7 @@ object DualEngineMetadataResolver {
                 if (height <= 0) continue
 
                 val rawUrl = format.optString("url").takeIf { it.isNotBlank() }
-                val directUrl = rawUrl?.takeIf { it.startsWith("http") }
+                val directUrl = directFor(format)
 
                 var contentLength = format.optString("contentLength").toLongOrNull() ?: format.optLong("contentLength", 0L)
                 if (contentLength <= 0L && rawUrl != null && rawUrl.contains("clen=")) {
@@ -742,14 +968,17 @@ object DualEngineMetadataResolver {
                         label = label,
                         fps = format.optInt("fps", 30),
                         vcodec = "H.264",
-                        container = "mp4",
+                        container = if (mimeType.contains("webm", ignoreCase = true)) "webm" else "mp4",
                         videoOnlyBytes = totalSize,
                         audioStreamBytes = 0L,
                         estimatedTotalBytes = totalSize,
                         formatSelector = FormatSelectorBuilder.buildVideoSelector(height),
                         directStreamUrl = directUrl,
                         matchedAudioStreamUrl = null,
-                        isMuxed = true
+                        isMuxed = true,
+                        formatId = formatIdOf(format),
+                        clientKey = clientKey,
+                        provenance = source
                     )
                 }
             }
@@ -762,7 +991,24 @@ object DualEngineMetadataResolver {
         )
         val audioOptions = audioList.distinctBy { "${it.trackKey}_${it.extension}_${it.bitrateKbps}" }
 
-        if (videoOptions.isEmpty()) return null
+        if (videoOptions.isEmpty() && audioOptions.isEmpty()) {
+            diagnostics += DownloadDiagnostics.formatAt(
+                System.currentTimeMillis(),
+                "resolver",
+                "${source.name} parse produced no usable formats for $targetVideoId (client=$clientKey" +
+                    (if (rejectedReasons.isNotEmpty()) " rejected=${rejectedReasons.joinToString("; ")}" else "") + ")"
+            )
+            return null
+        }
+
+        diagnostics += DownloadDiagnostics.formatAt(
+            System.currentTimeMillis(),
+            "resolver",
+            "${source.name} parse: client=$clientKey videos=${videoOptions.size} " +
+                "videosDirect=${videoOptions.count { !it.directStreamUrl.isNullOrBlank() }} " +
+                "audios=${audioOptions.size} audiosDirect=${audioOptions.count { !it.directStreamUrl.isNullOrBlank() }}" +
+                (if (rejectedReasons.isNotEmpty()) " rejected=${rejectedReasons.joinToString("; ")}" else "")
+        )
 
         return ResolvedMediaInfo.SingleVideo(
             videoId = videoId.ifBlank { targetVideoId },
@@ -775,7 +1021,8 @@ object DualEngineMetadataResolver {
             audioOptions = audioOptions,
             sponsorSegments = emptyList(),
             source = source,
-            resolutionTimeMs = System.currentTimeMillis() - startTime
+            resolutionTimeMs = System.currentTimeMillis() - startTime,
+            diagnostics = diagnostics.distinct()
         )
     }
 

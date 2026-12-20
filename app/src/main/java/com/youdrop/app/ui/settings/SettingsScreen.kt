@@ -80,6 +80,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.youdrop.app.core.diagnostics.DebugReportBuilder
 import com.youdrop.app.core.engine.DownloadEngineMode
 import com.youdrop.app.core.engine.DownloadEnginePreferences
 import com.youdrop.app.core.engine.YtDlpUpdater
@@ -537,7 +538,7 @@ fun SettingsScreen(
                     }
 
                     Text(
-                        text = "Both options use yt-dlp with its current defaults. If the public attempt fails, YouDrop retries automatically with your signed-in session and a safe fallback format. You can switch at any time; running downloads keep their mode.",
+                        text = "Fast and Compatibility both try the native VisionOS/InnerTube direct engine first (8 connections vs 1), sending your captured WebView PO Token, then fall back to yt-dlp with its current defaults and your signed-in session. Native uses only exact codec/audio matches; anything else goes straight to yt-dlp. You can switch at any time; running downloads keep their mode.",
                         fontSize = 10.sp,
                         color = currentTheme.textMuted
                     )
@@ -874,6 +875,49 @@ fun SettingsScreen(
                             Text("Check for Nightly Engine OTA Update", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                runCatching { DebugReportBuilder.build(context) }
+                                    .onSuccess { report ->
+                                        clipboardManager.setText(AnnotatedString(report))
+                                        Toast.makeText(
+                                            context,
+                                            "Debug diagnostics copied (secrets redacted)",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .onFailure { error ->
+                                        Toast.makeText(
+                                            context,
+                                            "Could not build diagnostics: ${error.message ?: "unknown error"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = currentTheme.pillTrackBg,
+                            contentColor = currentTheme.textPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Copy Debug Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = "Copies client, quality, per-client failures, fallback chain and timestamps for recent downloads. Tokens, signatures and cookies are redacted.",
+                        fontSize = 10.sp,
+                        color = currentTheme.textMuted
+                    )
                 }
             }
 

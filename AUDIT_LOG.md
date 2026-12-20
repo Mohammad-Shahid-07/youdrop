@@ -2829,3 +2829,84 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - [x] `DownloadEnginePreferences`, `SettingsScreen`, and `DownloadEngineExecutor` docs/UI describe yt-dlp Fast vs Compatibility behavior.
 - [x] `:app:compileDebugKotlin`, `:app:lintAnalyzeDebug`, and `:app:assembleRelease` (`lintVitalRelease`) passed.
 - [ ] On-device smoke test of Fast and Compatibility YouTube downloads, authenticated fallback, and failure message display.
+
+---
+
+## Audit Entry - December 20, 2026: Native VisionOS/InnerTube FastDirect Restore and Redacted Diagnostics (Phases 0-2)
+
+- **Date/Time**: 2026-12-20T18:41:35+05:30
+- **Scope**: Restore native VisionOS/InnerTube direct downloads with FFmpeg stream-copy muxing in Fast and Compatibility modes for all exact codec/audio/container combinations, keep yt-dlp defaults as the mandatory fallback, and add per-download redacted diagnostics persisted in Room and copyable from Settings.
+
+### 1. Timestamp & Target Files/Components
+
+- **New `app/src/main/java/com/youdrop/app/core/extractor/DirectStreamValidator.kt`**: eligibility checks for plain HTTPS `googlevideo.com` URLs, rejecting `.m3u8`/HLS, `signatureCipher`, non-HTTPS and URLs with <=60 s of `expire=` lifetime remaining; helpers `directFormatUrl`, `directUrl`, `isNotExpired`, `expiryRemainingSeconds`, `eligibilityReason`.
+- **New `app/src/main/java/com/youdrop/app/core/extractor/DirectStreamRefresher.kt`**: re-mints direct video/audio sources once for a queued task via `InnerTubeFastClient.fetchPlayerResponseDetailed`; strict format selection (exact itag preferred; target height + codec for video; audio container, audioTrackId and bitrate tolerance for audio); exposes per-client attempt lines and `describe()`.
+- **New `app/src/main/java/com/youdrop/app/core/diagnostics/DownloadDiagnostics.kt`**: timestamped log formatting (`format(message, tag = "diag")`, `formatAt`), secret redaction for query/inline signatures, PO Tokens, visitor data, cookies and bearer values, compact URL descriptions (`describeUrl`, `redactUrl`), and log trimming.
+- **New `app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**: builds the Settings debug report with app/device/engine/yt-dlp versions, PO Token/visitorData presence flags, and up to 15 recent task timelines; whole report passes through `DownloadDiagnostics.redact`.
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**: client profiles (`VISIONOS` -> `IOS` -> `ANDROID` -> `ANDROID_VR`) with explicit client name/version headers; sends captured PO Token in `serviceIntegrityDimensions.poToken` for every client; cookies only for session-aware profiles; `streamHeaders` matches `User-Agent`, `X-YouTube-Client-*`, `X-Goog-Visitor-Id`, `Origin` and `Referer` to the minting client without cookies; returns `PlayerFetchOutcome` with per-client attempt diagnostics.
+- **`app/src/main/java/com/youdrop/app/core/webview/WebViewSessionManager.kt` / `YouTubeJsScripts.kt`**: PO Token accepted even without a client name (defaults to `web`); JS records `lastPlayerRequestClientName`/`lastCapturedPoToken`, injects the PO Token into the in-page VISIONOS player fetch, tags that response `__youdropClientKey='VISIONOS'`, and captures client names from intercepted player requests.
+- **`app/src/main/java/com/youdrop/app/core/extractor/DualEngineMetadataResolver.kt` / `FormatModels.kt`**: WebView client provenance, single-result completeness checks, audio-only resolution, diagnostics accumulation, and `DirectStreamSource` / `DownloadRequestSpec` direct container/codec/client/format/diagnostics fields.
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**: downloads from already-resolved sources with client-matched headers and no cookies; Fast mode opens 6 video + 2 audio sockets (8 total), Compatibility mode runs video then audio on one connection; container-aware temp files (`.mp4/.webm/.m4a`) and `.vgstate` resume sidecars; FFmpeg `-c copy` for every pair, `MediaMuxer` only for MP4 + AAC/H.264 -> MP4; throws `StreamUrlDeadException` for HTTP 403/410.
+- **`app/src/main/java/com/youdrop/app/core/engine/DirectJvmStreamDownloader.kt`**: accepts resolved video/audio sources and uses per-source client-matched headers; single-connection download plus FFmpeg `-c copy` mux/remux; throws `StreamUrlDeadException` on 403/410 probe/connect/chunk responses; falls back to `StreamInfo` only when no sources are supplied.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: native gate now requires a captured PO Token for YouTube; exactMatchReason validates freshness, audio-only container constraints (`.m4a` = mp4, `.webm` = webm), requested codec/audio container/audio track and output container; start-of-download validation with one `tryRefresh` on missing/expired/403/410 (Fast and DirectJvm retry once after refresh); Fast-first in Fast mode, DirectJvm-first in Compatibility mode; yt-dlp Stage 1 public defaults then Stage 2 authenticated fallback remain mandatory; records diagnostics at start/refresh/fast/jvm/native/ytdlp1/ytdlp2/error.
+- **`app/src/main/java/com/youdrop/app/core/database/AppDatabase.kt` / `DownloadTaskEntity.kt` / `DownloadDao.kt`**: Room v9 with additive `MIGRATION_8_9` adding direct video/audio client, format id, container and codec columns plus `diagnosticsLog TEXT NOT NULL DEFAULT ''`; DAO methods `getRecentTasksForDiagnostics`, `appendDiagnostics`, `replaceDiagnostics`.
+- **`app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt` / `QualityPickerViewModel.kt` / `DownloadQueueWorker.kt`**: propagate direct source metadata and redacted resolution diagnostics for single tasks, playlists, batch URLs and lazy playlist expansion; worker appends timestamped picked/failed/completed lines.
+- **`app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`**: updated engine description and added **Copy Debug Diagnostics** button that copies `DebugReportBuilder.build(context)` and confirms with a toast.
+
+### 2. Technical Rationale
+
+- Native direct downloads avoid yt-dlp startup/extraction overhead only when they can reuse the exact stream pair the picker resolved. Re-minting unsigned or expired URLs silently, falling back to different clients, or substituting a different codec/audio track is what caused HTTP 403/410 failures and mismatched files.
+- PO Tokens are bound to the client that minted them. Sending the captured token on every native/InnerTube request and skipping the native engine entirely when no PO Token exists prevents guaranteed-403 attempts while keeping yt-dlp as the universal fallback.
+- Container/codec combinations are never guessed: native eligibility requires an exact container/codec/audio-track match. Any mismatch or missing/expired URL falls back to yt-dlp defaults. MP4/MKV/WebM merges use FFmpeg `-c copy`; `MediaMuxer` is limited to the safe H.264 + AAC -> MP4 path.
+- Diagnostics must be useful without leaking secrets: tokens, signatures, cookies and visitor/session identifiers are redacted before persistence/export, while client names, itags, codecs, HTTP codes, timings, URL expiry shape and fallback decisions are retained.
+
+### 3. Architecture & State Flow
+
+1. **WebView session** (`WebViewSessionManager` / `YouTubeJsScripts`): intercepts player requests to capture `poToken`, `clientName` and `visitorData`; the in-page VISIONOS request carries the captured PO Token and returns tagged player JSON.
+2. **Metadata resolution** (`DualEngineMetadataResolver` -> `QualityPickerViewModel`): extracts direct video/audio URLs with client provenance, format IDs, containers and codecs, resolves audio-only options, and records redacted resolution diagnostics into the task spec.
+3. **Queue persistence** (`QueueRepository`, Room v9): stores direct source fields and diagnostics per task; playlist/batch tasks carry request-level spec fields and resolve/refresh direct URLs at download time.
+4. **Download start** (`DownloadEngineExecutor`): validates stored URLs (`DirectStreamValidator`), refreshes once via `DirectStreamRefresher` when missing/expired, and records the start summary and per-client refresh attempts.
+5. **Native attempts**: Fast mode tries `FastDirectDownloader` (6 video + 2 audio sockets) then `DirectJvmStreamDownloader`; Compatibility mode tries `DirectJvmStreamDownloader` (single connection, video then audio) then `FastDirectDownloader` with concurrency 1. A 403/410 `StreamUrlDeadException` triggers one refresh and one retry. Partial artifacts are cleaned before yt-dlp.
+6. **yt-dlp fallback**: Stage 1 public defaults; Stage 2 authenticated fallback with cookies, visitor data, client-scoped PO Token and rebuilt safe selector; concurrency 8/1 matches Fast/Compatibility; resume markers (`fast`, `jvm`, `ytdlp1`, `ytdlp2`) preserved.
+7. **Diagnostics export**: every stage appends timestamped redacted lines to `DownloadTaskEntity.diagnosticsLog`; Settings -> **Copy Debug Diagnostics** copies the generated redacted report for pasting into chat.
+
+### 4. Code / Schema Specification
+
+- `DirectStreamValidator.isEligibleUrl(url)`: HTTPS only; host must be `googlevideo.com` or `*.googlevideo.com`; rejects `signatureCipher`, `.m3u8`, `/manifest/hls`; requires `expire` at least 60 s in the future.
+- `DirectStreamRefresher.refresh(videoId, preferredVideoFormatId, preferredAudioFormatId, targetHeight, audioOnly, preferredVideoCodec, preferredAudioContainer, preferredAudioBitrateKbps, preferredOutputContainer, preferredAudioTrackId)`: returns `RefreshedStreams(video, audio, clientKey, attempts, note)`; never substitutes non-matching audio tracks or containers.
+- `FastDirectDownloader.downloadFast(taskId, videoUrl, audioUrl, outputFile, videoSource, audioSource, concurrency = 8, onProgress)`: `Result<File>`; `concurrency` clamped 1..8; audio sockets = 2 when concurrency >= 3; single-stream path writes `<output>.part` + `.part.vgstate`; mux path writes `<base>_temp_v.<ext>.part` / `<base>_temp_a.<ext>.part` and `<base>_temp_v.vgstate` / `<base>_temp_a.vgstate`.
+- `DownloadEngineExecutor.exactMatchReason()`: audio-only accepts `.m4a` with `mp4` container and `.webm` with `webm` container; muxed video must match output container; video+audio must match requested video codec family, requested audio container, and resulting container (`mp4`, `webm` or `mkv`).
+- `DownloadEngineExecutor.isDeadStreamFailure(error)`: true for `FastDirectDownloader.StreamUrlDeadException` or `HTTP 403`/`HTTP 410` in the cause chain; one `tryRefresh` per task.
+- `DownloadTaskEntity` v9 additions: `directVideoClientKey`, `directVideoFormatId`, `directVideoContainer`, `directVideoCodec`, `directAudioClientKey`, `directAudioFormatId`, `directAudioContainer`, `directAudioCodec`, `diagnosticsLog`.
+- `DownloadDao.appendDiagnostics(id, line)` appends with newline; `DebugReportBuilder.build(context)` returns redacted report with header metadata and recent task timelines.
+
+### 5. Edge Cases & Anti-Bot Defenses Covered
+
+- No native YouTube attempt without a captured PO Token (`nativeAllowed = !isYouTube || hasPoToken`).
+- Every native/InnerTube request sends the captured PO Token; WebView cookies are sent only on player requests for session-aware profiles and never to `googlevideo` stream URLs.
+- Client-matched `User-Agent`, client headers, `X-Goog-Visitor-Id`, `Origin` and `Referer` are derived from the URL's minting client (`profileForStreamUrl`), not a global default.
+- Expired or missing URLs are re-minted at most once; 403/410 during FastDirect, DirectJvm probe/connect/chunk or refresh failure falls through to yt-dlp instead of looping.
+- Audio-only `.mp3`/`.aac`/`.opus`/`.flac` and any codec/container/track mismatch bypass native and use yt-dlp transcode/remux.
+- Temp file extensions reflect the actual delivery container, preventing FFmpeg from reading WebM/Opus under `.mp4`/`.m4a` names; `MediaMuxer` requires MP4 + H.264 + AAC.
+- Pause/cancellation is rethrown from `FastDirectDownloader` and checked before each native attempt; `.part`/`.vgstate` resume state preserved until completion.
+- Diagnostics persist only after redaction; Settings export redacts the entire report again.
+
+### 6. Verification
+
+- `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL` in 5m 56s (only Android `UrlQuerySanitizer`/`WebSettings.databaseEnabled` deprecation warnings).
+- `git diff --check` clean.
+- Release APKs rebuilt (2026-12-20 18:46): arm64-v8a 64,793,617 bytes; armeabi-v7a 57,624,871 bytes; x86_64 67,800,698 bytes; universal 225,255,084 bytes. arm64-v8a staged at `C:\Users\Tofik\AppData\Local\Temp\opencode\youdrop-phase02\youdrop-phase02-arm64-v8a-release.apk` (SHA-256 `DF8819FD32D07C8F344C143188A44C5B846F51BE065677146CAB4A59A7AEF1E0`).
+- JS injection script syntax verified with `node --check` (`JS syntax OK`).
+- **Not verified on-device**: `adb devices` shows no attached device, so live PO Token capture, native VisionOS/FastDirect download, 403 refresh/fallback, and Settings copy export still require device smoke testing (capture `adb logcat` or use Settings -> Copy Debug Diagnostics).
+
+### 7. Supervisor Review Checklist
+
+- [x] Native VisionOS/InnerTube + FastDirect restored for all exact codec/audio/container combinations; yt-dlp defaults remain mandatory fallback with no hardcoded `player_client` overrides.
+- [x] PO Token sent on every native client and required before native YouTube attempts; absent PO Token skips native and uses yt-dlp.
+- [x] Direct URLs validated at start and re-minted once via `DirectStreamRefresher`; 403/410 handled with one refresh/retry then fallback.
+- [x] Client-matched headers on stream requests; no WebView cookies sent to googlevideo.
+- [x] Fast = 8 connections (6 video + 2 audio); Compatibility = single connection sequential video then audio; FFmpeg `-c copy` for all merges except MP4 H.264/AAC `MediaMuxer` fast path.
+- [x] Exact codec/audio/container matching enforced; no silent track/container substitution; audio-only native limited to `.m4a`/`.webm`.
+- [x] Room v8 -> v9 migration additive; diagnostics persisted per task for all queue creation paths.
+- [x] Settings "Copy Debug Diagnostics" copies redacted report with client/quality/failure/fallback/timestamps.
+- [ ] On-device smoke test of Fast/Compatibility native download, PO Token capture, fallback, and logcat capture.

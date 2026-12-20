@@ -6,6 +6,7 @@ import androidx.work.WorkerParameters
 import com.youdrop.app.core.database.AppDatabase
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailImageLoader
@@ -75,6 +76,15 @@ class DownloadQueueWorker(
                                 if (fresh?.status != TaskStatus.PENDING) continue
 
                                 dao.updateStatus(task.id, TaskStatus.DOWNLOADING)
+                                runCatching {
+                                    dao.appendDiagnostics(
+                                        task.id,
+                                        DownloadDiagnostics.format(
+                                            message = "picked status=DOWNLOADING queueGroup=${task.queueGroup} queueIndex=${task.queueIndex}",
+                                            tag = "worker"
+                                        )
+                                    )
+                                }
 
                                 val job = launch {
                                     try {
@@ -91,7 +101,17 @@ class DownloadQueueWorker(
                                                 dao.updateStatus(task.id, TaskStatus.PENDING)
                                                 Timber.i("DownloadQueueWorker: Worker stopped or cancelled; reset task %s to PENDING", task.id)
                                             } else {
-                                                dao.markFailed(task.id, e.localizedMessage ?: "Download failed")
+                                                val failureText = e.localizedMessage ?: "Download failed"
+                                                runCatching {
+                                                    dao.appendDiagnostics(
+                                                        task.id,
+                                                        DownloadDiagnostics.format(
+                                                            message = "failed: ${e.javaClass.simpleName}: ${DownloadDiagnostics.redact(failureText)}",
+                                                            tag = "worker"
+                                                        )
+                                                    )
+                                                }
+                                                dao.markFailed(task.id, failureText)
                                                 DownloadNotificationManager.cancelProgressNotification(applicationContext, task.id)
                                             }
                                         }
@@ -226,6 +246,15 @@ class DownloadQueueWorker(
             ?: nextTask.totalBytes
 
         // Update database to COMPLETED with real file size on disk
+        runCatching {
+            dao.appendDiagnostics(
+                nextTask.id,
+                DownloadDiagnostics.format(
+                    message = "completed export=${DownloadDiagnostics.redact(exportResult.displayPath)} bytes=$actualBytes",
+                    tag = "worker"
+                )
+            )
+        }
         dao.markCompleted(nextTask.id, exportResult.contentUri, exportResult.displayPath, actualBytes)
 
         // Clean up app-private work dir only if the file was copied to external storage

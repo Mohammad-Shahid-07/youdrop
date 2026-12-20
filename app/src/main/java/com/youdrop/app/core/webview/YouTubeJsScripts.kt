@@ -166,7 +166,19 @@ object YouTubeJsScripts {
     // SECTION 1: BotGuard Tokens & uBlock-Origin json-prune Sanitization
     // =========================================================================
 
-    function extractTokensFromPayload(payload) {
+    var lastPlayerRequestClientName = '';
+    var lastCapturedPoToken = '';
+
+    function clientNameFromPayload(payload) {
+        try {
+            return payload && payload.context && payload.context.client &&
+                payload.context.client.clientName ? payload.context.client.clientName : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function extractTokensFromPayload(payload, fallbackClientName) {
         if (!payload || typeof payload !== 'object') return;
         try {
             var poToken = null;
@@ -175,6 +187,7 @@ object YouTubeJsScripts {
 
             if (payload.serviceIntegrityDimensions && payload.serviceIntegrityDimensions.poToken) {
                 poToken = payload.serviceIntegrityDimensions.poToken;
+                lastCapturedPoToken = poToken;
             }
             if (payload.context && payload.context.client) {
                 if (payload.context.client.visitorData) {
@@ -184,6 +197,9 @@ object YouTubeJsScripts {
                     clientName = payload.context.client.clientName;
                 }
             }
+            if (!clientName && fallbackClientName) clientName = fallbackClientName;
+            if (!clientName && lastPlayerRequestClientName) clientName = lastPlayerRequestClientName;
+            if (clientName) lastPlayerRequestClientName = clientName;
 
             if (poToken || visitorData) {
                 if (window.YouDropBridge && window.YouDropBridge.onSessionTokens) {
@@ -319,7 +335,7 @@ object YouTubeJsScripts {
             };
             if (visitor) client.visitorData = visitor;
 
-            var body = JSON.stringify({
+            var bodyPayload = {
                 videoId: wantedVid,
                 context: { client: client },
                 playbackContext: {
@@ -327,18 +343,24 @@ object YouTubeJsScripts {
                         html5Preference: 'HTML5_PREF_WANTS'
                     }
                 }
-            });
+            };
+            if (lastCapturedPoToken) {
+                bodyPayload.serviceIntegrityDimensions = { poToken: lastCapturedPoToken };
+            }
+            var body = JSON.stringify(bodyPayload);
 
             var resp = await window.fetch('/youtubei/v1/player?prettyPrint=false', {
                 method: 'POST',
                 headers: headers,
                 body: body,
-                credentials: 'omit'
+                credentials: 'omit',
+                __youdropInternal: true
             });
 
             if (resp.ok) {
                 var json = await resp.json();
                 if (json && json.playabilityStatus && json.playabilityStatus.status === 'OK' && json.streamingData) {
+                    json.__youdropClientKey = 'VISIONOS';
                     return json;
                 }
             }
@@ -394,12 +416,16 @@ object YouTubeJsScripts {
 
     var originalFetch = window.fetch;
     window.fetch = function(input, init) {
+        var isInternalVisionOs = !!(init && init.__youdropInternal);
         try {
             var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-            if (url.indexOf('/youtubei/v1/player') !== -1 && init && init.body) {
+            if (!isInternalVisionOs && url.indexOf('/youtubei/v1/player') !== -1 && init && init.body) {
                 try {
                     var bodyObj = JSON.parse(init.body);
-                    extractTokensFromPayload(bodyObj);
+                    var reqClient = clientNameFromPayload(bodyObj);
+                    if (reqClient) lastPlayerRequestClientName = reqClient;
+                    extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName);
+                    window.__youDropLastPlayerClient = reqClient || lastPlayerRequestClientName;
                 } catch (e) {}
             }
         } catch (e) {}
@@ -407,11 +433,11 @@ object YouTubeJsScripts {
         return originalFetch.apply(this, arguments).then(function(response) {
             try {
                 var respUrl = response.url || (typeof input === 'string' ? input : '');
-                if (respUrl.indexOf('/youtubei/v1/player') !== -1) {
+                if (!isInternalVisionOs && respUrl.indexOf('/youtubei/v1/player') !== -1) {
                     return response.clone().text().then(function(text) {
                         try {
                             var data = JSON.parse(text);
-                            extractTokensFromPayload(data);
+                            extractTokensFromPayload(data, window.__youDropLastPlayerClient || lastPlayerRequestClientName);
                             sanitizePlayerResponse(data);
 
                             if (data && data.videoDetails && data.videoDetails.videoId) {
@@ -443,6 +469,7 @@ object YouTubeJsScripts {
     var originalSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function(method, url) {
         this.__youdropUrl = url;
+        this.__youdropPlayerClientName = '';
         return originalOpen.apply(this, arguments);
     };
     XMLHttpRequest.prototype.send = function(body) {
@@ -450,7 +477,10 @@ object YouTubeJsScripts {
             if (this.__youdropUrl && this.__youdropUrl.indexOf('/youtubei/v1/player') !== -1 && body) {
                 try {
                     var bodyObj = JSON.parse(body);
-                    extractTokensFromPayload(bodyObj);
+                    var reqClient = clientNameFromPayload(bodyObj);
+                    if (reqClient) lastPlayerRequestClientName = reqClient;
+                    this.__youdropPlayerClientName = reqClient;
+                    extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName);
                 } catch (e) {}
             }
         } catch (e) {}
@@ -461,7 +491,7 @@ object YouTubeJsScripts {
                 if (xhr.readyState === 4) {
                     try {
                         var data = JSON.parse(xhr.responseText);
-                        extractTokensFromPayload(data);
+                        extractTokensFromPayload(data, xhr.__youdropPlayerClientName || lastPlayerRequestClientName);
                         sanitizePlayerResponse(data);
                         if (data && data.videoDetails && data.videoDetails.videoId) {
                             window.__youdropLatestPlayerResponse = data;

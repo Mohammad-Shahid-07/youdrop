@@ -4,6 +4,7 @@ import java.util.UUID
 
 enum class ResolutionSource(val displayName: String) {
     TIER_1_WEBVIEW_MEMORY("Tier 1: WebView Memory (<50ms)"),
+    TIER_2_INNERTUBE("Tier 2: InnerTube API (~300ms)"),
     TIER_2_NEWPIPE_JVM("Tier 2: Warm JVM (~300ms)"),
     TIER_3_SMART_PRESET("Tier 3: Smart Preset Fallback")
 }
@@ -20,7 +21,18 @@ data class VideoQualityOption(
     val formatSelector: String,
     val directStreamUrl: String? = null,
     val matchedAudioStreamUrl: String? = null,
-    val isMuxed: Boolean = false
+    val isMuxed: Boolean = false,
+    /** YouTube format itag when the response supplied one. */
+    val formatId: String? = null,
+    /** Client that minted [directStreamUrl] (VISIONOS/IOS/ANDROID/WEBVIEW/NEWPIPE/PRESET). */
+    val clientKey: String? = null,
+    /** Resolution tier that produced this option. */
+    val provenance: ResolutionSource? = null,
+    /** Metadata of the paired/matched audio stream URL (when it differs from the chosen audio). */
+    val matchedAudioFormatId: String? = null,
+    val matchedAudioClientKey: String? = null,
+    val matchedAudioContainer: String? = null,
+    val matchedAudioCodec: String? = null
 ) {
     val formattedSize: String
         get() = formatBytes(if (estimatedTotalBytes > 0L) estimatedTotalBytes else (videoOnlyBytes + audioStreamBytes))
@@ -43,7 +55,14 @@ data class AudioQualityOption(
     /** NewPipe's AudioTrackType name (ORIGINAL, DUBBED, DESCRIPTIVE, SECONDARY). */
     val audioTrackType: String? = null,
     /** True for YouTube's default / original audio track. */
-    val isDefaultTrack: Boolean = false
+    val isDefaultTrack: Boolean = false,
+    /** Actual delivery container of the raw stream ("mp4" for M4A, "webm" for Opus). */
+    val container: String? = null,
+    /** Raw player-response MIME type (e.g. audio/webm; codecs="opus"). */
+    val mimeType: String? = null,
+    val formatId: String? = null,
+    val clientKey: String? = null,
+    val provenance: ResolutionSource? = null
 ) {
     val formattedSize: String
         get() = formatBytes(estimatedBytes)
@@ -91,6 +110,8 @@ sealed interface ResolvedMediaInfo {
     val audioOptions: List<AudioQualityOption>
     val thumbnailUrl: String?
     val durationSeconds: Long
+    /** Human-readable resolution timeline (already redacted) persisted with the download task. */
+    val diagnostics: List<String> get() = emptyList()
 
     data class SingleVideo(
         val videoId: String,
@@ -103,7 +124,8 @@ sealed interface ResolvedMediaInfo {
         override val audioOptions: List<AudioQualityOption>,
         val sponsorSegments: List<Pair<Long, Long>> = emptyList(),
         override val source: ResolutionSource,
-        override val resolutionTimeMs: Long
+        override val resolutionTimeMs: Long,
+        override val diagnostics: List<String> = emptyList()
     ) : ResolvedMediaInfo
 
     data class PlaylistOrChannel(
@@ -118,7 +140,8 @@ sealed interface ResolvedMediaInfo {
         override val videoOptions: List<VideoQualityOption>,
         override val audioOptions: List<AudioQualityOption>,
         override val source: ResolutionSource,
-        override val resolutionTimeMs: Long
+        override val resolutionTimeMs: Long,
+        override val diagnostics: List<String> = emptyList()
     ) : ResolvedMediaInfo {
         override val durationSeconds: Long
             get() = items.filter { it.isSelected }.sumOf { it.durationSeconds }
@@ -133,7 +156,8 @@ sealed interface ResolvedMediaInfo {
         override val videoOptions: List<VideoQualityOption>,
         override val audioOptions: List<AudioQualityOption>,
         override val source: ResolutionSource = ResolutionSource.TIER_3_SMART_PRESET,
-        override val resolutionTimeMs: Long = 0L
+        override val resolutionTimeMs: Long = 0L,
+        override val diagnostics: List<String> = emptyList()
     ) : ResolvedMediaInfo
 }
 
@@ -178,7 +202,34 @@ data class DownloadRequestSpec(
     val mergeAudioExtension: String? = null,
     /** Exact bitrate of the chosen merge-audio stream, when the user picked one. */
     val mergeAudioBitrateKbps: Int? = null,
+    /** Resolution timeline captured before the task was queued (already redacted). */
+    val resolutionDiagnostics: List<String> = emptyList(),
+    /** Client that minted directVideoUrl (VISIONOS/IOS/ANDROID/WEB/WEBVIEW/NEWPIPE). */
+    val directVideoClientKey: String? = null,
+    val directVideoFormatId: String? = null,
+    val directVideoContainer: String? = null,
+    val directVideoCodec: String? = null,
+    val directAudioClientKey: String? = null,
+    val directAudioFormatId: String? = null,
+    val directAudioContainer: String? = null,
+    val directAudioCodec: String? = null,
     val createdAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * One concrete direct media stream plus the client context that minted its URL.
+ *
+ * googlevideo signatures are tied to the requesting client, so the downloader must use the
+ * exact User-Agent / client headers / visitorData from [clientKey] instead of a hardcoded UA.
+ */
+data class DirectStreamSource(
+    val url: String,
+    val clientKey: String,
+    val formatId: String? = null,
+    /** Actual delivery container: "mp4" or "webm". */
+    val container: String = "mp4",
+    val codec: String? = null,
+    val visitorData: String? = null
 )
 
 fun formatBytes(bytes: Long): String {

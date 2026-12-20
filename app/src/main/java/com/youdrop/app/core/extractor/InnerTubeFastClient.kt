@@ -2,6 +2,8 @@ package com.youdrop.app.core.extractor
 
 import android.webkit.CookieManager
 import com.youdrop.app.App
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
+import com.youdrop.app.core.network.NetworkConstants
 import com.youdrop.app.core.webview.WebViewSessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,11 +16,11 @@ import java.util.concurrent.TimeUnit
 
 /**
  * High-Speed InnerTube API Client (<250ms).
- * Directly invokes /youtubei/v1/player to extract unthrottled streamingData with direct URLs,
- * bypassing heavy HTML scraping, NewPipe cold starts, and Python yt-dlp initialization.
  *
- * Implements 2026 multi-client fallback strategy (VISIONOS -> IOS -> ANDROID)
- * to avoid 60s playback cutoff from ANDROID_VR and DroidGuard 403 blocks.
+ * VISIONOS is tried first because it is currently the only native client that reliably returns
+ * plain googlevideo URLs (ANDROID_VR and the classic mobile clients increasingly answer 403).
+ * Every strategy sends the captured PO Token when available; clients that cannot use the WebView
+ * session never receive its cookies.
  */
 object InnerTubeFastClient {
 
@@ -27,17 +29,14 @@ object InnerTubeFastClient {
 
     private val fastHttpClient by lazy {
         App.sharedOkHttpClient.newBuilder()
-            // A cold YouTube player response can take 2-3 seconds on mobile networks.
-            // The previous 2.5s ceiling timed out before a valid response arrived, which
-            // silently dropped the picker into fixed-size presets.
             .callTimeout(6000, TimeUnit.MILLISECONDS)
             .connectTimeout(3000, TimeUnit.MILLISECONDS)
             .readTimeout(6000, TimeUnit.MILLISECONDS)
             .build()
     }
 
-    private data class InnerTubeClientConfig(
-        val name: String,
+    data class ClientProfile(
+        val key: String,
         val clientName: String,
         val clientVersion: String,
         val userAgent: String,
@@ -47,7 +46,35 @@ object InnerTubeFastClient {
         val osName: String? = null,
         val osVersion: String? = null,
         val androidSdkVersion: Int? = null,
-        val supportsWebCookies: Boolean = false
+        val supportsWebCookies: Boolean = false,
+        val origin: String? = null,
+        val referer: String? = null
+    )
+
+    data class ClientAttempt(
+        val clientKey: String,
+        val httpCode: Int?,
+        val playabilityStatus: String?,
+        val reason: String,
+        val elapsedMs: Long,
+        val hasDirectVideo: Boolean = false,
+        val hasDirectAudio: Boolean = false,
+        val success: Boolean = false
+    ) {
+        fun toLogLine(): String = DownloadDiagnostics.format(
+            "client=$clientKey http=${httpCode ?: "-"} playability=${playabilityStatus ?: "-"} " +
+                "video=${DownloadDiagnostics.booleanLabel(hasDirectVideo)} " +
+                "audio=${DownloadDiagnostics.booleanLabel(hasDirectAudio)} " +
+                "time=${elapsedMs}ms result=$reason",
+            tag = "innertube"
+        )
+    }
+
+    data class PlayerFetchOutcome(
+        val json: JSONObject?,
+        val clientKey: String?,
+        val attempts: List<String>,
+        val elapsedMs: Long
     )
 
     val httpClient: okhttp3.OkHttpClient get() = fastHttpClient
@@ -55,155 +82,292 @@ object InnerTubeFastClient {
     const val VISIONOS_USER_AGENT =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
-    private val clientStrategies = listOf(
-        // 1. IOS (Clean direct MP4/AAC streams; current versions still pass without a login)
-        InnerTubeClientConfig(
-            name = "IOS",
-            clientName = "IOS",
-            clientVersion = "20.10.4",
-            userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            clientNumberHeader = "5",
-            deviceMake = "Apple",
-            deviceModel = "iPhone16,2",
-            osName = "iPhone",
-            osVersion = "18.3.2.22D82",
-            supportsWebCookies = false
-        ),
-        // 2. ANDROID (Native mobile streams; also returns direct URLs for most videos)
-        InnerTubeClientConfig(
-            name = "ANDROID",
-            clientName = "ANDROID",
-            clientVersion = "20.10.38",
-            userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
-            clientNumberHeader = "3",
-            androidSdkVersion = 35,
-            osName = "Android",
-            osVersion = "15",
-            supportsWebCookies = false
-        ),
-        // 3. VISIONOS (session-aware fallback for videos that require the WebView cookies)
-        InnerTubeClientConfig(
-            name = "VISIONOS",
-            clientName = "VISIONOS",
-            clientVersion = "1.02",
-            userAgent = VISIONOS_USER_AGENT,
-            clientNumberHeader = "101",
-            deviceMake = "Apple",
-            deviceModel = "RealityDevice17,1",
-            osName = "visionOS",
-            osVersion = "26.5.23O471",
-            supportsWebCookies = true
-        ),
-        // 4. ANDROID_VR (Oculus Quest 3)
-        InnerTubeClientConfig(
-            name = "ANDROID_VR",
-            clientName = "ANDROID_VR",
-            clientVersion = "1.60.19",
-            userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007.A1; Cronet/132.0.6808.3)",
-            clientNumberHeader = "28",
-            deviceMake = "Meta",
-            deviceModel = "Quest 3",
-            osName = "Android",
-            osVersion = "14",
-            androidSdkVersion = 34,
-            supportsWebCookies = false
-        )
+    private val webProfile = ClientProfile(
+        key = "WEB",
+        clientName = "WEB",
+        clientVersion = "2.20241018.01.00",
+        userAgent = NetworkConstants.activeUserAgent,
+        clientNumberHeader = "1",
+        supportsWebCookies = true,
+        origin = "https://www.youtube.com",
+        referer = "https://www.youtube.com/"
     )
 
-    suspend fun fetchPlayerResponse(videoId: String): JSONObject? = withContext(Dispatchers.IO) {
+    private val mwebProfile = ClientProfile(
+        key = "MWEB",
+        clientName = "MWEB",
+        clientVersion = "2.20241018.01.00",
+        userAgent = NetworkConstants.activeUserAgent,
+        clientNumberHeader = "2",
+        supportsWebCookies = true,
+        origin = "https://m.youtube.com",
+        referer = "https://m.youtube.com/"
+    )
+
+    private val visionOsProfile = ClientProfile(
+        key = "VISIONOS",
+        clientName = "VISIONOS",
+        clientVersion = "1.02",
+        userAgent = VISIONOS_USER_AGENT,
+        clientNumberHeader = "101",
+        deviceMake = "Apple",
+        deviceModel = "RealityDevice17,1",
+        osName = "visionOS",
+        osVersion = "26.5.23O471",
+        supportsWebCookies = true,
+        origin = "https://www.youtube.com",
+        referer = "https://www.youtube.com/"
+    )
+
+    private val iosProfile = ClientProfile(
+        key = "IOS",
+        clientName = "IOS",
+        clientVersion = "20.10.4",
+        userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        clientNumberHeader = "5",
+        deviceMake = "Apple",
+        deviceModel = "iPhone16,2",
+        osName = "iPhone",
+        osVersion = "18.3.2.22D82"
+    )
+
+    private val androidProfile = ClientProfile(
+        key = "ANDROID",
+        clientName = "ANDROID",
+        clientVersion = "20.10.38",
+        userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+        clientNumberHeader = "3",
+        androidSdkVersion = 35,
+        osName = "Android",
+        osVersion = "15"
+    )
+
+    private val androidVrProfile = ClientProfile(
+        key = "ANDROID_VR",
+        clientName = "ANDROID_VR",
+        clientVersion = "1.60.19",
+        userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 14; en_US; Quest 3; Build/UP1A.231005.007.A1; Cronet/132.0.6808.3)",
+        clientNumberHeader = "28",
+        deviceMake = "Meta",
+        deviceModel = "Quest 3",
+        osName = "Android",
+        osVersion = "14",
+        androidSdkVersion = 34
+    )
+
+    /** 1DM order: VISIONOS is the only client that still returns plain links reliably. */
+    private val clientStrategies = listOf(visionOsProfile, iosProfile, androidProfile, androidVrProfile)
+
+    fun profileForKey(clientKey: String?): ClientProfile {
+        return when (clientKey?.trim()?.uppercase()) {
+            "VISIONOS" -> visionOsProfile
+            "IOS" -> iosProfile
+            "ANDROID" -> androidProfile
+            "ANDROID_VR" -> androidVrProfile
+            "MWEB" -> mwebProfile
+            "WEB", "WEBVIEW", "TV", "TVHTML5", "NEWPIPE", null, "" -> webProfile
+            else -> visionOsProfile
+        }
+    }
+
+    /** Picks the client that minted a stream URL, using the `c=` query parameter as a fallback. */
+    fun profileForStreamUrl(url: String?, clientKey: String?): ClientProfile {
+        if (!clientKey.isNullOrBlank()) return profileForKey(clientKey)
+        val clientParam = Regex("[?&]c=([A-Za-z0-9_]+)").find(url.orEmpty())
+            ?.groupValues?.getOrNull(1)
+        return profileForKey(clientParam)
+    }
+
+    fun streamHeaders(url: String?, clientKey: String?, visitorData: String? = null): Map<String, String> {
+        val profile = profileForStreamUrl(url, clientKey)
+        val headers = linkedMapOf(
+            "User-Agent" to profile.userAgent,
+            "X-YouTube-Client-Name" to profile.clientNumberHeader,
+            "X-YouTube-Client-Version" to profile.clientVersion
+        )
+        val visitor = visitorData?.takeIf { it.isNotBlank() } ?: WebViewSessionManager.currentVisitorData
+        if (!visitor.isNullOrBlank()) headers["X-Goog-Visitor-Id"] = visitor
+        profile.origin?.let { headers["Origin"] = it }
+        profile.referer?.let { headers["Referer"] = it }
+        return headers
+    }
+
+    suspend fun fetchPlayerResponse(videoId: String): JSONObject? =
+        fetchPlayerResponseDetailed(videoId).json
+
+    /**
+     * Fetches a player response and returns a per-client diagnostic trail even when every client
+     * fails, so the caller can persist exactly why native extraction was abandoned.
+     */
+    suspend fun fetchPlayerResponseDetailed(videoId: String): PlayerFetchOutcome = withContext(Dispatchers.IO) {
+        val startTime = System.currentTimeMillis()
         val poToken = WebViewSessionManager.currentPoToken
         val visitorData = WebViewSessionManager.currentVisitorData
         val webCookies = try {
             CookieManager.getInstance().getCookie("https://www.youtube.com")
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
+        val attempts = mutableListOf<String>()
 
         for (config in clientStrategies) {
-            val startTime = System.currentTimeMillis()
+            val attemptStart = System.currentTimeMillis()
             try {
                 val payload = buildRequestPayload(videoId, config, poToken, visitorData)
                 val requestBuilder = Request.Builder()
                     .url(INNERTUBE_PLAYER_URL)
                     .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .header("User-Agent", config.userAgent)
                     .header("Content-Type", "application/json")
+                    .header("User-Agent", config.userAgent)
                     .header("X-YouTube-Client-Name", config.clientNumberHeader)
                     .header("X-YouTube-Client-Version", config.clientVersion)
 
                 if (!visitorData.isNullOrBlank()) {
                     requestBuilder.header("X-Goog-Visitor-Id", visitorData)
                 }
+                config.origin?.let { requestBuilder.header("Origin", it) }
+                config.referer?.let { requestBuilder.header("Referer", it) }
 
-                // CRITICAL: NEVER attach MWEB browser cookies to ANDROID or IOS mobile clients
+                // Only the session-aware VISIONOS request may carry WebView cookies.
                 if (config.supportsWebCookies && !webCookies.isNullOrBlank()) {
                     requestBuilder.header("Cookie", webCookies)
                 }
 
                 fastHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    val elapsed = System.currentTimeMillis() - startTime
+                    val elapsed = System.currentTimeMillis() - attemptStart
                     if (!response.isSuccessful) {
-                        Timber.d("InnerTubeFastClient [%s]: HTTP %d in %d ms", config.name, response.code, elapsed)
+                        val attempt = ClientAttempt(
+                            clientKey = config.key,
+                            httpCode = response.code,
+                            playabilityStatus = null,
+                            reason = "http-error",
+                            elapsedMs = elapsed
+                        )
+                        attempts += attempt.toLogLine()
+                        Timber.d("InnerTubeFastClient [%s]: HTTP %d in %d ms", config.key, response.code, elapsed)
                         return@use
                     }
 
-                    val bodyStr = response.body?.string() ?: return@use
+                    val bodyStr = response.body?.string() ?: run {
+                        attempts += ClientAttempt(
+                            clientKey = config.key,
+                            httpCode = response.code,
+                            playabilityStatus = null,
+                            reason = "empty-body",
+                            elapsedMs = elapsed
+                        ).toLogLine()
+                        return@use
+                    }
                     val json = JSONObject(bodyStr)
-
-                    // Validate playability
                     val playability = json.optJSONObject("playabilityStatus")
                     val status = playability?.optString("status")
+                    val formatInfo = analyzeDirectFormats(json)
                     if (status != "OK") {
-                        Timber.d("InnerTubeFastClient [%s]: Playability status = %s in %d ms", config.name, status, elapsed)
+                        attempts += ClientAttempt(
+                            clientKey = config.key,
+                            httpCode = response.code,
+                            playabilityStatus = status,
+                            reason = playability?.optString("reason")?.takeIf { it.isNotBlank() }
+                                ?: "playability-not-ok",
+                            elapsedMs = elapsed,
+                            hasDirectVideo = formatInfo.first,
+                            hasDirectAudio = formatInfo.second
+                        ).toLogLine()
+                        Timber.d("InnerTubeFastClient [%s]: Playability status = %s in %d ms", config.key, status, elapsed)
                         return@use
                     }
 
-                    if (hasDirectStreamUrls(json)) {
-                        Timber.i("InnerTubeFastClient [%s]: Successfully resolved direct streams for %s in %d ms!",
-                            config.name, videoId, elapsed)
-                        return@withContext json
-                    } else {
-                        Timber.d("InnerTubeFastClient [%s]: Formats contain signatureCipher or missing direct googlevideo URLs, trying next client...", config.name)
+                    if (formatInfo.first && formatInfo.second) {
+                        attempts += ClientAttempt(
+                            clientKey = config.key,
+                            httpCode = response.code,
+                            playabilityStatus = status,
+                            reason = "success",
+                            elapsedMs = elapsed,
+                            hasDirectVideo = true,
+                            hasDirectAudio = true,
+                            success = true
+                        ).toLogLine()
+                        Timber.i(
+                            "InnerTubeFastClient [%s]: Successfully resolved direct streams for %s in %d ms!",
+                            config.key,
+                            videoId,
+                            elapsed
+                        )
+                        return@withContext PlayerFetchOutcome(
+                            json = json,
+                            clientKey = config.key,
+                            attempts = attempts.toList(),
+                            elapsedMs = System.currentTimeMillis() - startTime
+                        )
                     }
+
+                    attempts += ClientAttempt(
+                        clientKey = config.key,
+                        httpCode = response.code,
+                        playabilityStatus = status,
+                        reason = when {
+                            !formatInfo.first && !formatInfo.second -> "no-direct-formats"
+                            !formatInfo.first -> "no-direct-video"
+                            else -> "no-direct-audio"
+                        },
+                        elapsedMs = elapsed,
+                        hasDirectVideo = formatInfo.first,
+                        hasDirectAudio = formatInfo.second
+                    ).toLogLine()
+                    Timber.d(
+                        "InnerTubeFastClient [%s]: Formats lack eligible direct googlevideo URLs (video=%b audio=%b), trying next client...",
+                        config.key,
+                        formatInfo.first,
+                        formatInfo.second
+                    )
                 }
             } catch (e: Exception) {
-                Timber.d(e, "InnerTubeFastClient [%s]: Request failed for %s", config.name, videoId)
+                val elapsed = System.currentTimeMillis() - attemptStart
+                attempts += ClientAttempt(
+                    clientKey = config.key,
+                    httpCode = null,
+                    playabilityStatus = null,
+                    reason = "exception:${e.javaClass.simpleName}",
+                    elapsedMs = elapsed
+                ).toLogLine()
+                Timber.d(e, "InnerTubeFastClient [%s]: Request failed for %s", config.key, videoId)
             }
         }
 
-        null
+        PlayerFetchOutcome(
+            json = null,
+            clientKey = null,
+            attempts = attempts.toList(),
+            elapsedMs = System.currentTimeMillis() - startTime
+        )
     }
 
-    private fun hasDirectStreamUrls(root: JSONObject): Boolean {
-        val streamingData = root.optJSONObject("streamingData") ?: return false
-        val adaptiveFormats = streamingData.optJSONArray("adaptiveFormats")
+    private fun analyzeDirectFormats(root: JSONObject): Pair<Boolean, Boolean> {
+        val streamingData = root.optJSONObject("streamingData") ?: return false to false
+        val formats = streamingData.optJSONArray("adaptiveFormats")
             ?: streamingData.optJSONArray("formats")
-            ?: return false
+            ?: return false to false
 
         var hasDirectVideo = false
         var hasDirectAudio = false
-
-        for (i in 0 until adaptiveFormats.length()) {
-            val fmt = adaptiveFormats.optJSONObject(i) ?: continue
-            val directUrl = fmt.optString("url")
-            if (directUrl.isNotBlank() && directUrl.contains("googlevideo.com")) {
-                val mime = fmt.optString("mimeType")
-                if (mime.startsWith("video/")) hasDirectVideo = true
-                if (mime.startsWith("audio/")) hasDirectAudio = true
-                // Combined formats (muxed audio+video in 'formats')
-                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) {
-                    hasDirectVideo = true
-                    hasDirectAudio = true
-                }
+        for (i in 0 until formats.length()) {
+            val fmt = formats.optJSONObject(i) ?: continue
+            val directUrl = DirectStreamValidator.directFormatUrl(fmt) ?: continue
+            val mime = fmt.optString("mimeType").lowercase()
+            if (mime.startsWith("video/")) hasDirectVideo = true
+            if (mime.startsWith("audio/")) hasDirectAudio = true
+            if (!mime.startsWith("video/") && !mime.startsWith("audio/")) {
+                hasDirectVideo = true
+                hasDirectAudio = true
             }
         }
-
-        return hasDirectVideo && hasDirectAudio
+        return hasDirectVideo to hasDirectAudio
     }
 
     private fun buildRequestPayload(
         videoId: String,
-        config: InnerTubeClientConfig,
+        config: ClientProfile,
         poToken: String?,
         visitorData: String?
     ): JSONObject {
@@ -212,50 +376,32 @@ object InnerTubeFastClient {
             put("clientVersion", config.clientVersion)
             put("hl", "en")
             put("gl", "US")
-            if (!visitorData.isNullOrBlank()) {
-                put("visitorData", visitorData)
-            }
-            if (config.deviceMake != null) {
-                put("deviceMake", config.deviceMake)
-            }
-            if (config.deviceModel != null) {
-                put("deviceModel", config.deviceModel)
-            }
-            if (config.osName != null) {
-                put("osName", config.osName)
-            }
-            if (config.osVersion != null) {
-                put("osVersion", config.osVersion)
-            }
-            if (config.androidSdkVersion != null) {
-                put("androidSdkVersion", config.androidSdkVersion)
-            }
-        }
-
-        val contextObj = JSONObject().apply {
-            put("client", clientObj)
-        }
-
-        val playbackContextObj = JSONObject().apply {
-            put("contentPlaybackContext", JSONObject().apply {
-                put("html5Preference", "HTML5_PREF_WANTS")
-            })
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+            config.deviceMake?.let { put("deviceMake", it) }
+            config.deviceModel?.let { put("deviceModel", it) }
+            config.osName?.let { put("osName", it) }
+            config.osVersion?.let { put("osVersion", it) }
+            config.androidSdkVersion?.let { put("androidSdkVersion", it) }
         }
 
         val root = JSONObject().apply {
-            put("context", contextObj)
-            put("playbackContext", playbackContextObj)
+            put("context", JSONObject().put("client", clientObj))
+            put(
+                "playbackContext",
+                JSONObject().put(
+                    "contentPlaybackContext",
+                    JSONObject().put("html5Preference", "HTML5_PREF_WANTS")
+                )
+            )
             put("videoId", videoId)
             put("contentCheckOk", true)
             put("racyCheckOk", true)
         }
 
-        // Only attach MWEB poToken if client supports web cookies/session
-        if (config.supportsWebCookies && !poToken.isNullOrBlank()) {
-            val integrityObj = JSONObject().apply {
-                put("poToken", poToken)
-            }
-            root.put("serviceIntegrityDimensions", integrityObj)
+        // Every native/Fast strategy sends the captured PO Token. The user confirmed that
+        // omitting it is what turns otherwise valid googlevideo URLs into HTTP 403 responses.
+        if (!poToken.isNullOrBlank()) {
+            root.put("serviceIntegrityDimensions", JSONObject().put("poToken", poToken))
         }
 
         return root
@@ -272,7 +418,7 @@ object InnerTubeFastClient {
             put("context", JSONObject().apply {
                 put("client", JSONObject().apply {
                     put("clientName", "WEB")
-                    put("clientVersion", "2.20241018.01.00")
+                    put("clientVersion", webProfile.clientVersion)
                     put("hl", "en")
                     put("gl", "US")
                 })
@@ -282,7 +428,7 @@ object InnerTubeFastClient {
 
         val request = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-            .header("User-Agent", VISIONOS_USER_AGENT)
+            .header("User-Agent", NetworkConstants.activeUserAgent)
             .header("Referer", "https://www.youtube.com/playlist?list=$cleanPid")
             .header("Origin", "https://www.youtube.com")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))

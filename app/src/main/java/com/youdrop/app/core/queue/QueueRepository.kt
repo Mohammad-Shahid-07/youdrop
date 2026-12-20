@@ -8,6 +8,7 @@ import androidx.work.WorkManager
 import com.youdrop.app.core.database.AppDatabase
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
@@ -89,7 +90,14 @@ class QueueRepository(private val context: Context) {
                             embedChapters = spec.embedChapters,
                             downloadFolder = spec.downloadFolder,
                             videoCodecPreference = spec.videoCodecPreference,
-                            mergeAudioExtension = spec.mergeAudioExtension
+                            mergeAudioTrackId = spec.mergeAudioTrackId,
+                            mergeAudioTrackName = spec.mergeAudioTrackName,
+                            mergeAudioLanguage = spec.mergeAudioLanguage,
+                            mergeAudioExtension = spec.mergeAudioExtension,
+                            mergeAudioBitrateKbps = spec.mergeAudioBitrateKbps,
+                            diagnosticsLog = DownloadDiagnostics.trimLog(
+                                spec.resolutionDiagnostics.map { DownloadDiagnostics.redact(it) }
+                            ).joinToString("\n")
                         )
                     }
                     dao.insertTasks(entities)
@@ -129,7 +137,14 @@ class QueueRepository(private val context: Context) {
                             embedChapters = spec.embedChapters,
                             downloadFolder = spec.downloadFolder,
                             videoCodecPreference = spec.videoCodecPreference,
-                            mergeAudioExtension = spec.mergeAudioExtension
+                            mergeAudioTrackId = spec.mergeAudioTrackId,
+                            mergeAudioTrackName = spec.mergeAudioTrackName,
+                            mergeAudioLanguage = spec.mergeAudioLanguage,
+                            mergeAudioExtension = spec.mergeAudioExtension,
+                            mergeAudioBitrateKbps = spec.mergeAudioBitrateKbps,
+                            diagnosticsLog = DownloadDiagnostics.trimLog(
+                                spec.resolutionDiagnostics.map { DownloadDiagnostics.redact(it) }
+                            ).joinToString("\n")
                         )
                     }
                     dao.insertTasks(entities)
@@ -170,6 +185,17 @@ class QueueRepository(private val context: Context) {
                     resolvedAudioStreamUrl = spec.resolvedAudioStreamUrl,
                     directVideoUrl = spec.directVideoUrl ?: spec.resolvedVideoStreamUrl,
                     directAudioUrl = spec.directAudioUrl ?: spec.resolvedAudioStreamUrl,
+                    directVideoClientKey = spec.directVideoClientKey,
+                    directVideoFormatId = spec.directVideoFormatId,
+                    directVideoContainer = spec.directVideoContainer,
+                    directVideoCodec = spec.directVideoCodec,
+                    directAudioClientKey = spec.directAudioClientKey,
+                    directAudioFormatId = spec.directAudioFormatId,
+                    directAudioContainer = spec.directAudioContainer,
+                    directAudioCodec = spec.directAudioCodec,
+                    diagnosticsLog = DownloadDiagnostics.trimLog(
+                        spec.resolutionDiagnostics.map { DownloadDiagnostics.redact(it) }
+                    ).joinToString("\n"),
                     isDirectMuxed = spec.isDirectMuxed,
                     videoCodecPreference = spec.videoCodecPreference,
                     mergeAudioTrackId = spec.mergeAudioTrackId,
@@ -277,7 +303,14 @@ class QueueRepository(private val context: Context) {
                     embedSubtitles = spec.embedSubtitles,
                     embedChapters = spec.embedChapters,
                     videoCodecPreference = spec.videoCodecPreference,
-                    mergeAudioExtension = spec.mergeAudioExtension
+                    mergeAudioTrackId = spec.mergeAudioTrackId,
+                    mergeAudioTrackName = spec.mergeAudioTrackName,
+                    mergeAudioLanguage = spec.mergeAudioLanguage,
+                    mergeAudioExtension = spec.mergeAudioExtension,
+                    mergeAudioBitrateKbps = spec.mergeAudioBitrateKbps,
+                    diagnosticsLog = DownloadDiagnostics.trimLog(
+                        spec.resolutionDiagnostics.map { DownloadDiagnostics.redact(it) }
+                    ).joinToString("\n")
                 )
             }
             dao.insertTasks(entities)
@@ -300,6 +333,9 @@ class QueueRepository(private val context: Context) {
                 queueIndex = 0,
                 status = TaskStatus.FAILED,
                 errorMessage = "Failed to load playlist: ${e.localizedMessage ?: "Unknown error"}",
+                diagnosticsLog = DownloadDiagnostics.trimLog(
+                    spec.resolutionDiagnostics.map { DownloadDiagnostics.redact(it) }
+                ).joinToString("\n"),
                 totalBytes = spec.expectedSizeBytes,
                 cutSponsor = spec.cutSponsor,
                 embedSubtitles = spec.embedSubtitles,

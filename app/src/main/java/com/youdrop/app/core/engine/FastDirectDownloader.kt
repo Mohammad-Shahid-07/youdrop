@@ -5,6 +5,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
+import com.youdrop.app.core.extractor.DirectStreamSource
 import com.youdrop.app.core.extractor.InnerTubeFastClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -38,8 +39,11 @@ object FastDirectDownloader {
     /** Spacing between segment start-ups so 8 sockets never open in the same millisecond. */
     private const val SEGMENT_START_STAGGER_MS = 110L
 
-    /** Thrown when the CDN rejects the signature outright; retrying cannot help. */
-    private class StreamUrlDeadException(message: String) : Exception(message)
+    /**
+     * Thrown when the CDN rejects the signature outright; retrying cannot help. The executor
+     * catches this to re-mint the URL once before falling back to yt-dlp.
+     */
+    class StreamUrlDeadException(message: String) : Exception(message)
 
     private val highSpeedDispatcher = Dispatcher().apply {
         maxRequests = 64
@@ -72,43 +76,29 @@ object FastDirectDownloader {
             .build()
     }
 
-    private fun getActiveCookies(): String? {
-        return try {
-            android.webkit.CookieManager.getInstance().getCookie("https://m.youtube.com")
-                ?: android.webkit.CookieManager.getInstance().getCookie("https://www.youtube.com")
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    private fun createStreamRequestBuilder(url: String): Request.Builder {
-        val isMweb = url.contains("c=MWEB") || url.contains("c=WEB")
-        val ua = if (isMweb) com.youdrop.app.core.network.NetworkConstants.activeUserAgent else USER_AGENT
-        val referer = if (isMweb) "https://m.youtube.com/" else "https://www.youtube.com/"
-        val origin = if (isMweb) "https://m.youtube.com" else "https://www.youtube.com"
-
-        val builder = Request.Builder()
-            .url(url)
-            .addHeader("User-Agent", ua)
-            .addHeader("Referer", referer)
-            .addHeader("Origin", origin)
-
-        val cookies = getActiveCookies()
-        if (!cookies.isNullOrBlank()) {
-            builder.addHeader("Cookie", cookies)
-        }
+    /**
+     * Builds the request for one CDN stream using the exact client that minted its URL.
+     *
+     * googlevideo binds signatures to the requesting client, so the User-Agent and
+     * `X-YouTube-Client-*` headers must match. WebView cookies are deliberately not attached:
+     * they belong to the browser session, not to VISIONOS/IOS/ANDROID player requests, and sending
+     * them to googlevideo was part of the old 403 behaviour.
+     */
+    private fun createStreamRequestBuilder(
+        url: String,
+        source: DirectStreamSource? = null
+    ): Request.Builder {
+        val builder = Request.Builder().url(url)
+        InnerTubeFastClient.streamHeaders(url, source?.clientKey, source?.visitorData)
+            .forEach { (name, value) -> builder.addHeader(name, value) }
         return builder
     }
 
     /**
      * Checks if a direct stream URL is present and not expired (with 60-second buffer, matching 1DM logic).
      */
-    fun isStreamUrlValid(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val expireSeconds = Regex("[?&]expire=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: return true
-        val expireMillis = expireSeconds * 1000L
-        return expireMillis > (System.currentTimeMillis() + 60_000L)
-    }
+    fun isStreamUrlValid(url: String?): Boolean =
+        com.youdrop.app.core.extractor.DirectStreamValidator.isEligibleUrl(url)
 
     /**
      * Downloads direct googlevideo.com streams using true IDM-style 8-connection parallel segmented streaming.
@@ -118,6 +108,9 @@ object FastDirectDownloader {
         videoUrl: String?,
         audioUrl: String?,
         outputFile: File,
+        videoSource: DirectStreamSource? = null,
+        audioSource: DirectStreamSource? = null,
+        concurrency: Int = PARALLEL_CONNECTIONS,
         onProgress: suspend (
             percent: Int,
             downloadedBytes: Long,
@@ -130,6 +123,7 @@ object FastDirectDownloader {
         runCatching {
             val startTime = System.currentTimeMillis()
             var lastCallbackTime = 0L
+            val parallelCount = concurrency.coerceIn(1, PARALLEL_CONNECTIONS)
 
             if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
                 throw kotlinx.coroutines.CancellationException("Task $taskId was paused before start")
@@ -141,11 +135,12 @@ object FastDirectDownloader {
             // Case 1: Single stream (Audio-only OR pre-muxed progressive video)
             if (videoUrl.isNullOrBlank() || audioUrl.isNullOrBlank()) {
                 val singleUrl = if (!videoUrl.isNullOrBlank()) videoUrl else (audioUrl ?: error("No direct URL provided"))
-                val totalBytes = fetchContentLength(singleUrl)
+                val singleSource = if (!videoUrl.isNullOrBlank()) videoSource else audioSource
+                val totalBytes = fetchContentLength(singleUrl, singleSource)
                 val downloadedAtomic = AtomicLong(0L)
                 val activeConns = AtomicInteger(0)
 
-                val segmentFractions = FloatArray(PARALLEL_CONNECTIONS) { 0f }
+                val segmentFractions = FloatArray(parallelCount) { 0f }
 
                 // Download into a .part file so an interrupted attempt is never picked up as a finished media file.
                 // The .vgstate sidecar records per-segment byte offsets so a paused transfer resumes instead of restarting.
@@ -161,7 +156,7 @@ object FastDirectDownloader {
                         val speed = if (force) 0L else (current / elapsedSec).toLong()
                         val pct = if (totalBytes > 0) ((current * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
                         val csv = segmentFractions.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) }
-                        val conns = activeConns.get().coerceIn(1, PARALLEL_CONNECTIONS)
+                        val conns = activeConns.get().coerceIn(1, parallelCount)
                         kotlinx.coroutines.runBlocking {
                             onProgress(pct, current, totalBytes, speed, conns, csv)
                         }
@@ -171,9 +166,11 @@ object FastDirectDownloader {
                 downloadStreamInSegments(
                     taskId = taskId,
                     url = singleUrl,
+                    source = singleSource,
                     targetFile = partialFile,
                     stateFile = stateFile,
                     totalBytes = totalBytes,
+                    parallelCount = parallelCount,
                     activeConns = activeConns,
                     onSegmentProgress = { segIndex, fraction ->
                         if (segIndex in segmentFractions.indices) {
@@ -211,23 +208,30 @@ object FastDirectDownloader {
                 return@runCatching outputFile
             }
 
-            // Case 2: Separate Video (.mp4) + Audio (.m4a) -> Download in Parallel + Native Mux!
-            val tempVideo = File(parentDir, "${outputFile.nameWithoutExtension}_temp_v.mp4.part")
-            val tempAudio = File(parentDir, "${outputFile.nameWithoutExtension}_temp_a.m4a.part")
+            // Case 2: Separate video + audio streams -> download with client-matched headers, then mux.
+            // Temp files carry the real delivery container so FFmpeg (and resume state) never see a
+            // WebM/Opus payload under a .mp4/.m4a name. MediaMuxer is only used for H.264+AAC -> MP4;
+            // every other pair goes straight to FFmpeg stream copy.
+            val videoContainer = videoSource?.container ?: containerFromUrl(videoUrl)
+            val audioContainer = audioSource?.container ?: containerFromUrl(audioUrl)
+            val videoTempExt = if (videoContainer == "webm") "webm" else "mp4"
+            val audioTempExt = if (audioContainer == "webm") "webm" else "m4a"
+            val tempVideo = File(parentDir, "${outputFile.nameWithoutExtension}_temp_v.$videoTempExt.part")
+            val tempAudio = File(parentDir, "${outputFile.nameWithoutExtension}_temp_a.$audioTempExt.part")
             val videoStateFile = File(parentDir, "${outputFile.nameWithoutExtension}_temp_v.vgstate")
             val audioStateFile = File(parentDir, "${outputFile.nameWithoutExtension}_temp_a.vgstate")
             val partialFile = File(parentDir, outputFile.name + ".part")
 
             val (videoSize, audioSize) = coroutineScope {
-                val vJob = async { fetchContentLength(videoUrl) }
-                val aJob = async { fetchContentLength(audioUrl) }
+                val vJob = async { fetchContentLength(videoUrl, videoSource) }
+                val aJob = async { fetchContentLength(audioUrl, audioSource) }
                 vJob.await() to aJob.await()
             }
             val combinedTotal = (videoSize.takeIf { it > 0 } ?: 0L) + (audioSize.takeIf { it > 0 } ?: 0L)
             val downloadedAtomic = AtomicLong(0L)
             val activeConns = AtomicInteger(0)
 
-            val segmentFractions = FloatArray(PARALLEL_CONNECTIONS) { 0f }
+            val segmentFractions = FloatArray(parallelCount) { 0f }
 
             val reportProgress: (Boolean) -> Unit = { force ->
                 val current = downloadedAtomic.get()
@@ -238,75 +242,98 @@ object FastDirectDownloader {
                     val speed = if (force) 0L else (current / elapsedSec).toLong()
                     val pct = if (combinedTotal > 0) ((current * 95L) / combinedTotal).toInt().coerceIn(0, 95) else 0
                     val csv = segmentFractions.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) }
-                    val conns = activeConns.get().coerceIn(1, PARALLEL_CONNECTIONS)
+                    val conns = activeConns.get().coerceIn(1, parallelCount)
                     kotlinx.coroutines.runBlocking {
                         onProgress(pct, current, combinedTotal, speed, conns, csv)
                     }
                 }
             }
 
-            // Download video (6 sockets) & audio (2 sockets) simultaneously = 8 concurrent connections!
-            coroutineScope {
-                val vJob = async {
-                    downloadStreamInSegments(
-                        taskId = taskId,
-                        url = videoUrl,
-                        targetFile = tempVideo,
-                        stateFile = videoStateFile,
-                        totalBytes = videoSize,
-                        parallelCount = 6,
-                        activeConns = activeConns,
-                        onSegmentProgress = { idx, frac ->
-                            if (idx in 0..5) segmentFractions[idx] = frac
-                        },
-                        onResumedBytes = { resumed ->
-                            if (resumed > 0L) {
-                                downloadedAtomic.addAndGet(resumed)
-                                reportProgress(true)
-                            }
-                        },
-                        onBytesRead = { delta ->
-                            downloadedAtomic.addAndGet(delta)
-                            reportProgress(false)
+            val audioSockets = if (parallelCount >= 3) 2 else 1
+            val videoSockets = (parallelCount - audioSockets).coerceAtLeast(1)
+
+            val downloadVideoSegments: suspend () -> Unit = {
+                downloadStreamInSegments(
+                    taskId = taskId,
+                    url = videoUrl,
+                    source = videoSource,
+                    targetFile = tempVideo,
+                    stateFile = videoStateFile,
+                    totalBytes = videoSize,
+                    parallelCount = if (parallelCount == 1) 1 else videoSockets,
+                    activeConns = activeConns,
+                    onSegmentProgress = { idx, frac ->
+                        if (idx in segmentFractions.indices) segmentFractions[idx] = frac
+                    },
+                    onResumedBytes = { resumed ->
+                        if (resumed > 0L) {
+                            downloadedAtomic.addAndGet(resumed)
+                            reportProgress(true)
                         }
-                    )
-                }
-                val aJob = async {
-                    downloadStreamInSegments(
-                        taskId = taskId,
-                        url = audioUrl,
-                        targetFile = tempAudio,
-                        stateFile = audioStateFile,
-                        totalBytes = audioSize,
-                        parallelCount = 2,
-                        activeConns = activeConns,
-                        onSegmentProgress = { idx, frac ->
-                            val slot = 6 + idx
-                            if (slot in segmentFractions.indices) segmentFractions[slot] = frac
-                        },
-                        onResumedBytes = { resumed ->
-                            if (resumed > 0L) {
-                                downloadedAtomic.addAndGet(resumed)
-                                reportProgress(true)
-                            }
-                        },
-                        onBytesRead = { delta ->
-                            downloadedAtomic.addAndGet(delta)
-                            reportProgress(false)
+                    },
+                    onBytesRead = { delta ->
+                        downloadedAtomic.addAndGet(delta)
+                        reportProgress(false)
+                    }
+                )
+            }
+            val downloadAudioSegments: suspend () -> Unit = {
+                downloadStreamInSegments(
+                    taskId = taskId,
+                    url = audioUrl,
+                    source = audioSource,
+                    targetFile = tempAudio,
+                    stateFile = audioStateFile,
+                    totalBytes = audioSize,
+                    parallelCount = if (parallelCount == 1) 1 else audioSockets,
+                    activeConns = activeConns,
+                    onSegmentProgress = { idx, frac ->
+                        val slot = if (parallelCount == 1) 0 else videoSockets + idx
+                        if (slot in segmentFractions.indices) segmentFractions[slot] = frac
+                    },
+                    onResumedBytes = { resumed ->
+                        if (resumed > 0L) {
+                            downloadedAtomic.addAndGet(resumed)
+                            reportProgress(true)
                         }
-                    )
+                    },
+                    onBytesRead = { delta ->
+                        downloadedAtomic.addAndGet(delta)
+                        reportProgress(false)
+                    }
+                )
+            }
+
+            // Fast mode opens video (6 sockets) & audio (2 sockets) simultaneously = 8 connections.
+            // Compatibility mode is strictly single-connection: video first, then audio.
+            if (parallelCount == 1) {
+                downloadVideoSegments()
+                downloadAudioSegments()
+            } else {
+                coroutineScope {
+                    val vJob = async { downloadVideoSegments() }
+                    val aJob = async { downloadAudioSegments() }
+                    awaitAll(vJob, aJob)
                 }
-                awaitAll(vJob, aJob)
             }
 
             if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
                 throw kotlinx.coroutines.CancellationException("Task $taskId was paused before muxing")
             }
 
-            // Fast hardware-level MP4 + M4A muxing (~0.5s). Both streams are complete at this
-            // point, so a paused mux only costs the mux again — never the transfer.
+            // Fast hardware-level mux only for H.264 + AAC -> MP4 (~0.5s). WebM/MKV, VP9/AV1 and
+            // Opus pairs always go through FFmpeg stream copy so the container stays legal.
             onProgress(97, combinedTotal, combinedTotal, 0L, 0, "")
-            muxVideoAndAudio(tempVideo, tempAudio, partialFile)
+            val outputExt = File(outputFile.name.removeSuffix(".part")).extension.lowercase()
+            val videoCodecIsH264 = videoSource?.codec?.contains("H.264", ignoreCase = true) == true ||
+                videoSource?.codec?.contains("avc", ignoreCase = true) == true ||
+                videoUrl.contains("avc1", ignoreCase = true) || videoUrl.contains("avc3", ignoreCase = true)
+            val audioCodecIsAac = audioSource?.codec?.contains("AAC", ignoreCase = true) == true ||
+                audioSource?.codec?.contains("mp4a", ignoreCase = true) == true ||
+                audioUrl.contains("mp4a", ignoreCase = true)
+            val allowMediaMuxer = outputExt == "mp4" && audioContainer == "mp4" &&
+                videoCodecIsH264 && audioCodecIsAac
+            muxVideoAndAudio(tempVideo, tempAudio, partialFile, allowMediaMuxer)
 
             if (partialFile.length() <= 0L) {
                 error("Muxing produced an empty media file")
@@ -338,6 +365,7 @@ object FastDirectDownloader {
     private suspend fun downloadStreamInSegments(
         taskId: String?,
         url: String,
+        source: DirectStreamSource?,
         targetFile: File,
         stateFile: File,
         totalBytes: Long,
@@ -356,7 +384,7 @@ object FastDirectDownloader {
         if (totalBytes <= 0L) {
             activeConns.incrementAndGet()
             try {
-                downloadByteRange(taskId, url, targetFile, startByte = 0L, endByte = -1L, onBytesRead = onBytesRead)
+                downloadByteRange(taskId, url, source, targetFile, startByte = 0L, endByte = -1L, onBytesRead = onBytesRead)
                 onSegmentProgress(0, 1f)
             } finally {
                 activeConns.decrementAndGet()
@@ -364,14 +392,23 @@ object FastDirectDownloader {
             return@coroutineScope
         }
 
-        // One socket for tiny streams (<= 2 MB), IDM-style parallel ranges above that.
+        // One socket for tiny streams (<= 2 MB), IDM-style parallel ranges above it.
         val requestedSegments = if (totalBytes <= 2L * 1024L * 1024L) 1 else parallelCount.coerceAtLeast(1)
+        if (!targetFile.exists()) {
+            // Byte offsets recorded for a temp file that is gone cannot be restored safely.
+            SegmentResumeState.delete(stateFile)
+        }
         val resume = SegmentResumeState.open(
             stateFile = stateFile,
             streamId = SegmentResumeState.streamIdentity(url, totalBytes),
             totalBytes = totalBytes,
             planned = SegmentResumeState.plan(totalBytes, requestedSegments)
         )
+        if (resume.downloadedTotal() == 0L && targetFile.exists() && targetFile.length() > 0L) {
+            // Fresh map over a stale/foreign `.part` (rotated format id or leftover bytes):
+            // truncate so old trailing bytes can never survive behind the rewritten ranges.
+            RandomAccessFile(targetFile, "rw").use { it.setLength(0L) }
+        }
 
         // Paint the restored byte map before the first socket opens so the UI resumes at the real
         // percentage instead of dropping to zero.
@@ -397,6 +434,7 @@ object FastDirectDownloader {
                             downloadByteRange(
                                 taskId = taskId,
                                 url = url,
+                                source = source,
                                 targetFile = targetFile,
                                 startByte = from,
                                 endByte = segment.end,
@@ -431,6 +469,7 @@ object FastDirectDownloader {
     private suspend fun downloadByteRange(
         taskId: String?,
         url: String,
+        source: DirectStreamSource?,
         targetFile: File,
         startByte: Long,
         endByte: Long,
@@ -449,6 +488,7 @@ object FastDirectDownloader {
                 written += streamByteRange(
                     taskId = taskId,
                     url = url,
+                    source = source,
                     targetFile = targetFile,
                     startByte = startByte + written,
                     endByte = endByte,
@@ -486,13 +526,14 @@ object FastDirectDownloader {
     private suspend fun streamByteRange(
         taskId: String?,
         url: String,
+        source: DirectStreamSource?,
         targetFile: File,
         startByte: Long,
         endByte: Long,
         isRangeRequest: Boolean,
         onBytesRead: (Long) -> Unit
     ): Long {
-        val reqBuilder = createStreamRequestBuilder(url)
+        val reqBuilder = createStreamRequestBuilder(url, source)
         if (isRangeRequest) {
             reqBuilder.addHeader("Range", "bytes=$startByte-$endByte")
         }
@@ -548,13 +589,13 @@ object FastDirectDownloader {
         }
     }
 
-    private fun fetchContentLength(url: String): Long {
+    private fun fetchContentLength(url: String, source: DirectStreamSource? = null): Long {
         // 1. Check if 'clen=' parameter is already in the googlevideo.com URL (0ms network cost)
         Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
             if (it > 0L) return it
         }
         // 2. Otherwise request 1 byte with Range: bytes=0-0
-        val req = createStreamRequestBuilder(url)
+        val req = createStreamRequestBuilder(url, source)
             .addHeader("Range", "bytes=0-0")
             .build()
         return runCatching {
@@ -567,9 +608,16 @@ object FastDirectDownloader {
         }.getOrDefault(-1L)
     }
 
-    private fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File) {
-        val unsupportedMime = findUnsupportedPreQMuxerMime(videoFile, audioFile)
-        if (unsupportedMime != null) {
+    private fun muxVideoAndAudio(
+        videoFile: File,
+        audioFile: File,
+        outputFile: File,
+        allowMediaMuxer: Boolean
+    ) {
+        val unsupportedMime = if (allowMediaMuxer) findUnsupportedPreQMuxerMime(videoFile, audioFile) else "disabled"
+        if (!allowMediaMuxer) {
+            Timber.i("FastDirectDownloader: MediaMuxer not applicable for this pair; using FFmpeg -c copy")
+        } else if (unsupportedMime != null) {
             Timber.i(
                 "FastDirectDownloader: Skipping MediaMuxer on API %d for unsupported track MIME %s; using FFmpeg -c copy",
                 Build.VERSION.SDK_INT,
@@ -588,6 +636,17 @@ object FastDirectDownloader {
         if (!ffmpegSuccess) {
             throw RuntimeException("Both MediaMuxer and FFmpeg copy failed to mux audio and video")
         }
+    }
+
+    /** Best-effort container guess for legacy (non-VisionOS) URLs that carry `mime=` in the query. */
+    private fun containerFromUrl(url: String?): String {
+        if (url.isNullOrBlank()) return "mp4"
+        val decoded = try {
+            java.net.URLDecoder.decode(url, "UTF-8")
+        } catch (_: Exception) {
+            url
+        }
+        return if (decoded.contains("webm", ignoreCase = true)) "webm" else "mp4"
     }
 
     /**

@@ -1,8 +1,13 @@
 package com.youdrop.app.core.engine
 
 import android.content.Context
+import com.youdrop.app.core.database.AppDatabase
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
+import com.youdrop.app.core.extractor.DirectStreamRefresher
+import com.youdrop.app.core.extractor.DirectStreamSource
+import com.youdrop.app.core.extractor.DirectStreamValidator
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.formatBytes
@@ -100,27 +105,54 @@ object DownloadEngineExecutor {
                 cleanUrl.contains("youtu.be") ||
                 cleanUrl.contains("youtube-nocookie.com")
 
-            // Audio-only formats such as MP3/FLAC require a real transcode, which only yt-dlp
-            // can perform. Never let a native engine substitute a raw M4A/Opus stream for them.
+            // Audio-only native downloads are only valid for raw stream copies into .m4a (MP4/AAC)
+            // and .webm (WebM/Opus). MP3/AAC/Opus/FLAC need yt-dlp remuxing/transcoding. Never let a
+            // native engine substitute a raw stream for those extensions.
             val outputExtLower = task.outputExt.lowercase()
-            val nativeAudioCompatible = !task.isAudioOnly ||
-                outputExtLower in setOf("m4a", "aac", "opus", "webm")
-
-            // FastDirect muxes with Android's MediaMuxer, which only produces MP4 (AVC/AAC).
-            // VP9/WebM merges and MKV fallbacks must go through FFmpeg (DirectJvm) or yt-dlp.
-            val fastDirectSupportsContainer = task.isAudioOnly ||
-                (outputExtLower != "webm" && outputExtLower != "mkv" &&
-                    !task.videoCodecPreference.equals("VP9", ignoreCase = true))
+            val nativeAudioCompatible = !task.isAudioOnly || outputExtLower in setOf("m4a", "webm")
 
             // =================================================================
-            // STAGE 0: Native direct engines (non-YouTube only)
+            // STAGE 0: Native direct engines (VISIONOS/InnerTube URLs + FastDirect FFmpeg mux)
             //
-            // YouTube downloads never enter this stage. The legacy VisionOS/NewPipe/direct
-            // stream extractors produce URLs that YouTube now rejects (HTTP 403), so YouTube
-            // always runs yt-dlp with its own current defaults instead.
+            // Native downloads are allowed for every codec/container combination, but only when
+            // the stored direct URLs are fresh googlevideo HTTPS links that exactly match the
+            // requested codec/audio pair. Anything else (missing/expired URLs, wrong pair) is
+            // re-minted once via InnerTube at start and then falls back to yt-dlp.
             // =================================================================
-            val directVideo = task.directVideoUrl ?: task.resolvedVideoStreamUrl
-            val directAudio = if (task.isDirectMuxed) null else (task.directAudioUrl ?: task.resolvedAudioStreamUrl)
+            val hasPoToken = !WebViewSessionManager.currentPoToken.isNullOrBlank()
+            val nativeAllowed = !isYouTube || hasPoToken
+            val videoId = task.videoId?.takeIf { it.length == 11 }
+                ?: DualEngineMetadataResolver.extractVideoId(cleanUrl)
+            val requestedVideoCodec = task.videoCodecPreference
+                ?.takeIf { it.isNotBlank() && !it.equals("Auto", ignoreCase = true) }
+            val requestedAudioContainer = when (task.mergeAudioExtension?.lowercase()) {
+                "m4a", "aac", "mp4" -> "mp4"
+                "opus", "webm" -> "webm"
+                else -> null
+            }
+
+            // CAUTION: isDirectMuxed is also true for audio-only tasks (single stream), so the
+            // audio-only case must be evaluated first.
+            var directVideoSource = taskDirectSource(
+                url = task.directVideoUrl ?: task.resolvedVideoStreamUrl,
+                clientKey = task.directVideoClientKey,
+                formatId = task.directVideoFormatId,
+                container = task.directVideoContainer,
+                codec = task.directVideoCodec,
+                isYouTube = isYouTube
+            )
+            var directAudioSource = if (!task.isAudioOnly && task.isDirectMuxed) {
+                null
+            } else {
+                taskDirectSource(
+                    url = task.directAudioUrl ?: task.resolvedAudioStreamUrl,
+                    clientKey = task.directAudioClientKey,
+                    formatId = task.directAudioFormatId,
+                    container = task.directAudioContainer,
+                    codec = task.directAudioCodec,
+                    isYouTube = isYouTube
+                )
+            }
 
             // Read the resume marker: a yt-dlp resume never uses native stream URLs.
             val resumeEngine = readActiveEngine(workDir) ?: inferResumeEngine(workDir)
@@ -138,33 +170,181 @@ object DownloadEngineExecutor {
                 isYouTube
             )
 
+            suspend fun diag(tag: String, message: String) {
+                recordDiagnostic(context, task.id, tag, message)
+            }
+
+            fun isFresh(source: DirectStreamSource?): Boolean {
+                if (source == null) return false
+                return if (isYouTube) DirectStreamValidator.isEligibleUrl(source.url)
+                else source.url.startsWith("https://", ignoreCase = true) && !source.url.contains(".m3u8", ignoreCase = true)
+            }
+
+            fun sourcesComplete(): Boolean = when {
+                task.isAudioOnly -> isFresh(directAudioSource)
+                task.isDirectMuxed -> isFresh(directVideoSource)
+                else -> isFresh(directVideoSource) && isFresh(directAudioSource)
+            }
+
+            fun exactMatchReason(): String? {
+                if (!nativeAudioCompatible) return "audio output .$outputExtLower requires yt-dlp transcode"
+                if (!sourcesComplete()) {
+                    return "missing or expired direct " + when {
+                        task.isAudioOnly -> "audio source"
+                        task.isDirectMuxed -> "video source"
+                        else -> "video/audio source"
+                    }
+                }
+                if (task.isAudioOnly) {
+                    val source = directAudioSource!!
+                    val ok = when (outputExtLower) {
+                        "m4a" -> source.container == "mp4"
+                        "webm" -> source.container == "webm"
+                        else -> false
+                    }
+                    return if (ok) null else "audio source container=${source.container} is not valid for .$outputExtLower"
+                }
+                val video = directVideoSource!!
+                if (task.isDirectMuxed) {
+                    return if (video.container == outputExtLower) null
+                    else "muxed source container=${video.container} does not match .$outputExtLower"
+                }
+                val audio = directAudioSource!!
+                requestedVideoCodec?.let { requested ->
+                    val actual = video.codec
+                    if (actual == null || !codecFamilyMatches(actual, requested)) {
+                        return "video codec source=${actual ?: "unknown"} requested=$requested"
+                    }
+                }
+                requestedAudioContainer?.let { requested ->
+                    if (audio.container != requested) {
+                        return "audio container source=${audio.container} requested=$requested"
+                    }
+                }
+                if (outputExtLower != "mkv") {
+                    val expected = when {
+                        video.container == "webm" && audio.container == "webm" -> "webm"
+                        video.container == "mp4" && audio.container == "mp4" -> "mp4"
+                        else -> "mkv"
+                    }
+                    if (expected != outputExtLower) {
+                        return "pair ${video.container}+${audio.container} produces .$expected, requested .$outputExtLower"
+                    }
+                }
+                return null
+            }
+
+            var refreshAttempted = false
+            suspend fun tryRefresh(reason: String): Boolean {
+                if (!isYouTube || !nativeAllowed || videoId == null) {
+                    val why = when {
+                        !isYouTube -> "not YouTube"
+                        !nativeAllowed -> "no PO token"
+                        else -> "no video id"
+                    }
+                    diag("refresh", "skipped ($reason): $why")
+                    return false
+                }
+                if (refreshAttempted) {
+                    diag("refresh", "skipped ($reason): already refreshed once")
+                    return false
+                }
+                refreshAttempted = true
+                diag("refresh", "attempt ($reason) video=$videoId")
+                val refreshed = try {
+                    DirectStreamRefresher.refresh(
+                        videoId = videoId,
+                        preferredVideoFormatId = task.directVideoFormatId,
+                        preferredAudioFormatId = task.directAudioFormatId,
+                        targetHeight = task.targetHeight,
+                        audioOnly = task.isAudioOnly,
+                        preferredVideoCodec = requestedVideoCodec,
+                        preferredAudioContainer = requestedAudioContainer,
+                        preferredAudioBitrateKbps = task.mergeAudioBitrateKbps,
+                        preferredOutputContainer = outputExtLower,
+                        preferredAudioTrackId = task.mergeAudioTrackId
+                    )
+                } catch (e: Exception) {
+                    diag("refresh", "failed: ${e.javaClass.simpleName}: ${e.message}")
+                    return false
+                }
+                refreshed.attempts.forEach { line ->
+                    recordDiagnosticLine(context, task.id, line)
+                }
+                diag("refresh", "result: ${refreshed.note}")
+                var changed = false
+                refreshed.video?.let { source ->
+                    directVideoSource = source
+                    changed = true
+                }
+                refreshed.audio?.let { source ->
+                    directAudioSource = source
+                    changed = true
+                }
+                return changed
+            }
+
+            // Resolve/validate URLs at download start. An expired or missing URL gets one refresh.
+            if (isYouTube && nativeAllowed && nativeAudioCompatible) {
+                val startIssue = exactMatchReason()
+                if (startIssue != null) {
+                    diag("start", "native precheck: $startIssue")
+                    tryRefresh("start precheck: $startIssue")
+                }
+            }
+            val startReason = exactMatchReason()
+            diag(
+                "start",
+                buildString {
+                    append("mode=${engineMode.name}")
+                    append(" youtube=$isYouTube")
+                    append(" poToken=${DownloadDiagnostics.booleanLabel(hasPoToken)}")
+                    append(" client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}")
+                    append(" target=${if (task.isAudioOnly) "audio/$outputExtLower" else "${targetHeight}p/$outputExtLower"}")
+                    append(" video=${DirectStreamRefresher.describe(directVideoSource)}")
+                    append(" audio=${DirectStreamRefresher.describe(directAudioSource)}")
+                    append(" nativeReady=${DownloadDiagnostics.booleanLabel(startReason == null)}")
+                    if (startReason != null) append(" reason=$startReason")
+                }
+            )
+
             // Fast parallel segmented engine.
             var firstByteLogged = false
             val attemptFastDirect: suspend () -> File? = {
-                val canFastComplete = task.isAudioOnly ||
-                    task.isDirectMuxed ||
-                    (!directVideo.isNullOrBlank() && !directAudio.isNullOrBlank())
-
-                if (!nativeAudioCompatible || !fastDirectSupportsContainer || !canFastComplete) {
+                val precheck = if (!nativeAllowed) "no PO token" else exactMatchReason()
+                if (precheck != null) {
+                    diag("fast", "skipped: $precheck")
                     null
                 } else {
                     val sanitizedTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
                     val directOutputFile = File(workDir, "$sanitizedTitle.${task.outputExt}")
+                    val fastStarted = System.currentTimeMillis()
                     try {
                         Timber.i("DownloadEngine [Direct/Fast]: Attempting FastDirectDownloader for task %s", task.id)
                         markActiveEngine(workDir, RESUME_ENGINE_FAST)
-                        val fastResult = FastDirectDownloader.downloadFast(
+                        diag(
+                            "fast",
+                            "start concurrency=$downloadConcurrency client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"} " +
+                                "videoItag=${task.directVideoFormatId ?: "-"} audioItag=${task.directAudioFormatId ?: "-"}"
+                        )
+
+                        suspend fun runFast(): Result<File> = FastDirectDownloader.downloadFast(
                             taskId = task.id,
-                            videoUrl = if (task.isAudioOnly) null else directVideo,
-                            audioUrl = directAudio,
-                            outputFile = directOutputFile
+                            videoUrl = if (task.isAudioOnly) null else directVideoSource?.url,
+                            audioUrl = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource?.url,
+                            outputFile = directOutputFile,
+                            videoSource = if (task.isAudioOnly) null else directVideoSource,
+                            audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
+                            concurrency = downloadConcurrency
                         ) { pct, downloaded, total, speedBytesPerSec, activeConnections, segmentCsv ->
                             if (!firstByteLogged && downloaded > 0L) {
                                 firstByteLogged = true
+                                val elapsedToFirstByte = System.currentTimeMillis() - taskStartMs
                                 Timber.i(
                                     "DownloadEngine: first byte received after %d ms",
-                                    System.currentTimeMillis() - taskStartMs
+                                    elapsedToFirstByte
                                 )
+                                diag("fast", "first byte after ${elapsedToFirstByte}ms")
                             }
                             val speedText = if (speedBytesPerSec > 0) formatBytes(speedBytesPerSec) + "/s" else "Downloading..."
                             onProgress(
@@ -172,7 +352,7 @@ object DownloadEngineExecutor {
                                     progress = pct.toFloat(),
                                     speedText = speedText,
                                     etaSeconds = if (speedBytesPerSec > 0 && total > downloaded) ((total - downloaded) / speedBytesPerSec) else -1L,
-                                    status = if (pct >= 96 && !task.isAudioOnly && !directVideo.isNullOrBlank() && !directAudio.isNullOrBlank()) TaskStatus.MERGING else TaskStatus.DOWNLOADING,
+                                    status = if (pct >= 96 && !task.isAudioOnly && !task.isDirectMuxed) TaskStatus.MERGING else TaskStatus.DOWNLOADING,
                                     downloadedBytes = downloaded,
                                     totalBytes = total,
                                     videoBytes = if (!task.isAudioOnly) downloaded else 0L,
@@ -182,12 +362,39 @@ object DownloadEngineExecutor {
                                 )
                             )
                         }
+
+                        var fastResult = runFast()
+                        var failure = fastResult.exceptionOrNull()
+                        if (failure != null && isDeadStreamFailure(failure) && tryRefresh("403/410 during fast download")) {
+                            val retryReason = exactMatchReason()
+                            if (retryReason == null) {
+                                diag("fast", "retrying with refreshed URL(s) client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}")
+                                fastResult = runFast()
+                                failure = fastResult.exceptionOrNull()
+                            } else {
+                                diag("fast", "refresh did not yield a matching pair: $retryReason")
+                            }
+                        }
+
+                        if (failure != null) {
+                            diag(
+                                "fast",
+                                "failed after ${System.currentTimeMillis() - fastStarted}ms: " +
+                                    "${failure.javaClass.simpleName}: ${failure.message}"
+                            )
+                            Timber.w(failure, "DownloadEngine [Direct/Fast] failed for %s", task.id)
+                        }
+
                         val candidate = fastResult.getOrNull()?.takeIf { it.exists() && it.length() > 0 }
                         if (candidate != null && !task.isAudioOnly && !task.isDirectMuxed && !hasAudioTrack(candidate)) {
                             Timber.w("DownloadEngine [Direct/Fast]: Produced video file lacks audio track for task %s, falling back to full mux", task.id)
+                            diag("fast", "produced ${candidate.name} without an audio track; discarding")
                             candidate.delete()
                             null
                         } else {
+                            candidate?.let {
+                                diag("fast", "success file=${it.name} bytes=${it.length()} elapsed=${System.currentTimeMillis() - fastStarted}ms")
+                            }
                             candidate
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -195,24 +402,36 @@ object DownloadEngineExecutor {
                     } catch (e: InterruptedException) {
                         throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
                     } catch (e: Exception) {
+                        diag("fast", "exception after ${System.currentTimeMillis() - fastStarted}ms: ${e.javaClass.simpleName}: ${e.message}")
                         Timber.w(e, "DownloadEngine [Direct/Fast] failed for %s", task.id)
                         null
                     }
                 }
             }
 
-            // Legacy NewPipe JVM compatibility engine.
+            // Single-connection JVM engine using the same already-resolved direct sources.
             val attemptDirectJvm: suspend () -> File? = {
-                if (!isYouTube || !nativeAudioCompatible) {
+                val precheck = when {
+                    !nativeAllowed -> "no PO token"
+                    !isYouTube -> "non-YouTube direct task"
+                    else -> exactMatchReason()
+                }
+                if (precheck != null) {
+                    diag("jvm", "skipped: $precheck")
                     null
                 } else {
+                    val jvmStarted = System.currentTimeMillis()
                     try {
                         Timber.i("DownloadEngine [Direct/JVM]: Attempting DirectJvmStreamDownloader for task %s", task.id)
                         markActiveEngine(workDir, RESUME_ENGINE_JVM)
-                        val produced = DirectJvmStreamDownloader.download(
+                        diag("jvm", "start single-connection direct download")
+
+                        suspend fun runJvm(): File = DirectJvmStreamDownloader.download(
                             context = context,
                             task = task,
                             workDir = workDir,
+                            videoSource = if (task.isAudioOnly) null else directVideoSource,
+                            audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
                             isCancelled = { isPaused(task.id) || activeTasks[task.id] != true }
                         ) { pct, eta, speed ->
                             val estimatedTotal = task.totalBytes
@@ -225,16 +444,63 @@ object DownloadEngineExecutor {
                                     status = if (pct >= 94f) TaskStatus.MERGING else TaskStatus.DOWNLOADING,
                                     downloadedBytes = approxBytes,
                                     totalBytes = estimatedTotal,
-                                    activeConnections = 2
+                                    activeConnections = 1
                                 )
                             )
                         }
-                        produced.takeIf { it.exists() && it.length() > 0 }
+
+                        var produced: File? = null
+                        var failure: Throwable? = null
+                        try {
+                            produced = runJvm()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: InterruptedException) {
+                            throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
+                        } catch (e: Exception) {
+                            if (isDeadStreamFailure(e) && tryRefresh("403/410 during jvm")) {
+                                val retryReason = exactMatchReason()
+                                if (retryReason == null) {
+                                    diag(
+                                        "jvm",
+                                        "retrying with refreshed URL(s) client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}"
+                                    )
+                                    cleanLegacyArtifacts(workDir)
+                                    try {
+                                        produced = runJvm()
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (ie: InterruptedException) {
+                                        throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
+                                    } catch (retryError: Exception) {
+                                        failure = retryError
+                                    }
+                                } else {
+                                    diag("jvm", "refresh did not yield a matching pair: $retryReason")
+                                    failure = e
+                                }
+                            } else {
+                                failure = e
+                            }
+                        }
+
+                        val failed = failure
+                        if (failed != null) {
+                            diag("jvm", "failed after ${System.currentTimeMillis() - jvmStarted}ms: ${failed.javaClass.simpleName}: ${failed.message}")
+                            Timber.w(failed, "DownloadEngine [Direct/JVM] failed for %s", task.id)
+                            cleanLegacyArtifacts(workDir)
+                            null
+                        } else {
+                            produced?.takeIf { it.exists() && it.length() > 0 }?.also {
+                                diag("jvm", "success file=${it.name} bytes=${it.length()} elapsed=${System.currentTimeMillis() - jvmStarted}ms")
+                            }
+                        }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: InterruptedException) {
                         throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
                     } catch (e: Exception) {
+                        diag("jvm", "failed after ${System.currentTimeMillis() - jvmStarted}ms: ${e.javaClass.simpleName}: ${e.message}")
                         Timber.w(e, "DownloadEngine [Direct/JVM] failed for %s", task.id)
                         cleanLegacyArtifacts(workDir)
                         null
@@ -243,11 +509,6 @@ object DownloadEngineExecutor {
             }
 
             val nativeAttempts: List<Pair<String, suspend () -> File?>> = when {
-                // YouTube downloads always go straight to yt-dlp.
-                isYouTube -> {
-                    Timber.i("DownloadEngine: YouTube URL; skipping native engines for task %s", task.id)
-                    emptyList()
-                }
                 // The task was mid-transfer inside yt-dlp. Native engines cannot reuse yt-dlp's
                 // per-format files, so running one now would restart the transfer from zero and
                 // can even overwrite the streams that are waiting to be merged.
@@ -257,6 +518,7 @@ object DownloadEngineExecutor {
                         resumeEngine,
                         task.id
                     )
+                    diag("native", "skipped: resuming yt-dlp ($resumeEngine)")
                     emptyList()
                 }
                 resumeEngine == RESUME_ENGINE_FAST -> listOf(
@@ -284,19 +546,23 @@ object DownloadEngineExecutor {
                 val started = System.currentTimeMillis()
                 val result = attempt()
                 if (result != null) {
+                    val elapsed = System.currentTimeMillis() - started
                     Timber.i(
                         "DownloadEngine: %s engine produced %s in %d ms",
                         engineName,
                         result.name,
-                        System.currentTimeMillis() - started
+                        elapsed
                     )
+                    diag("native", "success engine=$engineName file=${result.name} bytes=${result.length()} elapsed=${elapsed}ms")
                     return@withContext result
                 }
+                val elapsed = System.currentTimeMillis() - started
                 Timber.w(
                     "DownloadEngine: %s engine gave up after %d ms",
                     engineName,
-                    System.currentTimeMillis() - started
+                    elapsed
                 )
+                diag("native", "engine=$engineName gave up after ${elapsed}ms")
             }
 
             // Neither native path produced a complete file. Remove partial legacy artifacts
@@ -321,7 +587,11 @@ object DownloadEngineExecutor {
                         task.id
                     )
                     markActiveEngine(workDir, RESUME_ENGINE_YTDLP_FAST)
-                    return@withContext runDownloadSession(
+                    diag(
+                        "ytdlp1",
+                        "start public defaults concurrency=$downloadConcurrency selector=${task.formatSelector}"
+                    )
+                    val file = runDownloadSession(
                         context = context,
                         workDir = workDir,
                         task = task,
@@ -332,11 +602,14 @@ object DownloadEngineExecutor {
                         formatSelector = task.formatSelector,
                         onProgress = onProgress
                     )
+                    diag("ytdlp1", "success file=${file.name} bytes=${file.length()} elapsed=${System.currentTimeMillis() - taskStartMs}ms")
+                    return@withContext file
                 } catch (e: Exception) {
                     if (isPaused(task.id) || activeTasks[task.id] != true || e is InterruptedException || e is kotlinx.coroutines.CancellationException) {
                         Timber.i("DownloadEngine: Task %s was paused or cancelled during Stage 1. Halting.", task.id)
                         throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
                     }
+                    diag("ytdlp1", "failed: ${e.javaClass.simpleName}: ${e.message}")
                     Timber.w(e, "DownloadEngine [Stage 1] failed for task %s. Activating Stage 2 (Authenticated Fallback)...", task.id)
                 }
             } else {
@@ -375,7 +648,12 @@ object DownloadEngineExecutor {
                 task.id
             )
             markActiveEngine(workDir, RESUME_ENGINE_YTDLP_AUTH)
-            return@withContext runDownloadSession(
+            diag(
+                "ytdlp2",
+                "start authenticated fallback concurrency=$downloadConcurrency cookies=${DownloadDiagnostics.booleanLabel(isYouTube)} " +
+                    "poToken=${DownloadDiagnostics.booleanLabel(!authExtractorArgs.isNullOrBlank())} selector=$safeFormat"
+            )
+            val fallbackFile = runDownloadSession(
                 context = context,
                 workDir = workDir,
                 task = task,
@@ -386,6 +664,8 @@ object DownloadEngineExecutor {
                 formatSelector = safeFormat,
                 onProgress = onProgress
             )
+            diag("ytdlp2", "success file=${fallbackFile.name} bytes=${fallbackFile.length()} elapsed=${System.currentTimeMillis() - taskStartMs}ms")
+            return@withContext fallbackFile
 
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException || isPaused(task.id)) {
@@ -394,6 +674,9 @@ object DownloadEngineExecutor {
             }
             val meaningfulError = extractMeaningfulErrorMessage(e)
             Timber.e(e, "DownloadEngine: All stages failed for task %s: %s", task.id, meaningfulError)
+            runCatching {
+                recordDiagnostic(context, task.id, "error", "all stages failed: $meaningfulError")
+            }
             throw RuntimeException(meaningfulError, e)
         } finally {
             activeTasks.remove(task.id)
@@ -842,6 +1125,100 @@ object DownloadEngineExecutor {
     }
 
     fun isTaskActive(taskId: String): Boolean = activeTasks.containsKey(taskId)
+
+    // ---------------------------------------------------------------------
+    // Diagnostics + native source helpers
+    // ---------------------------------------------------------------------
+
+    private suspend fun recordDiagnostic(
+        context: Context,
+        taskId: String,
+        tag: String,
+        message: String
+    ) {
+        recordDiagnosticLine(context, taskId, DownloadDiagnostics.format(message, tag))
+    }
+
+    private suspend fun recordDiagnosticLine(context: Context, taskId: String, line: String) {
+        val clean = DownloadDiagnostics.redact(line)
+        Timber.i("DownloadDiag[%s]: %s", taskId, clean)
+        runCatching {
+            AppDatabase.getInstance(context).downloadDao().appendDiagnostics(taskId, clean)
+        }
+    }
+
+    private fun taskDirectSource(
+        url: String?,
+        clientKey: String?,
+        formatId: String?,
+        container: String?,
+        codec: String?,
+        isYouTube: Boolean
+    ): DirectStreamSource? {
+        if (url.isNullOrBlank()) return null
+        val clean = if (isYouTube) {
+            DirectStreamValidator.directUrl(url)
+        } else {
+            url.takeIf { it.startsWith("https://", ignoreCase = true) && !it.contains(".m3u8", ignoreCase = true) }
+        } ?: return null
+        val resolvedContainer = container?.lowercase()?.takeIf { it == "mp4" || it == "webm" }
+            ?: guessContainer(clean, codec)
+        return DirectStreamSource(
+            url = clean,
+            clientKey = clientKey?.takeIf { it.isNotBlank() } ?: "WEBVIEW",
+            formatId = formatId?.takeIf { it.isNotBlank() },
+            container = resolvedContainer,
+            codec = codec?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    private fun guessContainer(url: String, codec: String?): String {
+        val decoded = try {
+            java.net.URLDecoder.decode(url, "UTF-8")
+        } catch (_: Exception) {
+            url
+        }
+        if (decoded.contains("webm", ignoreCase = true)) return "webm"
+        if (codec?.contains("vp9", ignoreCase = true) == true || codec?.contains("opus", ignoreCase = true) == true) {
+            return "webm"
+        }
+        return "mp4"
+    }
+
+    private fun codecFamilyMatches(actual: String, requested: String): Boolean {
+        fun family(value: String): String? {
+            val v = value.trim().uppercase()
+            return when {
+                v.contains("H.264") || v.contains("H264") || v.contains("AVC") -> "H.264"
+                v.contains("VP9") || v.contains("VP09") -> "VP9"
+                v.contains("AV1") || v.contains("AV01") -> "AV1"
+                else -> null
+            }
+        }
+        if (requested.trim().equals("Auto", ignoreCase = true)) return true
+        val requestedFamily = family(requested) ?: return false
+        return family(actual) == requestedFamily
+    }
+
+    private fun isDeadStreamFailure(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 10) {
+            if (current is FastDirectDownloader.StreamUrlDeadException) return true
+            val message = current.message.orEmpty()
+            if (message.contains("Stream URL rejected (HTTP 403)") ||
+                message.contains("Stream URL rejected (HTTP 410)") ||
+                deadHttpCodeRegex.containsMatchIn(message)
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    private val deadHttpCodeRegex = Regex("""\bHTTP\s*(403|410)\b""", RegexOption.IGNORE_CASE)
 
     private val percentRegex = Regex("""(\d+(?:\.\d+)?)%""")
     private val speedRegex = Regex("at\\s+([\\d.]+[KMGT]?i?B/s)")

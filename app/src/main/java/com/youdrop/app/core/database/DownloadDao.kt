@@ -55,6 +55,24 @@ interface DownloadDao {
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
     suspend fun getTaskById(id: String): DownloadTaskEntity?
 
+    @Query("SELECT * FROM download_tasks ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun getRecentTasksForDiagnostics(limit: Int): List<DownloadTaskEntity>
+
+    /** Appends one already-redacted diagnostic line without rewriting the whole log. */
+    @Query("""
+        UPDATE download_tasks
+        SET diagnosticsLog = CASE
+                WHEN diagnosticsLog IS NULL OR diagnosticsLog = '' THEN :line
+                ELSE diagnosticsLog || char(10) || :line
+            END,
+            updatedAt = :updatedAt
+        WHERE id = :id
+    """)
+    suspend fun appendDiagnostics(id: String, line: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE download_tasks SET diagnosticsLog = :diagnostics, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun replaceDiagnostics(id: String, diagnostics: String, updatedAt: Long = System.currentTimeMillis())
+
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
     fun getTaskByIdFlow(id: String): Flow<DownloadTaskEntity?>
 
