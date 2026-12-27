@@ -36,11 +36,14 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,20 +62,25 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DebugReportBuilder
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.format.formatEta
 import com.youdrop.app.core.queue.QueueRepository
@@ -80,6 +88,7 @@ import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.ui.common.AsyncThumbnailImage
 import com.youdrop.app.ui.theme.AppTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -95,6 +104,24 @@ fun DownloadsScreen(
     val completedTasks by queueRepository.completedTasks.collectAsState(initial = emptyList())
     var selectedTab by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val copyTaskDebug: (DownloadTaskEntity) -> Unit = { task ->
+        scope.launch {
+            runCatching { DebugReportBuilder.buildTask(context, task.id) }
+                .onSuccess { report ->
+                    clipboardManager.setText(AnnotatedString(report))
+                    Toast.makeText(context, "Task debug copied", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure { error ->
+                    Toast.makeText(
+                        context,
+                        "Could not copy task debug: ${error.message ?: "unknown error"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+        }
+    }
 
     val unfinishedTasks = remember(allTasks) {
         allTasks.filter { it.status != TaskStatus.COMPLETED && it.status != TaskStatus.CANCELLED }
@@ -340,8 +367,15 @@ fun DownloadsScreen(
                                 DownloadCard(
                                     task = task,
                                     onPause = { queueRepository.pauseTask(task.id) },
-                                    onResume = { queueRepository.resumeTask(task.id) },
-                                    onCancel = { queueRepository.cancelTask(task.id) }
+                                    onResume = {
+                                        if (task.status == TaskStatus.FAILED) {
+                                            queueRepository.retryTask(task.id)
+                                        } else {
+                                            queueRepository.resumeTask(task.id)
+                                        }
+                                    },
+                                    onCancel = { queueRepository.cancelTask(task.id) },
+                                    onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                             items(completedTasks, key = { it.id }) { task ->
@@ -349,7 +383,8 @@ fun DownloadsScreen(
                                     task = task,
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
-                                    onDelete = { queueRepository.deleteTask(task.id) }
+                                    onDelete = { queueRepository.deleteTask(task.id) },
+                                    onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                         }
@@ -368,8 +403,15 @@ fun DownloadsScreen(
                                 DownloadCard(
                                     task = task,
                                     onPause = { queueRepository.pauseTask(task.id) },
-                                    onResume = { queueRepository.resumeTask(task.id) },
-                                    onCancel = { queueRepository.cancelTask(task.id) }
+                                    onResume = {
+                                        if (task.status == TaskStatus.FAILED) {
+                                            queueRepository.retryTask(task.id)
+                                        } else {
+                                            queueRepository.resumeTask(task.id)
+                                        }
+                                    },
+                                    onCancel = { queueRepository.cancelTask(task.id) },
+                                    onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                         }
@@ -389,7 +431,8 @@ fun DownloadsScreen(
                                     task = task,
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
-                                    onDelete = { queueRepository.deleteTask(task.id) }
+                                    onDelete = { queueRepository.deleteTask(task.id) },
+                                    onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                         }
@@ -409,7 +452,8 @@ fun DownloadsScreen(
                                     task = task,
                                     onPause = { },
                                     onResume = { queueRepository.resumeTask(task.id) },
-                                    onCancel = { queueRepository.cancelTask(task.id) }
+                                    onCancel = { queueRepository.cancelTask(task.id) },
+                                    onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                         }
@@ -509,16 +553,17 @@ fun DownloadCard(
     task: DownloadTaskEntity,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onCopyDebug: () -> Unit = {}
 ) {
-    val hasDownloadStarted = task.progressPercent > 2.1f ||
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasActualTransfer = task.progressPercent > 0.1f ||
             task.downloadedBytes > 0L ||
             task.speedText.contains("/s", ignoreCase = true) ||
-            task.speedText.equals("Downloading...", ignoreCase = true) ||
-            task.speedText.contains("Merging", ignoreCase = true)
+            task.status == TaskStatus.MERGING
 
     val isConnecting = (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.PENDING || task.status == TaskStatus.EXPANDING) &&
-            !hasDownloadStarted
+            !hasActualTransfer
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(isConnecting) {
@@ -561,17 +606,28 @@ fun DownloadCard(
         }
         isConnecting -> {
             val totalSuffix = if (totalStr.isNotEmpty()) " • $totalStr" else ""
-            // Surface the engine's real stage ("Preparing...", "Connecting...") instead of flipping
-            // between two generic labels while the fallback chain runs.
+            // Surface the engine's real stage and how long we've been waiting instead of flipping
+            // between generic labels or a fake "Downloading 0%".
             val stage = sanitizedSpeed.trim().trimEnd('.')
-            when {
-                stage.isNotBlank() && !stage.equals("Connecting", ignoreCase = true) -> "$stage$totalSuffix..."
-                elapsedMs < 5000L -> "Connecting$totalSuffix..."
-                else -> "Download will start in a moment$totalSuffix..."
+            val baseLabel = when {
+                task.status == TaskStatus.PENDING -> if (elapsedMs < 1_000L) "Starting queue" else "Queued"
+                stage.isNotBlank() &&
+                    !stage.equals("Connecting", ignoreCase = true) &&
+                    !stage.equals("Downloading", ignoreCase = true) -> stage
+                elapsedMs < 5000L -> "Connecting"
+                else -> "Preparing download"
             }
+            "$baseLabel$totalSuffix... (${formatElapsedWait(elapsedMs)})"
         }
         else -> {
-            val pct = "${task.progressPercent.toInt()}%"
+            // Never print a bare "0%" once real bytes are flowing: sub-1% progress is rounded
+            // with one decimal so the label cannot be mistaken for a fake "Downloading 0%".
+            val pctValue = if (task.progressPercent > 0f && task.progressPercent < 1f) {
+                String.format(java.util.Locale.US, "%.1f", task.progressPercent)
+            } else {
+                task.progressPercent.toInt().toString()
+            }
+            val pct = "$pctValue%"
             val parts = mutableListOf<String>()
             if (sizeProgressStr.isNotEmpty()) parts.add(sizeProgressStr)
             parts.add("($pct)")
@@ -681,6 +737,23 @@ fun DownloadCard(
                 IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Default.Close, contentDescription = "Cancel", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
                 }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Copy debug", fontSize = 12.sp) },
+                            onClick = {
+                                menuExpanded = false
+                                onCopyDebug()
+                            }
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -729,10 +802,12 @@ fun CompletedDownloadCard(
     task: DownloadTaskEntity,
     onOpen: () -> Unit,
     onOpenYouTube: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onCopyDebug: () -> Unit = {}
 ) {
     val theme = AppTheme.colors
     val accent = AppTheme.accent
+    var menuExpanded by remember { mutableStateOf(false) }
 
     Surface(
         color = theme.cardBg,
@@ -813,8 +888,34 @@ fun CompletedDownloadCard(
             IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.Delete, contentDescription = "Delete", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
             }
+
+            // More Options
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Copy debug", fontSize = 12.sp) },
+                        onClick = {
+                            menuExpanded = false
+                            onCopyDebug()
+                        }
+                    )
+                }
+            }
         }
     }
+}
+
+private fun formatElapsedWait(elapsedMs: Long): String {
+    val totalSeconds = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return if (minutes > 0L) "${minutes}m ${seconds}s" else "${seconds}s"
 }
 
 @Composable

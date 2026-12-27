@@ -65,11 +65,15 @@ class App : Application() {
         // Initialize notification channel for foreground downloads
         com.youdrop.app.core.worker.DownloadNotificationManager.createNotificationChannel(this)
 
+        // Restore persisted WebView session tokens before any queued task can execute.
+        com.youdrop.app.core.webview.WebViewSessionManager.init(this)
+
         // Pre-warm database, queue repository, and engine preferences
         val queueRepo = com.youdrop.app.core.queue.QueueRepository.getInstance(this)
         queueRepo.resetInterruptedTasks()
         com.youdrop.app.core.engine.YtDlpUpdater.init(this)
         com.youdrop.app.core.engine.DownloadEnginePreferences.init(this)
+        com.youdrop.app.core.preferences.DownloadDefaults.init(this)
         com.youdrop.app.core.webview.AdBlockEngine.init(this)
 
         // Asynchronously initialize native binaries and extraction engines to prevent ANR on cold start

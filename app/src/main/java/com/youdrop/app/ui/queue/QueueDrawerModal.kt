@@ -434,8 +434,11 @@ fun ActiveTaskRow(
                     formatBytes(task.downloadedBytes)
                 } else "Starting..."
 
+                val stageText = task.speedText.ifBlank {
+                    if (task.status == TaskStatus.PENDING) "Queued..." else "Preparing..."
+                }
                 Text(
-                    text = "$sizeText • ${task.speedText.ifBlank { "Downloading..." }}",
+                    text = "$sizeText • $stageText",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium,
                     color = theme.textSecondary,

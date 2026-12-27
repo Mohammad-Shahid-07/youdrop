@@ -117,24 +117,33 @@ internal class SegmentResumeState private constructor(
          * Identity of the bytes behind [url]. `expire`/`sig`/`range` params rotate between runs, so
          * only the itag (format id) and the payload length are compared.
          */
-        fun streamIdentity(url: String, totalBytes: Long): String {
+        fun streamIdentity(url: String, totalBytes: Long, formatId: String? = null): String {
             val itag = Regex("[?&]itag=(\\d+)").find(url)?.groupValues?.getOrNull(1)
+                ?: formatId?.takeIf { it.isNotBlank() }
             val clen = Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)
                 ?: totalBytes.toString()
             return "${itag ?: "na"}:$clen"
         }
 
+        /** Reads the total payload length recorded by an earlier run when a fresh probe fails. */
+        fun readSavedTotalBytes(stateFile: File): Long? = runCatching {
+            if (!stateFile.isFile) return@runCatching null
+            JSONObject(stateFile.readText()).optLong("total", -1L).takeIf { it > 0L }
+        }.getOrNull()
+
         /**
          * Restores the byte map for [planned] segments, or starts from zero when the file is absent,
-         * unreadable, from an older format version, or describes different bytes.
+         * unreadable, from an older format version, or describes different bytes. [onMessage]
+         * receives a human-readable reason so diagnostics can explain why a resume restarted.
          */
         fun open(
             stateFile: File,
             streamId: String,
             totalBytes: Long,
-            planned: List<Segment>
+            planned: List<Segment>,
+            onMessage: (String) -> Unit = {}
         ): SegmentResumeState {
-            val segments = restore(stateFile, streamId, totalBytes, planned)
+            val segments = restore(stateFile, streamId, totalBytes, planned, onMessage)
             val resumedBytes = segments.sumOf { it.done }
             if (resumedBytes > 0L) {
                 Timber.i(
@@ -157,36 +166,64 @@ internal class SegmentResumeState private constructor(
             stateFile: File,
             streamId: String,
             totalBytes: Long,
-            planned: List<Segment>
+            planned: List<Segment>,
+            onMessage: (String) -> Unit
         ): List<Segment> {
             val fresh = planned.map { it.copy(done = 0L) }
-            if (!stateFile.exists() || planned.isEmpty()) return fresh
+            if (planned.isEmpty()) return fresh
+            if (!stateFile.exists()) {
+                onMessage("no segment state file -> fresh")
+                return fresh
+            }
 
             return try {
                 val root = JSONObject(stateFile.readText())
-                if (root.optInt("v", 0) != FORMAT_VERSION) return fresh
-                if (root.optString("id") != streamId) {
+                val version = root.optInt("v", 0)
+                if (version != FORMAT_VERSION) {
+                    onMessage("state version=$version expected=$FORMAT_VERSION -> fresh")
+                    return fresh
+                }
+                val savedId = root.optString("id")
+                if (savedId != streamId) {
+                    onMessage("stream identity changed (state=$savedId current=$streamId) -> fresh")
                     Timber.i("SegmentResumeState: stream identity changed, restarting %s", stateFile.name)
                     return fresh
                 }
-                if (root.optLong("total", -1L) != totalBytes) return fresh
+                val savedTotal = root.optLong("total", -1L)
+                if (savedTotal != totalBytes) {
+                    onMessage("total bytes changed (state=$savedTotal current=$totalBytes) -> fresh")
+                    return fresh
+                }
 
-                val array = root.optJSONArray("segments") ?: return fresh
-                if (array.length() != planned.size) return fresh
+                val array = root.optJSONArray("segments")
+                if (array == null) {
+                    onMessage("state has no segments -> fresh")
+                    return fresh
+                }
+                if (array.length() != planned.size) {
+                    onMessage("segment count changed (state=${array.length()} current=${planned.size}) -> fresh")
+                    return fresh
+                }
 
                 val restored = ArrayList<Segment>(planned.size)
                 for (index in 0 until array.length()) {
-                    val entry = array.optJSONObject(index) ?: return fresh
+                    val entry = array.optJSONObject(index)
+                    if (entry == null) {
+                        onMessage("state segment[$index] unreadable -> fresh")
+                        return fresh
+                    }
                     val segment = planned[index]
                     if (entry.optLong("s", -1L) != segment.start ||
                         entry.optLong("e", -1L) != segment.end
                     ) {
+                        onMessage("segment[$index] range changed -> fresh")
                         return fresh
                     }
                     restored.add(segment.copy(done = entry.optLong("d", 0L).coerceIn(0L, segment.length)))
                 }
                 restored
             } catch (e: Exception) {
+                onMessage("unreadable state (${e.javaClass.simpleName}) -> fresh")
                 Timber.w(e, "SegmentResumeState: unreadable state %s, starting over", stateFile.name)
                 fresh
             }

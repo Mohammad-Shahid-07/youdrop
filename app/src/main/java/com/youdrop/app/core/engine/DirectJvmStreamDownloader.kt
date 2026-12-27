@@ -55,6 +55,7 @@ object DirectJvmStreamDownloader {
         videoSource: DirectStreamSource? = null,
         audioSource: DirectStreamSource? = null,
         isCancelled: () -> Boolean = { false },
+        onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (progress: Float, etaSeconds: Long, speedText: String) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val initP = task.progressPercent.coerceAtLeast(1f)
@@ -71,6 +72,7 @@ object DirectJvmStreamDownloader {
                 videoSource = videoSource,
                 audioSource = audioSource,
                 isCancelled = isCancelled,
+                onDiag = onDiag,
                 onProgress = onProgress
             )
         }
@@ -83,14 +85,14 @@ object DirectJvmStreamDownloader {
         if (isCancelled()) throw InterruptedException("Download cancelled by user")
 
         if (task.isAudioOnly) {
-            val audioFile = downloadAudioOnly(streamInfo, task, workDir, isCancelled, onProgress)
+            val audioFile = downloadAudioOnly(streamInfo, task, workDir, isCancelled, onDiag, onProgress)
             return@withContext if (task.cutSponsor && !task.sponsorSegmentsJson.isNullOrBlank()) {
                 cutSponsorSegments(context, audioFile, task.sponsorSegmentsJson, isCancelled, onProgress)
             } else {
                 audioFile
             }
         } else {
-            val videoFile = downloadVideo(context, streamInfo, task, workDir, isCancelled, onProgress)
+            val videoFile = downloadVideo(context, streamInfo, task, workDir, isCancelled, onDiag, onProgress)
             return@withContext if (task.cutSponsor && !task.sponsorSegmentsJson.isNullOrBlank()) {
                 cutSponsorSegments(context, videoFile, task.sponsorSegmentsJson, isCancelled, onProgress)
             } else {
@@ -110,6 +112,7 @@ object DirectJvmStreamDownloader {
         videoSource: DirectStreamSource?,
         audioSource: DirectStreamSource?,
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit,
         onProgress: suspend (Float, Long, String) -> Unit
     ): File {
         if (task.isAudioOnly) {
@@ -125,6 +128,7 @@ object DirectJvmStreamDownloader {
                 endProgress = 100f,
                 headers = headersFor(audio),
                 isCancelled = isCancelled,
+                onDiag = onDiag,
                 onProgress = onProgress
             )
             return maybeCutSponsor(context, outputFile, task, isCancelled, onProgress)
@@ -145,6 +149,7 @@ object DirectJvmStreamDownloader {
                 endProgress = 100f,
                 headers = headersFor(video),
                 isCancelled = isCancelled,
+                onDiag = onDiag,
                 onProgress = onProgress
             )
             val targetExt = task.outputExt.lowercase().ifBlank { ext }
@@ -176,6 +181,7 @@ object DirectJvmStreamDownloader {
             endProgress = 78f,
             headers = headersFor(video),
             isCancelled = isCancelled,
+            onDiag = onDiag,
             onProgress = onProgress
         )
         if (isCancelled()) throw InterruptedException("Download cancelled by user")
@@ -188,6 +194,7 @@ object DirectJvmStreamDownloader {
             endProgress = 92f,
             headers = headersFor(audio),
             isCancelled = isCancelled,
+            onDiag = onDiag,
             onProgress = onProgress
         )
         if (isCancelled()) throw InterruptedException("Download cancelled by user")
@@ -235,6 +242,7 @@ object DirectJvmStreamDownloader {
         task: DownloadTaskEntity,
         workDir: File,
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit,
         onProgress: suspend (Float, Long, String) -> Unit
     ): File {
         val audioStreams = streamInfo.audioStreams
@@ -275,6 +283,7 @@ object DirectJvmStreamDownloader {
             startProgress = 0f,
             endProgress = 100f,
             isCancelled = isCancelled,
+            onDiag = onDiag,
             onProgress = onProgress
         )
 
@@ -287,6 +296,7 @@ object DirectJvmStreamDownloader {
         task: DownloadTaskEntity,
         workDir: File,
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit,
         onProgress: suspend (Float, Long, String) -> Unit
     ): File {
         val targetHeight = task.targetHeight ?: 1080
@@ -321,6 +331,7 @@ object DirectJvmStreamDownloader {
                     startProgress = 2f,
                     endProgress = 100f,
                     isCancelled = isCancelled,
+                    onDiag = onDiag,
                     onProgress = onProgress
                 )
                 return outputFile
@@ -435,6 +446,7 @@ object DirectJvmStreamDownloader {
             startProgress = 0f,
             endProgress = 78f,
             isCancelled = isCancelled,
+            onDiag = onDiag,
             onProgress = onProgress
         )
 
@@ -448,6 +460,7 @@ object DirectJvmStreamDownloader {
             startProgress = 78f,
             endProgress = 92f,
             isCancelled = isCancelled,
+            onDiag = onDiag,
             onProgress = onProgress
         )
 
@@ -712,8 +725,10 @@ object DirectJvmStreamDownloader {
         endProgress: Float,
         headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
+        val existingBefore = if (outputFile.exists()) outputFile.length() else 0L
         // Attempt 1: Check Content-Length via lightweight Range request
         var totalBytes = -1L
         try {
@@ -741,9 +756,11 @@ object DirectJvmStreamDownloader {
         }
 
         Timber.d("DirectJvm: Stream probed. totalBytes=%d", totalBytes)
+        onDiag("$label: probe total=$totalBytes existingBytes=$existingBefore file=${outputFile.name}")
 
-        if (totalBytes > 0 && outputFile.exists() && outputFile.length() >= totalBytes) {
+        if (totalBytes > 0 && existingBefore >= totalBytes) {
             Timber.i("DirectJvm: Stream %s already completely downloaded (%d bytes). Skipping fetch.", outputFile.name, outputFile.length())
+            onDiag("$label: already complete existing=$existingBefore total=$totalBytes")
             onProgress(endProgress, 0L, "Complete")
             return
         }
@@ -759,6 +776,7 @@ object DirectJvmStreamDownloader {
                 endProgress = endProgress,
                 headers = headers,
                 isCancelled = isCancelled,
+                onDiag = onDiag,
                 onProgress = onProgress
             )
         } else {
@@ -771,6 +789,7 @@ object DirectJvmStreamDownloader {
                 endProgress = endProgress,
                 headers = headers,
                 isCancelled = isCancelled,
+                onDiag = onDiag,
                 onProgress = onProgress
             )
         }
@@ -785,6 +804,7 @@ object DirectJvmStreamDownloader {
         endProgress: Float,
         headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
         val client = App.sharedOkHttpClient
@@ -799,11 +819,24 @@ object DirectJvmStreamDownloader {
         val startTimeMs = System.currentTimeMillis()
         var lastEmitTimeMs = 0L
 
+        if (existingLength > totalBytes) {
+            onDiag("$label: partial bytes=$existingLength exceed total=$totalBytes; truncating stale file")
+            runCatching { RandomAccessFile(outputFile, "rw").use { it.setLength(0L) } }
+            currentStart = 0L
+            downloadedBytes = 0L
+        } else if (currentStart > 0L) {
+            onDiag("$label: chunked resume from byte $currentStart/$totalBytes (existing file bytes=$existingLength)")
+        } else {
+            onDiag("$label: chunked fresh start 0/$totalBytes (existing file bytes=$existingLength)")
+        }
+
         // Immediately emit existing progress if resuming
         if (downloadedBytes > 0 && totalBytes > 0) {
             val initFraction = downloadedBytes.toFloat() / totalBytes
             val initP = startProgress + (initFraction * (endProgress - startProgress))
             onProgress(initP.coerceIn(startProgress, endProgress), -1L, String.format(Locale.US, "Resuming • %s", label))
+        } else if (existingLength > 0L) {
+            onDiag("$label: starting over at byte 0; existing bytes=$existingLength cannot be resumed")
         }
 
         RandomAccessFile(outputFile, "rw").use { raf ->
@@ -880,6 +913,9 @@ object DirectJvmStreamDownloader {
                 currentStart = currentEnd + 1
             }
         }
+        if (currentStart >= totalBytes) {
+            runCatching { RandomAccessFile(outputFile, "rw").use { it.setLength(totalBytes) } }
+        }
     }
 
     private suspend fun downloadDirectStream(
@@ -890,72 +926,117 @@ object DirectJvmStreamDownloader {
         endProgress: Float,
         headers: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (Float, Long, String) -> Unit
     ) {
         val client = App.sharedOkHttpClient
-        val existingBytes = if (outputFile.exists()) outputFile.length() else 0L
+        var existingBytes = if (outputFile.exists()) outputFile.length() else 0L
+        var attempt = 0
 
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .applyStreamHeaders(headers)
+        while (true) {
+            attempt++
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .applyStreamHeaders(headers)
 
-        if (existingBytes > 0L) {
-            reqBuilder.header("Range", "bytes=$existingBytes-")
-        }
-
-        client.newCall(reqBuilder.build()).execute().use { res ->
-            if (res.code == 403 || res.code == 410) {
-                throw FastDirectDownloader.StreamUrlDeadException("Stream URL rejected (HTTP ${res.code})")
-            }
-            if (!res.isSuccessful && res.code != 206) throw IllegalStateException("HTTP ${res.code} connecting to stream")
-            val body = res.body ?: throw IllegalStateException("Empty body from stream")
-            val isPartial = res.code == 206
-            val totalBytes = if (isPartial) {
-                val cr = res.header("Content-Range")
-                cr?.substringAfterLast('/')?.toLongOrNull() ?: (existingBytes + (body.contentLength().takeIf { it > 0 } ?: 0L))
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+                onDiag("$label: direct stream sending open-ended Range from byte $existingBytes (attempt=$attempt)")
             } else {
-                body.contentLength()
+                onDiag("$label: direct stream fresh start from byte 0 (attempt=$attempt)")
             }
 
-            if (totalBytes > 0 && existingBytes >= totalBytes) {
-                onProgress(endProgress, 0L, "Complete")
-                return
-            }
+            var restartFromZero = false
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                if (res.code == 403 || res.code == 410) {
+                    throw FastDirectDownloader.StreamUrlDeadException("Stream URL rejected (HTTP ${res.code})")
+                }
+                if (!res.isSuccessful && res.code != 206) throw IllegalStateException("HTTP ${res.code} connecting to stream")
+                val body = res.body ?: throw IllegalStateException("Empty body from stream")
 
-            var downloadedBytes = if (isPartial) existingBytes else 0L
-            val initialResumeOffset = downloadedBytes
-            val appendMode = isPartial && existingBytes > 0L
+                var isPartial = res.code == 206
+                if (isPartial && existingBytes > 0L) {
+                    val rangeStart = res.header("Content-Range")
+                        ?.substringAfter("bytes ", "")
+                        ?.substringBefore("-")
+                        ?.trim()
+                        ?.toLongOrNull()
+                    if (rangeStart != null && rangeStart != existingBytes) {
+                        onDiag(
+                            "$label: Content-Range mismatch start=$rangeStart expected=$existingBytes; restarting from byte 0"
+                        )
+                        runCatching { RandomAccessFile(outputFile, "rw").use { it.setLength(0L) } }
+                        existingBytes = 0L
+                        isPartial = false
+                        restartFromZero = true
+                    }
+                }
+                if (!restartFromZero && existingBytes > 0L && !isPartial) {
+                    onDiag("$label: server ignored Range (HTTP ${res.code}); restarting from byte 0")
+                    runCatching { RandomAccessFile(outputFile, "rw").use { it.setLength(0L) } }
+                    existingBytes = 0L
+                }
+                if (restartFromZero) return@use
 
-            val stream = body.byteStream()
-            val buf = ByteArray(64 * 1024)
-            val startTimeMs = System.currentTimeMillis()
-            var lastEmitTimeMs = 0L
+                val totalBytes = if (isPartial) {
+                    val cr = res.header("Content-Range")
+                    cr?.substringAfterLast('/')?.toLongOrNull() ?: (existingBytes + (body.contentLength().takeIf { it > 0 } ?: 0L))
+                } else {
+                    body.contentLength()
+                }
 
-            FileOutputStream(outputFile, appendMode).use { fos ->
-                var bytesRead: Int
-                while (stream.read(buf).also { bytesRead = it } != -1) {
-                    if (isCancelled()) throw InterruptedException("Download cancelled")
-                    fos.write(buf, 0, bytesRead)
-                    downloadedBytes += bytesRead
+                if (totalBytes > 0 && existingBytes >= totalBytes) {
+                    onDiag("$label: already complete existing=$existingBytes total=$totalBytes")
+                    onProgress(endProgress, 0L, "Complete")
+                    return
+                }
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastEmitTimeMs >= 250L) {
-                        lastEmitTimeMs = now
-                        val elapsedSec = (now - startTimeMs).coerceAtLeast(1L) / 1000f
-                        val speedBytesPerSec = if (elapsedSec > 0) (downloadedBytes - initialResumeOffset) / elapsedSec else 0f
-                        val speedMb = speedBytesPerSec / (1024f * 1024f)
+                var downloadedBytes = if (isPartial) existingBytes else 0L
+                val initialResumeOffset = downloadedBytes
+                val appendMode = isPartial && existingBytes > 0L
+                onDiag(
+                    "$label: direct transfer ${if (appendMode) "resuming at byte $existingBytes" else "starting at byte 0"} " +
+                        "total=$totalBytes http=${res.code}"
+                )
 
-                        val currentP = if (totalBytes > 0) {
-                            startProgress + ((downloadedBytes.toFloat() / totalBytes) * (endProgress - startProgress))
-                        } else {
-                            startProgress + 5f
+                val stream = body.byteStream()
+                val buf = ByteArray(64 * 1024)
+                val startTimeMs = System.currentTimeMillis()
+                var lastEmitTimeMs = 0L
+
+                FileOutputStream(outputFile, appendMode).use { fos ->
+                    var bytesRead: Int
+                    while (stream.read(buf).also { bytesRead = it } != -1) {
+                        if (isCancelled()) throw InterruptedException("Download cancelled")
+                        fos.write(buf, 0, bytesRead)
+                        downloadedBytes += bytesRead
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitTimeMs >= 250L) {
+                            lastEmitTimeMs = now
+                            val elapsedSec = (now - startTimeMs).coerceAtLeast(1L) / 1000f
+                            val speedBytesPerSec = if (elapsedSec > 0) (downloadedBytes - initialResumeOffset) / elapsedSec else 0f
+                            val speedMb = speedBytesPerSec / (1024f * 1024f)
+
+                            val currentP = if (totalBytes > 0) {
+                                startProgress + ((downloadedBytes.toFloat() / totalBytes) * (endProgress - startProgress))
+                            } else {
+                                startProgress + 5f
+                            }
+                            val eta = if (totalBytes > 0 && speedBytesPerSec > 0) ((totalBytes - downloadedBytes) / speedBytesPerSec).toLong() else -1L
+                            val speedText = String.format(Locale.US, "%.1f MB/s • %s", speedMb, label)
+                            onProgress(currentP.coerceIn(startProgress, endProgress), eta, speedText)
                         }
-                        val eta = if (totalBytes > 0 && speedBytesPerSec > 0) ((totalBytes - downloadedBytes) / speedBytesPerSec).toLong() else -1L
-                        val speedText = String.format(Locale.US, "%.1f MB/s • %s", speedMb, label)
-                        onProgress(currentP.coerceIn(startProgress, endProgress), eta, speedText)
                     }
                 }
             }
+            if (restartFromZero) {
+                if (attempt >= 2) {
+                    throw IllegalStateException("Stream byte range did not align after restart")
+                }
+                continue
+            }
+            return
         }
     }
 }

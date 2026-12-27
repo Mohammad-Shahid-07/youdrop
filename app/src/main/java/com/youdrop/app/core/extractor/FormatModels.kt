@@ -87,9 +87,42 @@ data class AudioQualityOption(
      */
     val isOriginalOrDefault: Boolean
         get() = isDefaultTrack ||
-            audioTrackType.equals("ORIGINAL", ignoreCase = true) ||
-            audioTrackName?.contains("original", ignoreCase = true) == true ||
+            isExplicitOriginalTrack ||
             (audioTrackId == null && audioTrackName == null)
+
+    /** Metadata explicitly marks this stream as the uploader's original track. */
+    val isExplicitOriginalTrack: Boolean
+        get() = audioTrackType.equals("ORIGINAL", ignoreCase = true) ||
+            audioTrackName?.contains("original", ignoreCase = true) == true
+
+    /**
+     * Userscript rule across the full option list: when any track is explicitly marked original
+     * (NewPipe `AudioTrackType.ORIGINAL` or display name containing "original"), only those
+     * tracks count as original; otherwise YouTube's default-track flag / legacy untracked stream
+     * wins. This prevents a default-flagged dub from shadowing the actual original audio.
+     */
+    fun isOriginalTrackAmong(all: List<AudioQualityOption>): Boolean {
+        val explicit = all.filter { it.isExplicitOriginalTrack }
+        return if (explicit.isNotEmpty()) {
+            explicit.any { it.trackKey == trackKey }
+        } else {
+            isOriginalOrDefault
+        }
+    }
+}
+
+/**
+ * Picker ordering requested for audio streams: original track(s) highest→lowest bitrate first,
+ * then all other tracks/groups highest→lowest bitrate. Mirrors the userscript's
+ * `defaultTrack desc, bitrate desc, key asc` sort.
+ */
+fun List<AudioQualityOption>.sortedForPicker(): List<AudioQualityOption> {
+    val all = this
+    return sortedWith(
+        compareByDescending<AudioQualityOption> { it.isOriginalTrackAmong(all) }
+            .thenByDescending { it.bitrateKbps }
+            .thenBy { it.streamKey }
+    )
 }
 
 data class BatchPlaylistItem(
@@ -112,6 +145,8 @@ sealed interface ResolvedMediaInfo {
     val durationSeconds: Long
     /** Human-readable resolution timeline (already redacted) persisted with the download task. */
     val diagnostics: List<String> get() = emptyList()
+    /** Caption tracks advertised by the resolved player response (empty for playlists/channels). */
+    val subtitleTracks: List<SubtitleTrackOption> get() = emptyList()
 
     data class SingleVideo(
         val videoId: String,
@@ -125,7 +160,8 @@ sealed interface ResolvedMediaInfo {
         val sponsorSegments: List<Pair<Long, Long>> = emptyList(),
         override val source: ResolutionSource,
         override val resolutionTimeMs: Long,
-        override val diagnostics: List<String> = emptyList()
+        override val diagnostics: List<String> = emptyList(),
+        override val subtitleTracks: List<SubtitleTrackOption> = emptyList()
     ) : ResolvedMediaInfo
 
     data class PlaylistOrChannel(
@@ -182,6 +218,16 @@ data class DownloadRequestSpec(
     val sponsorSegments: List<Pair<Long, Long>> = emptyList(),
     val embedSubtitles: Boolean = false,
     val embedChapters: Boolean = false,
+    /** yt-dlp `--sub-langs` list; null/blank = exact English list (manual English then auto fallback). */
+    val subtitleLanguages: String? = null,
+    /** Allow automatic captions when manual subtitles are missing. */
+    val writeAutoSubtitles: Boolean = true,
+    /** Save validated WebVTT sidecar files instead of embedding subtitles. */
+    val saveSubtitleFile: Boolean = false,
+    /** English caption track selected during resolution (manual or auto fallback); may expire. */
+    val subtitleUrl: String? = null,
+    val subtitleLanguage: String? = null,
+    val subtitleIsAuto: Boolean = false,
     val downloadFolder: String? = null,
     val poToken: String? = null,
     val visitorData: String? = null,

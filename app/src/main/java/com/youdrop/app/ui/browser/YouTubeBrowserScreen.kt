@@ -68,6 +68,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -92,7 +93,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.youdrop.app.core.extractor.DownloadRequestSpec
+import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.network.NetworkConstants
+import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.webview.AdBlockEngine
 import com.youdrop.app.core.webview.YouTubeJsBridge
@@ -112,6 +115,12 @@ enum class BrowserNavScreen {
     DOWNLOADS,
     SETTINGS
 }
+
+/** A download spec waiting on the Android 9 storage permission before it can be enqueued. */
+private data class PendingStorageEnqueue(
+    val spec: DownloadRequestSpec,
+    val onQueued: (() -> Unit)? = null
+)
 
 /**
  * Custom WebView that intercepts window visibility changes to maintain continuous audio playback
@@ -164,6 +173,21 @@ fun YouTubeBrowserScreen(
     val qualityPickerUiState by qualityPickerViewModel.uiState.collectAsState()
     val activeTasks by queueRepository.activeTasks.collectAsState(initial = emptyList())
     val allTasks by queueRepository.allTasks.collectAsState(initial = emptyList())
+    val downloadDefaults by DownloadDefaults.defaults.collectAsState()
+
+    // Video ids of queued/completed tasks, pushed into the page so injected card/quick buttons can
+    // warn once before downloading a video that is already queued ("Already queued · tap again").
+    val queuedVideoIds: Set<String> = remember(allTasks) {
+        allTasks.asSequence()
+            .filter { it.status != com.youdrop.app.core.database.TaskStatus.FAILED }
+            .mapNotNull { task ->
+                task.videoId?.takeIf { it.isNotBlank() }
+                    ?: DualEngineMetadataResolver.extractVideoId(task.url)
+            }
+            .toSet()
+    }
+    val queuedVideoIdsRef = remember { java.util.concurrent.atomic.AtomicReference<Set<String>>(emptySet()) }
+    SideEffect { queuedVideoIdsRef.set(queuedVideoIds) }
 
     // Auto-open shared links directly with download popup
     LaunchedEffect(initialSharedUrl) {
@@ -197,7 +221,7 @@ fun YouTubeBrowserScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    val pendingStorageSpecs = remember { mutableListOf<DownloadRequestSpec>() }
+    val pendingStorageSpecs = remember { mutableListOf<PendingStorageEnqueue>() }
     var isStoragePermissionInFlight by remember { mutableStateOf(false) }
 
     fun enqueueSpecsWithNotice(specs: List<DownloadRequestSpec>, warningMessage: String? = null) {
@@ -235,11 +259,88 @@ fun YouTubeBrowserScreen(
             null
         }
         if (specsToEnqueue.isNotEmpty()) {
-            enqueueSpecsWithNotice(specsToEnqueue, warningMessage = warningMessage)
+            enqueueSpecsWithNotice(specsToEnqueue.map { it.spec }, warningMessage = warningMessage)
+            specsToEnqueue.forEach { item -> runCatching { item.onQueued?.invoke() } }
         } else if (warningMessage != null) {
             scope.launch {
                 snackbarHostState.showSnackbar(message = warningMessage)
             }
+        }
+    }
+
+    /** Pushes the one-tap quick-download outcome back into the injected page script. */
+    fun notifyQuickResult(videoId: String?, ok: Boolean, message: String) {
+        val vidJs = org.json.JSONObject.quote(videoId.orEmpty())
+        val msgJs = org.json.JSONObject.quote(message.take(120))
+        val js = "if (window.__youdropQuickResult) window.__youdropQuickResult($vidJs, $ok, $msgJs);"
+        webViewInstance?.let { view ->
+            view.post { runCatching { view.evaluateJavascript(js, null) } }
+        }
+    }
+
+    /**
+     * Shared enqueue path for picker confirmations and one-tap quick downloads: requests the
+     * Android 13 notification permission, defers on Android 9 until the storage permission prompt
+     * resolves, then queues the spec and invokes [onQueued].
+     */
+    fun enqueueSpecWithPermissions(spec: DownloadRequestSpec, onQueued: (() -> Unit)? = null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingStorageSpecs.add(PendingStorageEnqueue(spec, onQueued))
+            if (!isStoragePermissionInFlight) {
+                isStoragePermissionInFlight = true
+                try {
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                } catch (e: Exception) {
+                    isStoragePermissionInFlight = false
+                    Timber.w(e, "Could not launch storage permission prompt")
+                    val fallbackItems = pendingStorageSpecs.toList()
+                    pendingStorageSpecs.clear()
+                    enqueueSpecsWithNotice(
+                        fallbackItems.map { it.spec },
+                        warningMessage = "Storage permission prompt failed — saving to app-private storage."
+                    )
+                    fallbackItems.forEach { item -> runCatching { item.onQueued?.invoke() } }
+                }
+            }
+        } else {
+            enqueueSpecsWithNotice(listOf(spec))
+            onQueued?.invoke()
+        }
+    }
+
+    /** Injects the main script plus the current card/quick configuration after each navigation. */
+    fun injectYouDropScripts(view: WebView?) {
+        if (view == null) return
+        view.evaluateJavascript(YouTubeJsScripts.INJECTION_SCRIPT, null)
+        val defaultsNow = DownloadDefaults.current
+        view.evaluateJavascript(
+            YouTubeJsScripts.buildConfigScript(
+                defaultsNow.cardActionMode,
+                defaultsNow.showQuickButton,
+                queuedVideoIdsRef.get()
+            ),
+            null
+        )
+    }
+
+    LaunchedEffect(webViewInstance, queuedVideoIds, downloadDefaults.cardActionMode, downloadDefaults.showQuickButton) {
+        val view = webViewInstance ?: return@LaunchedEffect
+        runCatching {
+            view.evaluateJavascript(
+                YouTubeJsScripts.buildConfigScript(
+                    downloadDefaults.cardActionMode,
+                    downloadDefaults.showQuickButton,
+                    queuedVideoIds
+                ),
+                null
+            )
         }
     }
 
@@ -431,13 +532,52 @@ fun YouTubeBrowserScreen(
                             },
                             onUrlChanged = { newUrl, newTitle ->
                                 browserViewModel.onPageFinished(newUrl, newTitle)
+                            },
+                            onQuickDownload = { payload ->
+                                val vid = DualEngineMetadataResolver.extractVideoId(payload.url)
+                                qualityPickerViewModel.prepareQuickDownload(payload) { result ->
+                                    result.onSuccess { spec ->
+                                        enqueueSpecWithPermissions(spec) {
+                                            notifyQuickResult(
+                                                vid,
+                                                true,
+                                                "Queued: ${spec.title.take(28)}... (${spec.outputExtension.uppercase()})"
+                                            )
+                                        }
+                                    }.onFailure { error ->
+                                        Timber.w(error, "Quick download failed for %s", payload.url)
+                                        notifyQuickResult(vid, false, "Could not queue: ${error.message ?: "unavailable"}")
+                                    }
+                                }
+                            },
+                            onCardModeChanged = { mode ->
+                                val persisted = when (mode) {
+                                    "panel" -> DownloadDefaults.CARD_ACTION_PANEL
+                                    "off" -> DownloadDefaults.CARD_ACTION_OFF
+                                    else -> DownloadDefaults.CARD_ACTION_QUICK
+                                }
+                                DownloadDefaults.setCardActionMode(context, persisted)
                             }
                         )
                         addJavascriptInterface(jsBridge, "YouDropBridge")
 
                         webViewClient = object : WebViewClient() {
                             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                val targetUrl = request?.url?.toString() ?: return super.shouldInterceptRequest(view, request)
+                                val targetUri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                                val targetUrl = targetUri.toString()
+                                val host = targetUri.host?.lowercase(java.util.Locale.ROOT).orEmpty()
+                                val path = targetUri.path.orEmpty()
+                                if ((host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+                                    path.contains("/videoplayback")
+                                ) {
+                                    // Passive read-only observation of live playback pot=/c= params.
+                                    runCatching {
+                                        WebViewSessionManager.recordNativePlaybackRequest(
+                                            pot = targetUri.getQueryParameter("pot"),
+                                            clientName = targetUri.getQueryParameter("c")
+                                        )
+                                    }
+                                }
                                 if (AdBlockEngine.isAdBlockEnabled.value && AdBlockEngine.shouldBlockRequest(targetUrl)) {
                                     return AdBlockEngine.createEmptyResourceResponse()
                                 }
@@ -447,14 +587,14 @@ fun YouTubeBrowserScreen(
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 super.onPageStarted(view, url, favicon)
                                 url?.let { browserViewModel.onPageStarted(it) }
-                                view?.evaluateJavascript(YouTubeJsScripts.INJECTION_SCRIPT, null)
+                                injectYouDropScripts(view)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 url?.let { browserViewModel.onPageFinished(it, view?.title) }
                                 browserViewModel.onNavigationStateChanged(canGoBack(), canGoForward())
-                                view?.evaluateJavascript(YouTubeJsScripts.INJECTION_SCRIPT, null)
+                                injectYouDropScripts(view)
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -464,7 +604,7 @@ fun YouTubeBrowserScreen(
                                     browserViewModel.onPageStarted(it)
                                     browserViewModel.onPageFinished(it, view?.title)
                                 }
-                                view?.evaluateJavascript(YouTubeJsScripts.INJECTION_SCRIPT, null)
+                                injectYouDropScripts(view)
                             }
 
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -521,37 +661,7 @@ fun YouTubeBrowserScreen(
                         "document.querySelectorAll('video').forEach(function(v) { try { v.pause(); } catch(e){} });",
                         null
                     )
-                    // Request notification permission on Android 13+ if not granted
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    }
-
-                    // On Android 9 (API <= 28), request WRITE_EXTERNAL_STORAGE before enqueueing so
-                    // completed downloads can export to public Downloads rather than app-private storage.
-                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        pendingStorageSpecs.add(spec)
-                        if (!isStoragePermissionInFlight) {
-                            isStoragePermissionInFlight = true
-                            try {
-                                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                            } catch (e: Exception) {
-                                isStoragePermissionInFlight = false
-                                Timber.w(e, "Could not launch storage permission prompt")
-                                val fallbackSpecs = pendingStorageSpecs.toList()
-                                pendingStorageSpecs.clear()
-                                enqueueSpecsWithNotice(
-                                    fallbackSpecs,
-                                    warningMessage = "Storage permission prompt failed — saving to app-private storage."
-                                )
-                            }
-                        }
-                    } else {
-                        enqueueSpecsWithNotice(listOf(spec))
-                    }
+                    enqueueSpecWithPermissions(spec)
                 },
                 onDismiss = {
                     browserViewModel.dismissDownloadTrigger()

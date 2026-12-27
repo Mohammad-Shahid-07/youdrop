@@ -50,6 +50,13 @@
             tools:node="merge"
             tools:targetApi="q" />
 
+        <!-- Immediate user-initiated queue runner (avoids JobScheduler expedited-job delays) -->
+        <service
+            android:name=".core.worker.DownloadQueueService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            tools:targetApi="q" />
+
         <!-- Main Compose Activity Entry Point -->
         <activity
             android:name=".MainActivity"

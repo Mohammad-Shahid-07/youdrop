@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DownloadTaskEntity::class],
-    version = 9,
+    version = 11,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -35,6 +35,30 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v10 adds persisted subtitle language/auto-fallback/sidecar flags so yt-dlp flags are
+         * reproducible per task independently of later default changes. Additive only.
+         */
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN subtitleLanguages TEXT")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN writeAutoSubtitles INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN saveSubtitleFile INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /**
+         * v11 stores the resolved English caption track so the native subtitle fetcher can embed
+         * it directly and only re-mint when the signed timedtext URL has expired. Additive only.
+         */
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN subtitleUrl TEXT")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN subtitleLanguage TEXT")
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN subtitleIsAuto INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -45,7 +69,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "youdrop_queue.db"
                 )
-                    .addMigrations(MIGRATION_8_9)
+                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

@@ -28,6 +28,26 @@ object DownloadDiagnostics {
     private val cookiePattern = Regex("(?i)\\b(cookie|set-cookie)\\s*[:=]\\s*[^\\n]+")
     private val bearerPattern = Regex("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]+")
 
+    /**
+     * Diagnostics routinely log presence flags next to secret-named fields, e.g.
+     * `poToken=yes`, `visitorData=no`, `signatureCipher=true`. Those values are NOT secrets and
+     * redacting them made the debug report useless (`poToken=<redacted>`). Only opaque values
+     * are redacted now.
+     */
+    private val safeInlineValues = setOf(
+        "yes", "no", "true", "false", "none", "null", "-", "unknown", "auto",
+        "present", "missing", "ok", "fail", "failed", "success", "enabled", "disabled",
+        "redacted", "<redacted>", "set", "unset", "empty"
+    )
+
+    private fun isSafeInlineValue(raw: String): Boolean {
+        val normalized = raw.trim().trimEnd('.', ',', ';', ')', ']').lowercase(Locale.US)
+        if (normalized.isEmpty()) return true
+        if (normalized in safeInlineValues) return true
+        if (normalized.startsWith("<") && normalized.endsWith(">")) return true
+        return false
+    }
+
     fun nowMillis(): Long = System.currentTimeMillis()
 
     /** [message] first, [tag] second: matches `format("...", tag = "worker")` call sites. */
@@ -41,16 +61,21 @@ object DownloadDiagnostics {
 
     fun redact(raw: String): String {
         var text = raw
-        text = cookiePattern.replace(text, "$1: <redacted>")
+        text = cookiePattern.replace(text) { match ->
+            val value = match.value.substringAfter(':', "").ifBlank { match.value.substringAfter('=', "") }
+            if (isSafeInlineValue(value)) match.value else "${match.groupValues[1]}: <redacted>"
+        }
         text = bearerPattern.replace(text, "Bearer <redacted>")
         text = querySecretPattern.replace(text) { match ->
             val prefix = match.groupValues[1]
             val key = match.groupValues[2]
-            "$prefix$key=<redacted>"
+            val value = match.groupValues[3]
+            if (isSafeInlineValue(value)) "$prefix$key=$value" else "$prefix$key=<redacted>"
         }
         text = inlineSecretPattern.replace(text) { match ->
             val key = match.groupValues[1]
-            "$key=<redacted>"
+            val value = match.groupValues[2]
+            if (isSafeInlineValue(value)) "$key=$value" else "$key=<redacted>"
         }
         return text
     }

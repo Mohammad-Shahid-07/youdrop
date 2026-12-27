@@ -1,0 +1,314 @@
+package com.youdrop.app.core.engine
+
+import android.content.Context
+import android.webkit.CookieManager
+import com.youdrop.app.App
+import com.youdrop.app.core.database.DownloadTaskEntity
+import com.youdrop.app.core.extractor.DualEngineMetadataResolver
+import com.youdrop.app.core.extractor.InnerTubeFastClient
+import com.youdrop.app.core.extractor.SubtitleTrackOption
+import com.youdrop.app.core.extractor.SubtitleTracks
+import com.youdrop.app.core.network.NetworkConstants
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import timber.log.Timber
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Fetches the validated English WebVTT track for a download task, mirroring the userscript's
+ * `pickSubtitle` + `subtitleOk` + `saveSubtitle` workflow:
+ *
+ * 1. Prefer the caption track captured during resolution (manual English first, auto fallback).
+ * 2. Validate it with a small `Range: bytes=0-1023` probe: HTTP 200/206, starts with WEBVTT and
+ *    is longer than 30 bytes.
+ * 3. If the stored URL is missing/expired/not WebVTT, re-mint caption metadata once through
+ *    InnerTube ([InnerTubeFastClient.fetchCaptionTracks]) and retry.
+ * 4. Download the validated body into the task work dir.
+ *
+ * Every failure is diagnostic-only: this object never throws to the download pipeline. Callers
+ * decide whether a failure should route the task to the yt-dlp subtitle fallback.
+ */
+object SubtitleFetcher {
+
+    private const val SUBTITLE_WORK_FILE_NAME = "youdrop-subtitles.vtt"
+    private val englishRegex = Regex("^en(?:-|$)", RegexOption.IGNORE_CASE)
+
+    // Subtitle prefetch runs before any media engine. Keep its worst-case wall time bounded so a
+    // dead/rate-limited timedtext host or unresponsive InnerTube cannot stall the download start.
+    private const val PREFETCH_BUDGET_MS = 20_000L
+    private const val REMINT_BUDGET_MS = 8_000L
+
+    private val probeClient by lazy {
+        App.sharedOkHttpClient.newBuilder()
+            .callTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val httpClient by lazy {
+        App.sharedOkHttpClient.newBuilder()
+            .callTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
+    data class FetchedSubtitle(
+        val file: File,
+        val languageCode: String?,
+        val isAuto: Boolean
+    )
+
+    /** Result of a prefetch attempt; [rateLimited] is true when timedtext answered HTTP 429. */
+    data class FetchOutcome(
+        val subtitle: FetchedSubtitle? = null,
+        val rateLimited: Boolean = false
+    )
+
+    private data class HttpOutcome(
+        val ok: Boolean,
+        val code: Int,
+        val bytes: Int,
+        val note: String
+    )
+
+    private fun isRateLimitText(value: String?): Boolean {
+        val text = value.orEmpty().lowercase(Locale.US)
+        return text.contains("429") || text.contains("too many requests") || text.contains("rate limit")
+    }
+
+    /**
+     * @return the validated VTT file in [workDir] (or null when no usable English caption track
+     * could be fetched) plus whether timedtext rate-limited us. Diagnostics are emitted through
+     * [log] with safe labels only.
+     */
+    suspend fun fetchForTask(
+        context: Context,
+        task: DownloadTaskEntity,
+        workDir: File,
+        log: suspend (String) -> Unit = {}
+    ): FetchOutcome = withContext(Dispatchers.IO) {
+        var rateLimited = false
+        val deadlineMs = System.currentTimeMillis() + PREFETCH_BUDGET_MS
+        fun remainingMs(): Long = deadlineMs - System.currentTimeMillis()
+        suspend fun emit(message: String) {
+            try {
+                log(message)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            workDir.mkdirs()
+            val videoId = task.videoId?.takeIf { it.length == 11 }
+                ?: DualEngineMetadataResolver.extractVideoId(task.url)
+            val allowAuto = task.writeAutoSubtitles
+            val storedLang = task.subtitleLanguage?.takeIf { it.isNotBlank() }
+            val storedIsEnglish = storedLang == null || englishRegex.containsMatchIn(storedLang)
+            val storedUsable = !task.subtitleIsAuto || allowAuto
+            var candidateUrl = if (storedUsable && storedIsEnglish) {
+                SubtitleTracks.normalizeVttUrl(task.subtitleUrl)
+            } else null
+            var candidateLang = storedLang
+            var candidateAuto = task.subtitleIsAuto
+
+            await@ emit(
+                "start stored=${if (candidateUrl != null) "yes" else "no"} " +
+                    "lang=${candidateLang ?: "-"} auto=${if (candidateAuto) "yes" else "no"} " +
+                    "allowAuto=${if (allowAuto) "yes" else "no"} video=${videoId ?: "-"}"
+            )
+            if (candidateUrl == null && !task.subtitleUrl.isNullOrBlank()) {
+                await@ emit("stored track ignored (lang=${storedLang ?: "-"} auto=${if (task.subtitleIsAuto) "yes" else "no"})")
+            }
+
+            val outputFile = File(workDir, SUBTITLE_WORK_FILE_NAME)
+
+            suspend fun tryCandidate(
+                url: String,
+                lang: String?,
+                auto: Boolean,
+                attemptLabel: String
+            ): FetchedSubtitle? {
+                if (remainingMs() <= 500L) {
+                    await@ emit("$attemptLabel skipped: prefetch budget exhausted")
+                    return null
+                }
+                val probe = try {
+                    probe(url, videoId)
+                } catch (e: Exception) {
+                    await@ emit("$attemptLabel probe exception=${e.javaClass.simpleName}")
+                    HttpOutcome(false, 0, 0, "exception")
+                }
+                if (probe.code == 429) rateLimited = true
+                await@ emit(
+                    "$attemptLabel probe http=${probe.code} bytes=${probe.bytes} " +
+                        "vtt=${if (probe.ok) "yes" else "no"} note=${probe.note}"
+                )
+                if (!probe.ok) return null
+
+                if (remainingMs() <= 500L) {
+                    await@ emit("$attemptLabel download skipped: prefetch budget exhausted")
+                    return null
+                }
+                val download = try {
+                    download(url, videoId, outputFile)
+                } catch (e: Exception) {
+                    await@ emit("$attemptLabel download exception=${e.javaClass.simpleName}")
+                    HttpOutcome(false, 0, 0, "exception")
+                }
+                if (download.code == 429) rateLimited = true
+                await@ emit(
+                    "$attemptLabel download http=${download.code} bytes=${download.bytes} " +
+                        "vtt=${if (download.ok) "yes" else "no"} note=${download.note}"
+                )
+                if (!download.ok) return null
+                await@ emit("$attemptLabel success file=${outputFile.name} lang=${lang ?: "-"} auto=${if (auto) "yes" else "no"}")
+                return FetchedSubtitle(file = outputFile, languageCode = lang, isAuto = auto)
+            }
+
+            if (candidateUrl != null) {
+                tryCandidate(candidateUrl, candidateLang, candidateAuto, "stored")?.let {
+                    return@withContext FetchOutcome(subtitle = it)
+                }
+                await@ emit("stored track failed; attempting InnerTube caption re-mint")
+            }
+
+            if (videoId != null) {
+                if (remainingMs() <= 500L) {
+                    await@ emit("remint skipped: prefetch budget exhausted")
+                } else {
+                    val tracks: List<SubtitleTrackOption> = try {
+                        InnerTubeFastClient.fetchCaptionTracks(
+                            videoId,
+                            maxTotalMs = remainingMs().coerceIn(500L, REMINT_BUDGET_MS)
+                        )
+                    } catch (e: Exception) {
+                        if (isRateLimitText(e.message)) rateLimited = true
+                        await@ emit("remint exception=${e.javaClass.simpleName}")
+                        emptyList()
+                    }
+                    val picked = SubtitleTracks.pickEnglish(tracks, allowAuto)
+                    await@ emit(
+                        "remint tracks=${tracks.size} manual=${tracks.count { !it.isAutoGenerated }} " +
+                            "auto=${tracks.count { it.isAutoGenerated }} picked=${SubtitleTracks.describe(picked)}"
+                    )
+                    val remintedUrl = picked?.let { SubtitleTracks.normalizeVttUrl(it.baseUrl) }
+                    if (picked != null && remintedUrl != null) {
+                        tryCandidate(remintedUrl, picked.languageCode, picked.isAutoGenerated, "reminted")?.let {
+                            return@withContext FetchOutcome(subtitle = it)
+                        }
+                    } else if (picked != null) {
+                        await@ emit("reminted url rejected by normalization")
+                    }
+                }
+            } else {
+                await@ emit("remint skipped: no video id")
+            }
+
+            await@ emit(
+                "unavailable: no validated English WebVTT track" +
+                    (if (rateLimited) " (timedtext http 429 rate-limited)" else "")
+            )
+            FetchOutcome(subtitle = null, rateLimited = rateLimited)
+        } catch (e: Exception) {
+            Timber.w(e, "SubtitleFetcher: unexpected failure for task %s", task.id)
+            if (isRateLimitText(e.message)) rateLimited = true
+            try {
+                log("failed exception=${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}")
+            } catch (_: Exception) {
+            }
+            FetchOutcome(subtitle = null, rateLimited = rateLimited)
+        }
+    }
+
+    /** Script `subtitleOk`: GET Range bytes=0-1023, require status 200/206, WEBVTT prefix and >30 bytes. */
+    private fun probe(url: String, videoId: String?): HttpOutcome {
+        val request = baseRequest(url, videoId)
+            .header("Range", "bytes=0-1023")
+            .build()
+        probeClient.newCall(request).execute().use { response ->
+            val code = response.code
+            if (code != 200 && code != 206) {
+                return HttpOutcome(false, code, 0, "http-$code")
+            }
+            val body = response.peekBody(2048).bytes()
+            val ok = body.size > 30 && SubtitleTracks.looksLikeWebVtt(body)
+            return HttpOutcome(
+                ok = ok,
+                code = code,
+                bytes = body.size,
+                note = if (ok) "ok" else "not-webvtt"
+            )
+        }
+    }
+
+    private fun download(url: String, videoId: String?, outputFile: File): HttpOutcome {
+        val request = baseRequest(url, videoId).build()
+        httpClient.newCall(request).execute().use { response ->
+            val code = response.code
+            if (code != 200 && code != 206) {
+                return HttpOutcome(false, code, 0, "http-$code")
+            }
+            val body = response.body ?: return HttpOutcome(false, code, 0, "empty-body")
+            val tmp = File(outputFile.parentFile, outputFile.name + ".part")
+            runCatching { tmp.delete() }
+            body.byteStream().use { input ->
+                FileOutputStream(tmp).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            val length = tmp.length()
+            val head = ByteArray(minOf(length, 256L).toInt())
+            if (head.isNotEmpty()) {
+                FileInputStream(tmp).use { it.read(head) }
+            }
+            val valid = length > 30 && SubtitleTracks.looksLikeWebVtt(head)
+            if (!valid) {
+                runCatching { tmp.delete() }
+                return HttpOutcome(false, code, length.toInt(), "not-webvtt")
+            }
+            if (outputFile.exists()) outputFile.delete()
+            if (!tmp.renameTo(outputFile)) {
+                tmp.copyTo(outputFile, overwrite = true)
+                runCatching { tmp.delete() }
+            }
+            return HttpOutcome(true, code, length.toInt(), "ok")
+        }
+    }
+
+    private fun baseRequest(url: String, videoId: String?): Request.Builder {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", NetworkConstants.activeUserAgent)
+            .header("Referer", refererFor(videoId))
+            .header("Accept-Language", "en-US,en;q=0.9")
+        cookieHeader()?.let { builder.header("Cookie", it) }
+        return builder
+    }
+
+    private fun refererFor(videoId: String?): String = if (!videoId.isNullOrBlank()) {
+        "https://www.youtube.com/watch?v=$videoId"
+    } else {
+        "https://www.youtube.com/"
+    }
+
+    private fun cookieHeader(): String? {
+        return try {
+            val manager = CookieManager.getInstance()
+            listOfNotNull(
+                manager.getCookie("https://www.youtube.com"),
+                manager.getCookie("https://m.youtube.com")
+            ).joinToString("; ")
+                .replace(Regex(";+"), ";")
+                .trim(' ', ';')
+                .takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

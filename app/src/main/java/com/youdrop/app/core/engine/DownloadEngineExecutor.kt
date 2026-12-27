@@ -10,6 +10,7 @@ import com.youdrop.app.core.extractor.DirectStreamSource
 import com.youdrop.app.core.extractor.DirectStreamValidator
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.extractor.FormatSelectorBuilder
+import com.youdrop.app.core.extractor.SubtitleTracks
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.network.NetworkConstants
 import com.youdrop.app.core.storage.MediaStoreExporter
@@ -22,6 +23,7 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class ProgressUpdate(
     val progress: Float,
@@ -68,9 +70,83 @@ object DownloadEngineExecutor {
     private const val RESUME_ENGINE_YTDLP_AUTH = "ytdlp2"
 
     private val activeTasks = ConcurrentHashMap<String, Boolean>()
+    private val activeGenerations = ConcurrentHashMap<String, Long>()
+    private val taskGeneration = AtomicLong(0L)
     private val pausedTasks = ConcurrentHashMap.newKeySet<String>()
 
     fun isPaused(taskId: String): Boolean = pausedTasks.contains(taskId)
+
+    private fun isRunStillActive(taskId: String, generation: Long): Boolean =
+        activeTasks[taskId] == true && activeGenerations[taskId] == generation
+
+    /**
+     * Snapshot of everything a paused task left on disk, used both by the resume diagnostics and
+     * by tests/debug reports to explain why a resumed download continued or restarted.
+     */
+    data class ResumeArtifacts(
+        val workDir: File,
+        val markerEngine: String?,
+        val inferredEngine: String?,
+        val partialFiles: Int,
+        val partialBytes: Long,
+        val stateFiles: Int,
+        val ytDlpFormatFiles: Int,
+        val ytDlpPartialBytes: Long,
+        val legacyFiles: Int,
+        val legacyBytes: Long
+    ) {
+        val hasPartial: Boolean
+            get() = partialFiles > 0 || stateFiles > 0 || ytDlpFormatFiles > 0 || legacyFiles > 0
+
+        val summary: String
+            get() = "partials=$partialFiles bytes=$partialBytes states=$stateFiles " +
+                "ytdlpFormats=$ytDlpFormatFiles ytdlpBytes=$ytDlpPartialBytes " +
+                "legacy=$legacyFiles legacyBytes=$legacyBytes"
+    }
+
+    fun inspectResumeArtifacts(context: Context, taskId: String): ResumeArtifacts =
+        inspectWorkDir(MediaStoreExporter.getTaskWorkDir(context.applicationContext, taskId))
+
+    private fun inspectWorkDir(workDir: File): ResumeArtifacts {
+        val files = runCatching { workDir.listFiles()?.filter { it.isFile } }.getOrNull().orEmpty()
+        var partialFiles = 0
+        var partialBytes = 0L
+        var stateFiles = 0
+        var ytDlpFormatFiles = 0
+        var ytDlpPartialBytes = 0L
+        var legacyFiles = 0
+        var legacyBytes = 0L
+        val legacyPrefixes = listOf("output.", "temp_video.", "temp_audio.", "keep_part_", "trimmed_output.")
+        files.forEach { file ->
+            val name = file.name.lowercase()
+            val bytes = file.length()
+            if (name.endsWith(".part")) {
+                partialFiles++
+                partialBytes += bytes
+            }
+            if (name.endsWith(".vgstate")) stateFiles++
+            if (ytDlpFormatFile.containsMatchIn(name)) {
+                ytDlpFormatFiles++
+                if (name.endsWith(".part")) ytDlpPartialBytes += bytes
+            }
+            if (legacyPrefixes.any { name.startsWith(it) } || name == "concat.txt") {
+                legacyFiles++
+                legacyBytes += bytes
+            }
+        }
+        return ResumeArtifacts(
+            workDir = workDir,
+            markerEngine = readActiveEngine(workDir),
+            inferredEngine = inferResumeEngine(workDir),
+            partialFiles = partialFiles,
+            partialBytes = partialBytes,
+            stateFiles = stateFiles,
+            ytDlpFormatFiles = ytDlpFormatFiles,
+            ytDlpPartialBytes = ytDlpPartialBytes,
+            legacyFiles = legacyFiles,
+            legacyBytes = legacyBytes
+        )
+    }
 
     fun resumeTask(taskId: String) {
         pausedTasks.remove(taskId)
@@ -92,6 +168,8 @@ object DownloadEngineExecutor {
             throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
         }
 
+        val runGeneration = taskGeneration.incrementAndGet()
+        activeGenerations[task.id] = runGeneration
         activeTasks[task.id] = true
 
         try {
@@ -120,7 +198,21 @@ object DownloadEngineExecutor {
             // re-minted once via InnerTube at start and then falls back to yt-dlp.
             // =================================================================
             val hasPoToken = !WebViewSessionManager.currentPoToken.isNullOrBlank()
-            val nativeAllowed = !isYouTube || hasPoToken
+            // Native engines copy raw streams and cannot write/embed chapter tracks. Subtitle
+            // tasks can still use native: the validated English WebVTT is fetched up front and
+            // embedded/exported after the native merge. If that fetch fails for a normal reason
+            // we disable native and let yt-dlp own the subtitle workflow. If timedtext already
+            // answered HTTP 429, native stays available and the media is kept without subtitles
+            // (subtitle failures are diagnostic-only). Chapters always force yt-dlp.
+            val wantsSubtitles = task.embedSubtitles || task.saveSubtitleFile
+            val wantsChapters = task.embedChapters
+            val requiresYtDlpExtras = wantsChapters
+            var nativeAllowed = (!isYouTube || hasPoToken) && !requiresYtDlpExtras
+            var nativeSkipReason = when {
+                requiresYtDlpExtras -> "chapter embedding requires yt-dlp"
+                isYouTube && !hasPoToken -> "no PO token"
+                else -> "native unavailable"
+            }
             val videoId = task.videoId?.takeIf { it.length == 11 }
                 ?: DualEngineMetadataResolver.extractVideoId(cleanUrl)
             val requestedVideoCodec = task.videoCodecPreference
@@ -174,6 +266,70 @@ object DownloadEngineExecutor {
                 recordDiagnostic(context, task.id, tag, message)
             }
 
+            val resumeArtifacts = inspectWorkDir(workDir)
+            diag(
+                "resume",
+                "start marker=${resumeEngine ?: "none"} inferred=${resumeArtifacts.inferredEngine ?: "none"} " +
+                    "dbProgress=${task.progressPercent.toInt()}% dbDownloaded=${task.downloadedBytes} " +
+                    "${resumeArtifacts.summary}"
+            )
+            if (resumeEngine == null && !resumeArtifacts.hasPartial && task.progressPercent >= 1f) {
+                diag(
+                    "resume",
+                    "fresh start despite saved progress=${task.progressPercent.toInt()}%: no resumable marker or partial files survived"
+                )
+            }
+
+            // Subtitle tasks: fetch + validate the English WebVTT before native engines run.
+            // Native merges cannot write subtitles on their own; the fetched file is embedded
+            // after a successful native merge (or kept for sidecar export). A fetch failure
+            // disables native so yt-dlp handles subtitles with its own fallback flags.
+            var fetchedSubtitle: SubtitleFetcher.FetchedSubtitle? = null
+            var subtitleRateLimited = false
+            if (wantsSubtitles) {
+                val mode = if (task.embedSubtitles) "embed" else "sidecar"
+                val prefetchStartedAt = System.currentTimeMillis()
+                diag(
+                    "subtitle",
+                    "prefetch start mode=$mode auto=${DownloadDiagnostics.booleanLabel(task.writeAutoSubtitles)} " +
+                        "stored=${DownloadDiagnostics.booleanLabel(!task.subtitleUrl.isNullOrBlank())}"
+                )
+                val outcome = SubtitleFetcher.fetchForTask(context, task, workDir) { line ->
+                    diag("subtitle", line)
+                }
+                val fetched = outcome.subtitle
+                subtitleRateLimited = outcome.rateLimited
+                if (fetched != null) {
+                    fetchedSubtitle = fetched
+                    diag(
+                        "subtitle",
+                        "prefetch success file=${fetched.file.name} bytes=${fetched.file.length()} " +
+                            "lang=${fetched.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(fetched.isAuto)} " +
+                            "elapsed=${System.currentTimeMillis() - prefetchStartedAt}ms"
+                    )
+                } else if (outcome.rateLimited) {
+                    diag(
+                        "subtitle",
+                        "prefetch unavailable after ${System.currentTimeMillis() - prefetchStartedAt}ms " +
+                            "(http 429); keeping native when allowed and skipping yt-dlp subtitle download " +
+                            "so media is not aborted"
+                    )
+                } else if (nativeAllowed) {
+                    nativeAllowed = false
+                    nativeSkipReason = "subtitle fetch failed; yt-dlp fallback"
+                    diag("start", "native disabled: $nativeSkipReason")
+                } else {
+                    diag("subtitle", "prefetch unavailable; yt-dlp will handle subtitles with fallback flags")
+                }
+            }
+            // If our validated WebVTT prefetch succeeded we embed/export it ourselves after the
+            // media transfer and do NOT let yt-dlp re-download subtitles (which downloads before
+            // media and aborts the whole task on a single HTTP 429). When prefetch failed because
+            // timedtext rate-limited us (429), letting yt-dlp retry all subtitle downloads would
+            // just stall preparation and fail the media transfer again; skip them in that case.
+            // For other prefetch failures yt-dlp keeps the subtitle flags as the fallback owner.
+            var letYtDlpHandleSubtitles = wantsSubtitles && fetchedSubtitle == null && !subtitleRateLimited
+
             fun isFresh(source: DirectStreamSource?): Boolean {
                 if (source == null) return false
                 return if (isYouTube) DirectStreamValidator.isEligibleUrl(source.url)
@@ -187,6 +343,8 @@ object DownloadEngineExecutor {
             }
 
             fun exactMatchReason(): String? {
+                if (!nativeAllowed) return nativeSkipReason
+                if (requiresYtDlpExtras) return "chapter embedding requires yt-dlp"
                 if (!nativeAudioCompatible) return "audio output .$outputExtLower requires yt-dlp transcode"
                 if (!sourcesComplete()) {
                     return "missing or expired direct " + when {
@@ -222,13 +380,13 @@ object DownloadEngineExecutor {
                     }
                 }
                 if (outputExtLower != "mkv") {
-                    val expected = when {
-                        video.container == "webm" && audio.container == "webm" -> "webm"
-                        video.container == "mp4" && audio.container == "mp4" -> "mp4"
-                        else -> "mkv"
-                    }
+                    // Script mergeExtension rules (codec-driven, not just raw container):
+                    // VP8/VP9/AV1 + Opus/Vorbis/mp4a.ad/dd -> webm; AVC/HEVC/AV1/VP9/mp4v.20 +
+                    // AAC/MP3/AC3/EC3/ALAC -> mp4; everything else -> mkv.
+                    val expected = expectedMergeContainer(video, audio)
                     if (expected != outputExtLower) {
-                        return "pair ${video.container}+${audio.container} produces .$expected, requested .$outputExtLower"
+                        return "pair ${video.container}/${video.codec ?: "?"}+${audio.container}/${audio.codec ?: "?"} " +
+                            "produces .$expected, requested .$outputExtLower"
                     }
                 }
                 return null
@@ -239,7 +397,7 @@ object DownloadEngineExecutor {
                 if (!isYouTube || !nativeAllowed || videoId == null) {
                     val why = when {
                         !isYouTube -> "not YouTube"
-                        !nativeAllowed -> "no PO token"
+                        !nativeAllowed -> nativeSkipReason
                         else -> "no video id"
                     }
                     diag("refresh", "skipped ($reason): $why")
@@ -311,7 +469,7 @@ object DownloadEngineExecutor {
             // Fast parallel segmented engine.
             var firstByteLogged = false
             val attemptFastDirect: suspend () -> File? = {
-                val precheck = if (!nativeAllowed) "no PO token" else exactMatchReason()
+                val precheck = if (!nativeAllowed) nativeSkipReason else exactMatchReason()
                 if (precheck != null) {
                     diag("fast", "skipped: $precheck")
                     null
@@ -335,7 +493,8 @@ object DownloadEngineExecutor {
                             outputFile = directOutputFile,
                             videoSource = if (task.isAudioOnly) null else directVideoSource,
                             audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
-                            concurrency = downloadConcurrency
+                            concurrency = downloadConcurrency,
+                            onDiag = { line -> diag("fast", line) }
                         ) { pct, downloaded, total, speedBytesPerSec, activeConnections, segmentCsv ->
                             if (!firstByteLogged && downloaded > 0L) {
                                 firstByteLogged = true
@@ -412,7 +571,7 @@ object DownloadEngineExecutor {
             // Single-connection JVM engine using the same already-resolved direct sources.
             val attemptDirectJvm: suspend () -> File? = {
                 val precheck = when {
-                    !nativeAllowed -> "no PO token"
+                    !nativeAllowed -> nativeSkipReason
                     !isYouTube -> "non-YouTube direct task"
                     else -> exactMatchReason()
                 }
@@ -432,7 +591,8 @@ object DownloadEngineExecutor {
                             workDir = workDir,
                             videoSource = if (task.isAudioOnly) null else directVideoSource,
                             audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
-                            isCancelled = { isPaused(task.id) || activeTasks[task.id] != true }
+                            isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
+                            onDiag = { line -> diag("jvm", line) }
                         ) { pct, eta, speed ->
                             val estimatedTotal = task.totalBytes
                             val approxBytes = if (estimatedTotal > 0L) (estimatedTotal * pct / 100f).toLong() else 0L
@@ -508,7 +668,105 @@ object DownloadEngineExecutor {
                 }
             }
 
+            suspend fun finalizeNativeWithSubtitles(result: File): File? {
+                if (!wantsSubtitles) return result
+                if (task.embedSubtitles) {
+                    val sub = fetchedSubtitle
+                    if (sub == null && subtitleRateLimited) {
+                        diag("subtitle", "embed skipped: timedtext http 429; keeping media without subtitle")
+                        return result
+                    }
+                    if (sub == null) {
+                        diag("subtitle", "embed skipped: no prefetched subtitle; falling back to yt-dlp")
+                        runCatching { result.delete() }
+                        return null
+                    }
+                    diag(
+                        "subtitle",
+                        "embed start file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
+                            "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
+                    )
+                    val embed = SubtitleEmbedder.embed(
+                        context = context,
+                        mediaFile = result,
+                        subtitleFile = sub.file,
+                        fallbackExt = task.outputExt,
+                        languageCode = sub.languageCode,
+                        isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) }
+                    )
+                    val embeddedFile = embed.file
+                    if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
+                        diag("subtitle", "embed success file=${embeddedFile.name} bytes=${embeddedFile.length()}")
+                        return embeddedFile
+                    }
+                    diag("subtitle", "embed failed: ${embed.error ?: "unknown"}; falling back to yt-dlp")
+                    runCatching { result.delete() }
+                    runCatching { embeddedFile?.takeIf { it != result }?.delete() }
+                    return null
+                }
+                if (task.saveSubtitleFile) {
+                    val sub = fetchedSubtitle
+                    if (sub == null && subtitleRateLimited) {
+                        diag("subtitle", "sidecar skipped: timedtext http 429; keeping media without sidecar")
+                        return result
+                    }
+                    if (sub == null) {
+                        diag("subtitle", "sidecar skipped: no prefetched subtitle; falling back to yt-dlp")
+                        runCatching { result.delete() }
+                        return null
+                    }
+                    diag("subtitle", "sidecar ready file=${sub.file.name} bytes=${sub.file.length()}")
+                }
+                return result
+            }
+
+            suspend fun finalizeYtDlpWithPrefetchedSubtitle(result: File): File {
+                if (!wantsSubtitles) return result
+                val sub = fetchedSubtitle ?: return result
+                if (task.embedSubtitles) {
+                    diag(
+                        "subtitle",
+                        "embed start (yt-dlp) file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
+                            "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
+                    )
+                    val embed = SubtitleEmbedder.embed(
+                        context = context,
+                        mediaFile = result,
+                        subtitleFile = sub.file,
+                        fallbackExt = task.outputExt,
+                        languageCode = sub.languageCode,
+                        isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) }
+                    )
+                    val embeddedFile = embed.file
+                    if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
+                        diag("subtitle", "embed success (yt-dlp) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
+                        return embeddedFile
+                    }
+                    // Subtitle failures are diagnostic-only and must never discard a completed
+                    // media download.
+                    diag("subtitle", "embed failed (yt-dlp): ${embed.error ?: "unknown"}; keeping media without subtitle")
+                    runCatching { embeddedFile?.takeIf { it != result }?.delete() }
+                    return result
+                }
+                if (task.saveSubtitleFile) {
+                    diag("subtitle", "sidecar ready (yt-dlp) file=${sub.file.name} bytes=${sub.file.length()}")
+                }
+                return result
+            }
+
             val nativeAttempts: List<Pair<String, suspend () -> File?>> = when {
+                requiresYtDlpExtras -> {
+                    Timber.i(
+                        "DownloadEngine: skipping native engines for task %s (chapters=%b require yt-dlp)",
+                        task.id,
+                        wantsChapters
+                    )
+                    diag(
+                        "native",
+                        "skipped: chapter embedding requires yt-dlp (subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)} chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)})"
+                    )
+                    emptyList()
+                }
                 // The task was mid-transfer inside yt-dlp. Native engines cannot reuse yt-dlp's
                 // per-format files, so running one now would restart the transfer from zero and
                 // can even overwrite the streams that are waiting to be merged.
@@ -540,21 +798,30 @@ object DownloadEngineExecutor {
             }
 
             for ((engineName, attempt) in nativeAttempts) {
-                if (isPaused(task.id) || activeTasks[task.id] != true) {
+                if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
                     throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
                 }
                 val started = System.currentTimeMillis()
                 val result = attempt()
                 if (result != null) {
                     val elapsed = System.currentTimeMillis() - started
-                    Timber.i(
-                        "DownloadEngine: %s engine produced %s in %d ms",
-                        engineName,
-                        result.name,
-                        elapsed
-                    )
-                    diag("native", "success engine=$engineName file=${result.name} bytes=${result.length()} elapsed=${elapsed}ms")
-                    return@withContext result
+                    val finalized = finalizeNativeWithSubtitles(result)
+                    if (finalized != null) {
+                        Timber.i(
+                            "DownloadEngine: %s engine produced %s in %d ms",
+                            engineName,
+                            finalized.name,
+                            elapsed
+                        )
+                        diag("native", "success engine=$engineName file=${finalized.name} bytes=${finalized.length()} elapsed=${elapsed}ms")
+                        return@withContext finalized
+                    }
+                    if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                        throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
+                    }
+                    diag("native", "engine=$engineName output rejected after subtitle handling; switching to yt-dlp")
+                    cleanLegacyArtifacts(workDir)
+                    break
                 }
                 val elapsed = System.currentTimeMillis() - started
                 Timber.w(
@@ -576,9 +843,70 @@ object DownloadEngineExecutor {
             // clients and downloads the webpage/configs needed to solve player challenges.
             // Fast mode uses -N 8 concurrent fragments; Compatibility uses one connection.
             // =================================================================
+            suspend fun runYtDlpStage(
+                stageTag: String,
+                concurrency: Int,
+                useCookies: Boolean,
+                userAgent: String?,
+                extractorArgs: String?,
+                formatSelector: String
+            ): File {
+                val handlesSubtitles = letYtDlpHandleSubtitles
+                return try {
+                    runDownloadSession(
+                        context = context,
+                        workDir = workDir,
+                        task = task,
+                        stageTag = stageTag,
+                        concurrency = concurrency,
+                        useCookies = useCookies,
+                        userAgent = userAgent,
+                        extractorArgs = extractorArgs,
+                        formatSelector = formatSelector,
+                        runGeneration = runGeneration,
+                        ytDlpHandlesSubtitles = handlesSubtitles,
+                        onProgress = onProgress
+                    )
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException || isPaused(task.id) ||
+                        !isRunStillActive(task.id, runGeneration)
+                    ) {
+                        throw e
+                    }
+                    if (handlesSubtitles && isSubtitleFailure(e)) {
+                        // yt-dlp treats a subtitle download failure (e.g. timedtext 429) as fatal
+                        // and aborts before the media transfer. Subtitle failures must stay
+                        // diagnostic-only: remember they are broken and retry media-only.
+                        letYtDlpHandleSubtitles = false
+                        diag(
+                            stageTag,
+                            "subtitle failure non-fatal: ${e.javaClass.simpleName}: " +
+                                "${DownloadDiagnostics.redact(e.message.orEmpty().take(160))}; retrying media-only"
+                        )
+                        runDownloadSession(
+                            context = context,
+                            workDir = workDir,
+                            task = task,
+                            stageTag = stageTag,
+                            concurrency = concurrency,
+                            useCookies = useCookies,
+                            userAgent = userAgent,
+                            extractorArgs = extractorArgs,
+                            formatSelector = formatSelector,
+                            runGeneration = runGeneration,
+                            ytDlpHandlesSubtitles = false,
+                            onProgress = onProgress
+                        )
+                    } else {
+                        throw e
+                    }
+                }
+            }
+
             // A task paused inside Stage 2 must not re-run Stage 1: its partial format files
             // belong to Stage 2's selector, and Stage 1 would download a different set first.
             if (resumeEngine != RESUME_ENGINE_YTDLP_AUTH) {
+                val stage1StartedAt = System.currentTimeMillis()
                 try {
                     Timber.i(
                         "DownloadEngine [Stage 1]: yt-dlp defaults (%s, -N %d) for task %s",
@@ -589,27 +917,38 @@ object DownloadEngineExecutor {
                     markActiveEngine(workDir, RESUME_ENGINE_YTDLP_FAST)
                     diag(
                         "ytdlp1",
-                        "start public defaults concurrency=$downloadConcurrency selector=${task.formatSelector}"
+                        "start public defaults concurrency=$downloadConcurrency selector=${task.formatSelector} " +
+                            "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)} " +
+                            "ytDlpSubs=${DownloadDiagnostics.booleanLabel(letYtDlpHandleSubtitles)} " +
+                            "prefetchedSub=${DownloadDiagnostics.booleanLabel(fetchedSubtitle != null)} " +
+                            "chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
                     )
-                    val file = runDownloadSession(
-                        context = context,
-                        workDir = workDir,
-                        task = task,
-                        concurrency = downloadConcurrency,
-                        useCookies = false,
-                        userAgent = null,
-                        extractorArgs = null,
-                        formatSelector = task.formatSelector,
-                        onProgress = onProgress
+                    val file = finalizeYtDlpWithPrefetchedSubtitle(
+                        runYtDlpStage(
+                            stageTag = "ytdlp1",
+                            concurrency = downloadConcurrency,
+                            useCookies = false,
+                            userAgent = null,
+                            extractorArgs = null,
+                            formatSelector = task.formatSelector
+                        )
                     )
-                    diag("ytdlp1", "success file=${file.name} bytes=${file.length()} elapsed=${System.currentTimeMillis() - taskStartMs}ms")
+                    val now = System.currentTimeMillis()
+                    diag(
+                        "ytdlp1",
+                        "success file=${file.name} bytes=${file.length()} session=${now - stage1StartedAt}ms total=${now - taskStartMs}ms"
+                    )
                     return@withContext file
                 } catch (e: Exception) {
-                    if (isPaused(task.id) || activeTasks[task.id] != true || e is InterruptedException || e is kotlinx.coroutines.CancellationException) {
+                    if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration) || e is InterruptedException || e is kotlinx.coroutines.CancellationException) {
                         Timber.i("DownloadEngine: Task %s was paused or cancelled during Stage 1. Halting.", task.id)
                         throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
                     }
-                    diag("ytdlp1", "failed: ${e.javaClass.simpleName}: ${e.message}")
+                    val now = System.currentTimeMillis()
+                    diag(
+                        "ytdlp1",
+                        "failed after ${now - stage1StartedAt}ms: ${e.javaClass.simpleName}: ${e.message}"
+                    )
                     Timber.w(e, "DownloadEngine [Stage 1] failed for task %s. Activating Stage 2 (Authenticated Fallback)...", task.id)
                 }
             } else {
@@ -619,7 +958,7 @@ object DownloadEngineExecutor {
                 )
             }
 
-            if (isPaused(task.id) || activeTasks[task.id] != true) {
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
                 Timber.i("DownloadEngine: Task %s was paused or cancelled before Stage 2. Halting.", task.id)
                 throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
             }
@@ -648,23 +987,47 @@ object DownloadEngineExecutor {
                 task.id
             )
             markActiveEngine(workDir, RESUME_ENGINE_YTDLP_AUTH)
+            val stage2StartedAt = System.currentTimeMillis()
+            val hasStage2PoToken = !WebViewSessionManager.currentPlayerPoToken.isNullOrBlank() ||
+                !WebViewSessionManager.currentGvsPoToken.isNullOrBlank()
+            val hasStage2VisitorData = !WebViewSessionManager.currentVisitorData.isNullOrBlank()
             diag(
                 "ytdlp2",
                 "start authenticated fallback concurrency=$downloadConcurrency cookies=${DownloadDiagnostics.booleanLabel(isYouTube)} " +
-                    "poToken=${DownloadDiagnostics.booleanLabel(!authExtractorArgs.isNullOrBlank())} selector=$safeFormat"
+                    "poToken=${DownloadDiagnostics.booleanLabel(hasStage2PoToken)} " +
+                    "poCtx=${WebViewSessionManager.currentPoTokenContext ?: "-"} " +
+                    "visitorData=${DownloadDiagnostics.booleanLabel(hasStage2VisitorData)} " +
+                    "extractorArgs=${DownloadDiagnostics.booleanLabel(!authExtractorArgs.isNullOrBlank())} " +
+                    "selector=$safeFormat " +
+                    "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)} " +
+                    "ytDlpSubs=${DownloadDiagnostics.booleanLabel(letYtDlpHandleSubtitles)} " +
+                    "prefetchedSub=${DownloadDiagnostics.booleanLabel(fetchedSubtitle != null)} " +
+                    "chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
             )
-            val fallbackFile = runDownloadSession(
-                context = context,
-                workDir = workDir,
-                task = task,
-                concurrency = downloadConcurrency,
-                useCookies = true,
-                userAgent = NetworkConstants.activeUserAgent,
-                extractorArgs = authExtractorArgs,
-                formatSelector = safeFormat,
-                onProgress = onProgress
+            val fallbackFile = try {
+                finalizeYtDlpWithPrefetchedSubtitle(
+                    runYtDlpStage(
+                        stageTag = "ytdlp2",
+                        concurrency = downloadConcurrency,
+                        useCookies = true,
+                        userAgent = NetworkConstants.activeUserAgent,
+                        extractorArgs = authExtractorArgs,
+                        formatSelector = safeFormat
+                    )
+                )
+            } catch (e: Exception) {
+                val now = System.currentTimeMillis()
+                diag(
+                    "ytdlp2",
+                    "failed after ${now - stage2StartedAt}ms: ${e.javaClass.simpleName}: ${e.message}"
+                )
+                throw e
+            }
+            val stage2CompletedAt = System.currentTimeMillis()
+            diag(
+                "ytdlp2",
+                "success file=${fallbackFile.name} bytes=${fallbackFile.length()} session=${stage2CompletedAt - stage2StartedAt}ms total=${stage2CompletedAt - taskStartMs}ms"
             )
-            diag("ytdlp2", "success file=${fallbackFile.name} bytes=${fallbackFile.length()} elapsed=${System.currentTimeMillis() - taskStartMs}ms")
             return@withContext fallbackFile
 
         } catch (e: Exception) {
@@ -679,7 +1042,13 @@ object DownloadEngineExecutor {
             }
             throw RuntimeException(meaningfulError, e)
         } finally {
-            activeTasks.remove(task.id)
+            // Only clear state owned by THIS execution generation. A quick pause->resume can start
+            // a new run before an old cancelled run unwinds; the old finally must never clear the
+            // new run's active flag or the new job would cancel itself and restart from zero.
+            if (activeGenerations[task.id] == runGeneration) {
+                activeGenerations.remove(task.id)
+                activeTasks.remove(task.id)
+            }
             // Do NOT clear pausedTasks here: the worker's cancellation handler reads it to keep the
             // row PAUSED. Removing it before that check reset paused tasks to PENDING, which made
             // the queue immediately restart them (most visibly while merging).
@@ -690,11 +1059,14 @@ object DownloadEngineExecutor {
         context: Context,
         workDir: File,
         task: DownloadTaskEntity,
+        stageTag: String,
         concurrency: Int,
         useCookies: Boolean,
         userAgent: String?,
         extractorArgs: String?,
         formatSelector: String,
+        runGeneration: Long,
+        ytDlpHandlesSubtitles: Boolean,
         onProgress: suspend (ProgressUpdate) -> Unit
     ): File {
         val cleanUrl = com.youdrop.app.core.extractor.DualEngineMetadataResolver.sanitizeMediaUrl(task.url)
@@ -789,9 +1161,22 @@ object DownloadEngineExecutor {
                 addOption("--merge-output-format", mergeContainer)
             }
 
-            // Advanced Options
-            if (task.embedSubtitles) {
-                addOption("--embed-subs")
+            // Subtitles & Chapters. When our validated VTT prefetch already succeeded the
+            // subtitle is embedded/exported after the media transfer, so yt-dlp must not fetch
+            // subtitles again (it downloads them before media and one 429 aborts the task).
+            // When prefetch is unavailable, yt-dlp keeps the full subtitle flags as fallback.
+            val wantsSubs = ytDlpHandlesSubtitles && (task.embedSubtitles || task.saveSubtitleFile)
+            if (wantsSubs) {
+                addOption("--write-subs")
+                if (task.writeAutoSubtitles) {
+                    addOption("--write-auto-subs")
+                }
+                addOption("--sub-langs", SubtitleTracks.sanitizeYtDlpSubLanguages(task.subtitleLanguages))
+                addOption("--sub-format", "vtt")
+                addOption("--convert-subs", "vtt")
+                if (task.embedSubtitles) {
+                    addOption("--embed-subs")
+                }
             }
             if (task.embedChapters) {
                 addOption("--embed-chapters")
@@ -806,14 +1191,143 @@ object DownloadEngineExecutor {
         var completedStreamsBytes = 0L
         var currentStreamTotalBytes = 0L
         var lastRawStreamPercent = 0f
+        var transferStarted = false
         // yt-dlp prints "Downloading 1 format(s): 137+140"; the '+' count tells us whether the
         // running total still needs an audio reserve.
         var expectedStreamCount = 1
         val expectedCombinedTotal = task.totalBytes.takeIf { it > 0L } ?: 0L
         val expectedAudioBytes = task.audioBytes.takeIf { it > 0L } ?: 0L
 
-        YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
+        val sessionStartMs = System.currentTimeMillis()
+        var firstOutputLogged = false
+        var firstTransferLogged = false
+        var lastUiCategory = ""
+        var lastUiChangeAtMs = sessionStartMs
+        var cycleCount = 0
+        var retryCount = 0
+        var keyLineCount = 0
+        var lastKeyLine = ""
+        val tailKeyLines = ArrayDeque<String>()
+        // yt-dlp prints subtitle [download] lines before (or around) the media transfer. They must
+        // never be reported as media bytes/progress or as the "first transfer".
+        var subtitleWritePhase = false
+
+        fun compactYtLine(raw: String, maxChars: Int = 180): String {
+            val compact = raw.replace(Regex("\\s+"), " ").trim()
+            val redacted = DownloadDiagnostics.redact(compact)
+            return if (redacted.length <= maxChars) redacted else redacted.take(maxChars - 1) + "…"
+        }
+
+        fun logStageDiag(message: String) {
+            runCatching {
+                kotlinx.coroutines.runBlocking {
+                    recordDiagnostic(context, task.id, stageTag, message)
+                }
+            }
+        }
+
+        val existingPartialFiles = runCatching {
+            workDir.listFiles()?.filter {
+                it.isFile && (it.name.endsWith(".part") || it.name.endsWith(".ytdl") || it.name.endsWith(".aria2"))
+            }.orEmpty()
+        }.getOrDefault(emptyList())
+        val existingPartialBytes = existingPartialFiles.sumOf { it.length() }
+        logStageDiag(
+            "resume check stage=$stageTag partialFiles=${existingPartialFiles.size} bytes=$existingPartialBytes " +
+                "dbProgress=${task.progressPercent.toInt()}%"
+        )
+        if (existingPartialFiles.isEmpty() && task.progressPercent >= 5f) {
+            logStageDiag(
+                "resume gap: no .part/.ytdl files found for yt-dlp stage=$stageTag while db progress is " +
+                    "${task.progressPercent.toInt()}% (transfer will start from byte 0)"
+            )
+        }
+        var resumeLineLogged = false
+
+        fun isKeyYtDlpLine(line: String): Boolean =
+            line.startsWith("[youtube]") ||
+                line.contains("Downloading webpage", ignoreCase = true) ||
+                line.contains("Downloading player", ignoreCase = true) ||
+                line.contains("Downloading android player API JSON", ignoreCase = true) ||
+                line.contains("Downloading api JSON", ignoreCase = true) ||
+                line.contains("Extracting URL", ignoreCase = true) ||
+                line.contains("Downloading m3u8", ignoreCase = true) ||
+                line.contains("Downloading MPD", ignoreCase = true) ||
+                formatListRegex.containsMatchIn(line) ||
+                line.contains("[info]", ignoreCase = true) ||
+                line.contains("Destination:", ignoreCase = true) ||
+                line.contains("Retrying", ignoreCase = true) ||
+                line.contains("Will retry", ignoreCase = true) ||
+                line.contains("Got error", ignoreCase = true) ||
+                line.contains("ERROR", ignoreCase = true) ||
+                line.contains("Unable to download", ignoreCase = true) ||
+                line.contains("HTTP Error", ignoreCase = true) ||
+                line.contains("Sleeping", ignoreCase = true) ||
+                line.contains("throttl", ignoreCase = true) ||
+                line.contains("[Merger]", ignoreCase = true) ||
+                line.contains("[ExtractAudio]", ignoreCase = true) ||
+                line.contains("[ffmpeg]", ignoreCase = true) ||
+                line.contains("[FixupM4a]", ignoreCase = true) ||
+                line.contains("[VideoConvertor]", ignoreCase = true) ||
+                line.contains("[Metadata]", ignoreCase = true) ||
+                line.contains("[EmbedThumbnail]", ignoreCase = true) ||
+                line.contains("[MoveFiles]", ignoreCase = true) ||
+                line.contains("[SponsorBlock]", ignoreCase = true) ||
+                line.contains("[EmbedSubtitle]", ignoreCase = true) ||
+                line.contains("[SubtitlesConvertor]", ignoreCase = true) ||
+                line.contains("Writing video subtitles", ignoreCase = true) ||
+                line.contains("Writing video automatic captions", ignoreCase = true) ||
+                line.contains("There are no subtitles", ignoreCase = true)
+
+        try {
+            YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
             val cleanLine = line.orEmpty()
+            val now = System.currentTimeMillis()
+            val elapsedSessionMs = (now - sessionStartMs).coerceAtLeast(0L)
+            val summarizedLine = compactYtLine(cleanLine)
+            if (cleanLine.contains("Writing video subtitles to:", ignoreCase = true) ||
+                cleanLine.contains("Writing video automatic captions to:", ignoreCase = true)
+            ) {
+                subtitleWritePhase = true
+            }
+            if (cleanLine.contains("[download] Destination:")) {
+                subtitleWritePhase = false
+            }
+
+            if (cleanLine.isNotBlank()) {
+                if (!firstOutputLogged) {
+                    firstOutputLogged = true
+                    logStageDiag("first output +${elapsedSessionMs}ms: $summarizedLine")
+                }
+                if (!resumeLineLogged && (
+                        cleanLine.contains("Resuming download", ignoreCase = true) ||
+                            cleanLine.contains("has already been downloaded", ignoreCase = true)
+                        )
+                ) {
+                    resumeLineLogged = true
+                    logStageDiag("resume line +${elapsedSessionMs}ms: $summarizedLine")
+                }
+                val lineLooksLikeRetry = cleanLine.contains("Retrying", ignoreCase = true) ||
+                    cleanLine.contains("Will retry", ignoreCase = true) ||
+                    cleanLine.contains("Got error", ignoreCase = true)
+                if (lineLooksLikeRetry) {
+                    retryCount++
+                    if (retryCount <= 20) {
+                        logStageDiag("retry#$retryCount +${elapsedSessionMs}ms: $summarizedLine")
+                    }
+                    if (tailKeyLines.size >= 3) tailKeyLines.removeFirst()
+                    tailKeyLines.addLast("+${elapsedSessionMs}ms $summarizedLine")
+                } else if (isKeyYtDlpLine(cleanLine) && summarizedLine != lastKeyLine) {
+                    lastKeyLine = summarizedLine
+                    if (keyLineCount < 35) {
+                        keyLineCount++
+                        logStageDiag("line +${elapsedSessionMs}ms: $summarizedLine")
+                    }
+                    if (tailKeyLines.size >= 3) tailKeyLines.removeFirst()
+                    tailKeyLines.addLast("+${elapsedSessionMs}ms $summarizedLine")
+                }
+            }
+
             var stageText = extractSpeed(cleanLine)
 
             formatListRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.let { formats ->
@@ -829,9 +1343,28 @@ object DownloadEngineExecutor {
                 streamIndex++
             }
 
-            val hasDownloadActivity = cleanLine.contains("[download]") && (cleanLine.contains("%") || cleanLine.contains("/s"))
+            val subtitleDownloadLine = subtitleWritePhase && cleanLine.contains("[download]")
+            val hasDownloadActivity = !subtitleWritePhase &&
+                cleanLine.contains("[download]") && (cleanLine.contains("%") || cleanLine.contains("/s"))
+            val linePercent = if (subtitleWritePhase) {
+                -1f
+            } else {
+                percentRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -1f
+            }
+            val isRetryLine = cleanLine.contains("Retrying", ignoreCase = true) ||
+                cleanLine.contains("Will retry", ignoreCase = true) ||
+                cleanLine.contains("Got error", ignoreCase = true)
             if (hasDownloadActivity) {
-                if (stageText.isBlank()) stageText = "Downloading..."
+                if (stageText.isBlank()) {
+                    stageText = when {
+                        linePercent > 0f || transferStarted -> "Downloading..."
+                        else -> "Starting transfer..."
+                    }
+                }
+            } else if (subtitleDownloadLine) {
+                stageText = "Preparing subtitles..."
+            } else if (isRetryLine) {
+                stageText = "Retrying..."
             } else if (cleanLine.contains("Downloading webpage") ||
                 cleanLine.contains("Downloading android player API JSON") ||
                 cleanLine.contains("Downloading player") ||
@@ -840,6 +1373,8 @@ object DownloadEngineExecutor {
                 cleanLine.contains("Downloading MPD manifest")
             ) {
                 stageText = "Connecting..."
+            } else if (cleanLine.startsWith("[youtube]") || cleanLine.startsWith("[info]")) {
+                if (stageText.isBlank()) stageText = "Preparing..."
             } else if (cleanLine.contains("[Merger]") ||
                 cleanLine.contains("[ExtractAudio]") ||
                 cleanLine.contains("[ffmpeg]") ||
@@ -850,9 +1385,9 @@ object DownloadEngineExecutor {
                 stageText = "Merging audio and video..."
             }
 
-            val now = System.currentTimeMillis()
-            val regexPercent = percentRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -1f
-            val rawP = if (progress > 0f) progress else regexPercent
+            val hookProgress = if (subtitleWritePhase) 0f else progress
+            val rawP = if (hookProgress > 0f) hookProgress else linePercent
+            if (rawP > 0f) transferStarted = true
 
             val totalMatch = totalBytesRegex.find(cleanLine)
             val parsedLineTotal = if (totalMatch != null) {
@@ -912,6 +1447,48 @@ object DownloadEngineExecutor {
                 else -> 0f
             }
 
+            val effectiveSpeedText = when {
+                currentStatus == TaskStatus.MERGING -> "Merging audio and video..."
+                stageText.isNotBlank() -> stageText
+                unifiedProgress >= 100f -> "Finishing..."
+                unifiedProgress > 0f || transferStarted -> "Downloading..."
+                else -> "Connecting..."
+            }
+
+            // Record every user-visible stage transition ("Download will start in a moment" <->
+            // "Downloading 0%" cycles) with the exact duration and triggering yt-dlp line. This is
+            // what explains multi-minute setup delays in the copied debug report.
+            val uiCategory = when {
+                currentStatus == TaskStatus.MERGING -> "merging"
+                stageText.startsWith("Retrying", ignoreCase = true) -> "retrying"
+                stageText.startsWith("Starting transfer", ignoreCase = true) -> "starting-transfer"
+                stageText.startsWith("Connecting", ignoreCase = true) -> "connecting"
+                stageText.startsWith("Preparing", ignoreCase = true) -> "preparing"
+                unifiedProgress > 0f || unifiedDownloadedBytes > 0L -> "downloading"
+                effectiveSpeedText.equals("Downloading...", ignoreCase = true) -> "downloading-0"
+                else -> "preparing"
+            }
+            if (uiCategory != lastUiCategory) {
+                cycleCount++
+                val previous = lastUiCategory.ifEmpty { "start" }
+                if (cycleCount <= 40) {
+                    logStageDiag(
+                        "cycle#$cycleCount $previous->$uiCategory lasted=${(now - lastUiChangeAtMs).coerceAtLeast(0L)}ms " +
+                            "total=${elapsedSessionMs}ms progress=${String.format(java.util.Locale.US, "%.1f", unifiedProgress)}% " +
+                            "downloaded=$unifiedDownloadedBytes speed=\"$effectiveSpeedText\" line=\"$summarizedLine\""
+                    )
+                }
+                lastUiCategory = uiCategory
+                lastUiChangeAtMs = now
+            }
+            if (!firstTransferLogged && (rawP > 0f || unifiedDownloadedBytes > 0L)) {
+                firstTransferLogged = true
+                logStageDiag(
+                    "first transfer +${elapsedSessionMs}ms progress=${String.format(java.util.Locale.US, "%.1f", unifiedProgress)}% " +
+                        "downloaded=$unifiedDownloadedBytes total=$unifiedTotalBytes line=\"$summarizedLine\""
+                )
+            }
+
             val statusChanged = (currentStatus == TaskStatus.MERGING)
             val isFirstDownloadDispatch = lastDispatchedPercent < 0f && (unifiedProgress > 0f || hasDownloadActivity)
             val significantProgress = (unifiedProgress - lastDispatchedPercent) >= 0.5f || unifiedProgress >= 98f
@@ -920,13 +1497,6 @@ object DownloadEngineExecutor {
             if (significantProgress || timeElapsed || statusChanged || stageText.startsWith("yt-dlp:")) {
                 lastDispatchedPercent = unifiedProgress
                 lastDispatchTimeMs = now
-
-                val effectiveSpeedText = when {
-                    currentStatus == TaskStatus.MERGING -> "Merging audio and video..."
-                    stageText.isNotBlank() -> stageText
-                    unifiedProgress >= 100f -> "Finishing..."
-                    else -> "Downloading..."
-                }
 
                 val update = ProgressUpdate(
                     progress = unifiedProgress,
@@ -941,7 +1511,7 @@ object DownloadEngineExecutor {
                     segmentProgressCsv = ""
                 )
 
-                if (isPaused(task.id) || activeTasks[task.id] != true) {
+                if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
                     try {
                         YoutubeDL.getInstance().destroyProcessById(task.id)
                     } catch (_: Exception) {}
@@ -952,9 +1522,20 @@ object DownloadEngineExecutor {
                     onProgress(update)
                 }
             }
+            }
+        } catch (e: Exception) {
+            if (e !is kotlinx.coroutines.CancellationException) {
+                val tail = tailKeyLines.joinToString(" | ")
+                logStageDiag(
+                    "aborted +${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms: " +
+                        "${e.javaClass.simpleName}: ${compactYtLine(e.message.orEmpty())}" +
+                        if (tail.isNotBlank()) " lastLines=$tail" else ""
+                )
+            }
+            throw e
         }
 
-        if (isPaused(task.id) || activeTasks[task.id] != true) {
+        if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
             Timber.i("DownloadEngine: Task %s was paused or cancelled. Skipping media file location.", task.id)
             throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
         }
@@ -1072,12 +1653,12 @@ object DownloadEngineExecutor {
     }
 
     fun pauseTask(taskId: String): Boolean {
+        pausedTasks.add(taskId)
+        activeTasks.remove(taskId)
         return try {
-            pausedTasks.add(taskId)
-            activeTasks.remove(taskId)
             val killed = YoutubeDL.getInstance().destroyProcessById(taskId)
             Timber.i("Paused task process: %s (result=%b)", taskId, killed)
-            true
+            killed
         } catch (e: Exception) {
             Timber.e(e, "Error pausing task %s", taskId)
             false
@@ -1096,6 +1677,7 @@ object DownloadEngineExecutor {
     fun cancelTask(context: Context, taskId: String): Boolean {
         return try {
             activeTasks.remove(taskId)
+            activeGenerations.remove(taskId)
             pausedTasks.remove(taskId)
             YoutubeDL.getInstance().destroyProcessById(taskId)
             MediaStoreExporter.cleanupTaskWorkDir(context, taskId)
@@ -1185,6 +1767,33 @@ object DownloadEngineExecutor {
         return "mp4"
     }
 
+    /**
+     * Mirrors the script `mergeExtension(video, audio)` container decision for two raw native
+     * streams. Uses the codec metadata when known and falls back to the delivery container.
+     */
+    private fun expectedMergeContainer(video: DirectStreamSource, audio: DirectStreamSource): String {
+        val v = (video.codec ?: video.container).trim().uppercase()
+        val a = (audio.codec ?: audio.container).trim().uppercase()
+        val videoWebm = v.contains("VP8") || v.contains("VP9") || v.contains("VP09") ||
+            v.contains("AV1") || v.contains("AV01")
+        val audioWebm = a.contains("OPUS") || a.contains("VORBIS") ||
+            a.contains("MP4A.AD") || a.contains("MP4A.DD") ||
+            (audio.codec == null && audio.container == "webm")
+        if (videoWebm && audioWebm) return "webm"
+
+        val videoMp4 = v.contains("H.264") || v.contains("H264") || v.contains("AVC") ||
+            v.contains("HEVC") || v.contains("HVC") || v.contains("HEV") ||
+            v.contains("AV1") || v.contains("AV01") || v.contains("VP9") || v.contains("VP09") ||
+            v.contains("MP4V.20") ||
+            (video.codec == null && video.container == "mp4")
+        val audioMp4 = a.contains("AAC") || a.contains("MP4A") || a.contains("MP3") ||
+            a.contains("AC-3") || a.contains("AC3") || a.contains("EC-3") || a.contains("EC3") ||
+            a.contains("ALAC") ||
+            (audio.codec == null && audio.container == "mp4")
+        if (videoMp4 && audioMp4) return "mp4"
+        return "mkv"
+    }
+
     private fun codecFamilyMatches(actual: String, requested: String): Boolean {
         fun family(value: String): String? {
             val v = value.trim().uppercase()
@@ -1219,6 +1828,28 @@ object DownloadEngineExecutor {
     }
 
     private val deadHttpCodeRegex = Regex("""\bHTTP\s*(403|410)\b""", RegexOption.IGNORE_CASE)
+
+    /** True when a yt-dlp failure was caused only by subtitle/caption downloading. */
+    private fun isSubtitleFailure(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 10) {
+            val text = current.message.orEmpty().lowercase()
+            if (text.contains("unable to download video subtitles") ||
+                text.contains("unable to download subtitles") ||
+                (text.contains("subtitle") && (
+                    text.contains("http error") ||
+                        text.contains("429") ||
+                        text.contains("timed out")
+                    ))
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
 
     private val percentRegex = Regex("""(\d+(?:\.\d+)?)%""")
     private val speedRegex = Regex("at\\s+([\\d.]+[KMGT]?i?B/s)")

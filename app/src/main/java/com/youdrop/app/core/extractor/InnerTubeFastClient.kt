@@ -158,6 +158,13 @@ object InnerTubeFastClient {
     /** 1DM order: VISIONOS is the only client that still returns plain links reliably. */
     private val clientStrategies = listOf(visionOsProfile, iosProfile, androidProfile, androidVrProfile)
 
+    private fun captureTokensFromInnerTubeJson(json: JSONObject, clientKey: String) {
+        com.youdrop.app.core.webview.WebViewSessionManager.captureTokensFromPlayerJson(
+            json.toString(),
+            clientKey
+        )
+    }
+
     fun profileForKey(clientKey: String?): ClientProfile {
         return when (clientKey?.trim()?.uppercase()) {
             "VISIONOS" -> visionOsProfile
@@ -288,6 +295,7 @@ object InnerTubeFastClient {
                             hasDirectAudio = true,
                             success = true
                         ).toLogLine()
+                        captureTokensFromInnerTubeJson(json, config.key)
                         Timber.i(
                             "InnerTubeFastClient [%s]: Successfully resolved direct streams for %s in %d ms!",
                             config.key,
@@ -341,6 +349,94 @@ object InnerTubeFastClient {
             attempts = attempts.toList(),
             elapsedMs = System.currentTimeMillis() - startTime
         )
+    }
+
+    /**
+     * Re-mints caption track metadata for [videoId] when the stored timedtext URL has expired or
+     * the original resolution was built from a response without captions.
+     *
+     * Unlike [fetchPlayerResponseDetailed] this does not require playable direct media streams:
+     * any client that answers `playabilityStatus == OK` with at least one `captionTracks` entry
+     * is enough. Playability-OK responses are preferred so age/region errors do not mask captions.
+     */
+    suspend fun fetchCaptionTracks(
+        videoId: String,
+        maxTotalMs: Long = 8_000L
+    ): List<SubtitleTrackOption> = withContext(Dispatchers.IO) {
+        val poToken = WebViewSessionManager.currentPoToken
+        val visitorData = WebViewSessionManager.currentVisitorData
+        val webCookies = try {
+            CookieManager.getInstance().getCookie("https://www.youtube.com")
+        } catch (_: Exception) {
+            null
+        }
+        val profiles = listOf(webProfile, mwebProfile, visionOsProfile, iosProfile, androidProfile)
+        val startedAt = System.currentTimeMillis()
+        for (config in profiles) {
+            if (System.currentTimeMillis() - startedAt >= maxTotalMs) {
+                Timber.d("InnerTubeFastClient: caption re-mint budget (%dms) exhausted for %s", maxTotalMs, videoId)
+                break
+            }
+            val attemptStart = System.currentTimeMillis()
+            try {
+                val payload = buildRequestPayload(videoId, config, poToken, visitorData)
+                val requestBuilder = Request.Builder()
+                    .url(INNERTUBE_PLAYER_URL)
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Content-Type", "application/json")
+                    .header("User-Agent", config.userAgent)
+                    .header("X-YouTube-Client-Name", config.clientNumberHeader)
+                    .header("X-YouTube-Client-Version", config.clientVersion)
+                if (!visitorData.isNullOrBlank()) {
+                    requestBuilder.header("X-Goog-Visitor-Id", visitorData)
+                }
+                config.origin?.let { requestBuilder.header("Origin", it) }
+                config.referer?.let { requestBuilder.header("Referer", it) }
+                if (config.supportsWebCookies && !webCookies.isNullOrBlank()) {
+                    requestBuilder.header("Cookie", webCookies)
+                }
+
+                var tracks: List<SubtitleTrackOption> = emptyList()
+                fastHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        Timber.d(
+                            "InnerTubeFastClient [%s]: caption re-mint HTTP %d in %d ms",
+                            config.key,
+                            response.code,
+                            System.currentTimeMillis() - attemptStart
+                        )
+                        return@use
+                    }
+                    val bodyStr = response.body?.string().orEmpty()
+                    if (bodyStr.isBlank()) return@use
+                    val json = JSONObject(bodyStr)
+                    val status = json.optJSONObject("playabilityStatus")?.optString("status")
+                    if (status != "OK") {
+                        Timber.d(
+                            "InnerTubeFastClient [%s]: caption re-mint playability=%s",
+                            config.key,
+                            status ?: "-"
+                        )
+                        return@use
+                    }
+                    tracks = SubtitleTracks.parseFromPlayerJson(json)
+                    if (tracks.isNotEmpty()) {
+                        captureTokensFromInnerTubeJson(json, config.key)
+                        Timber.i(
+                            "InnerTubeFastClient [%s]: re-minted %d caption track(s) for %s in %d ms",
+                            config.key,
+                            tracks.size,
+                            videoId,
+                            System.currentTimeMillis() - attemptStart
+                        )
+                    }
+                }
+                if (tracks.isNotEmpty()) return@withContext tracks
+            } catch (e: Exception) {
+                Timber.d(e, "InnerTubeFastClient [%s]: caption re-mint failed for %s", config.key, videoId)
+            }
+        }
+        emptyList()
     }
 
     private fun analyzeDirectFormats(root: JSONObject): Pair<Boolean, Boolean> {

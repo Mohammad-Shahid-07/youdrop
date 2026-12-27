@@ -83,6 +83,7 @@ import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.ResolvedMediaInfo
 import com.youdrop.app.core.extractor.VideoQualityOption
 import com.youdrop.app.core.extractor.formatBytes
+import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.ui.theme.AppTheme
 import kotlin.math.roundToInt
 
@@ -135,13 +136,16 @@ fun QualityPickerBottomSheet(
                             onVideoVariantSelected = { variant -> viewModel.selectVideoVariant(variant) },
                             onMergeAudioStreamSelected = { key -> viewModel.selectMergeAudioStream(key) },
                             onBatchVideoCodecSelected = { codec -> viewModel.selectBatchVideoCodec(codec) },
-                            onBatchMergeAudioExtensionSelected = { ext -> viewModel.selectBatchMergeAudioExtension(ext) },
-                            onAudioSelected = { ext, br -> viewModel.selectAudio(ext, br) },
+                            onBatchAudioCodecSelected = { codec -> viewModel.selectBatchAudioCodec(codec) },
+                            onBatchAudioQualitySelected = { quality -> viewModel.selectBatchAudioQuality(quality) },
+                            onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
                             onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
                             onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
                             onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
                             onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
                             onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
+                            onToggleSaveSubtitleFile = { enabled -> viewModel.toggleSaveSubtitleFile(enabled) },
+                            onToggleSubtitleAutoFallback = { enabled -> viewModel.toggleSubtitleAutoFallback(enabled) },
                             onToggleEmbedChapters = { enabled -> viewModel.toggleEmbedChapters(enabled) },
                             onMoveItemUp = { index -> viewModel.moveBatchItemUp(index) },
                             onMoveItemDown = { index -> viewModel.moveBatchItemDown(index) },
@@ -247,20 +251,26 @@ private fun audioTrackChipLabel(track: AudioQualityOption): String {
     return cleaned.ifBlank { "Default" }.let { if (it.length > 26) it.take(25) + "…" else it }
 }
 
+/** "og" badge for the uploader's original audio track, as requested in the picker. */
+private fun audioOriginalTag(stream: AudioQualityOption, allStreams: List<AudioQualityOption>): String =
+    if (stream.isOriginalTrackAmong(allStreams)) "og" else ""
+
 /**
- * "English · Opus 160k · 8.1 MB" for multi-track uploads, "AAC 128k · 4.2 MB" for the usual video.
- * The container is intentionally omitted: the resulting container is stated once, on the live
- * summary line under the row, because it depends on the video/audio pair, not on the audio alone.
+ * "og · English · Opus 160k · 8.1 MB" for multi-track uploads, "og · AAC 128k · 4.2 MB" for the
+ * usual video. The container is intentionally omitted: the resulting container is stated once,
+ * on the live summary line under the row, because it depends on the video/audio pair.
  */
 private fun audioStreamChipLabel(stream: AudioQualityOption, allStreams: List<AudioQualityOption>): String {
     val multiTrack = allStreams.map { it.trackKey }.distinct().size > 1
-    val trackPart = if (multiTrack) audioTrackChipLabel(stream) + " · " else ""
-    val codecPart = buildString {
+    val parts = mutableListOf<String>()
+    audioOriginalTag(stream, allStreams).takeIf { it.isNotBlank() }?.let { parts += it }
+    if (multiTrack) parts += audioTrackChipLabel(stream)
+    parts += buildString {
         append(stream.acodec)
         if (stream.bitrateKbps > 0) append(" ${stream.bitrateKbps}k")
     }
-    val sizePart = stream.formattedSize.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-    return "$trackPart$codecPart$sizePart"
+    stream.formattedSize.takeIf { it.isNotBlank() }?.let { parts += it }
+    return parts.joinToString(" · ")
 }
 
 @Composable
@@ -303,13 +313,16 @@ fun SuccessContentView(
     onVideoVariantSelected: (VideoQualityOption) -> Unit,
     onMergeAudioStreamSelected: (String?) -> Unit,
     onBatchVideoCodecSelected: (String) -> Unit,
-    onBatchMergeAudioExtensionSelected: (String) -> Unit,
-    onAudioSelected: (String, Int) -> Unit,
+    onBatchAudioCodecSelected: (String) -> Unit,
+    onBatchAudioQualitySelected: (String) -> Unit,
+    onAudioSelected: (String) -> Unit,
     onToggleBatchItem: (String) -> Unit,
     onToggleSelectAll: (Boolean) -> Unit,
     onToggleNumberPrefix: (Boolean) -> Unit,
     onToggleCutSponsor: (Boolean) -> Unit,
     onToggleEmbedSubtitles: (Boolean) -> Unit,
+    onToggleSaveSubtitleFile: (Boolean) -> Unit,
+    onToggleSubtitleAutoFallback: (Boolean) -> Unit,
     onToggleEmbedChapters: (Boolean) -> Unit,
     onMoveItemUp: (Int) -> Unit,
     onMoveItemDown: (Int) -> Unit,
@@ -364,7 +377,8 @@ fun SuccessContentView(
                     height = height,
                     durationSeconds = totalSelectedDurationSec,
                     videoCodec = state.batchVideoCodec,
-                    audioPreference = state.batchMergeAudioExtension
+                    audioCodec = state.batchAudioCodec,
+                    audioQuality = state.batchAudioQuality
                 ).totalBytes
             )
         }
@@ -650,13 +664,7 @@ fun SuccessContentView(
                     // Audio stream selector: every concrete stream (track + codec + bitrate), so any
                     // video can be paired with any audio. Progressive formats carry their own audio.
                     val audioStreams = remember(info.audioOptions) {
-                        info.audioOptions
-                            .distinctBy { it.streamKey }
-                            .sortedWith(
-                                compareByDescending<AudioQualityOption> { it.isOriginalOrDefault }
-                                    .thenByDescending { it.extension.equals("m4a", ignoreCase = true) }
-                                    .thenByDescending { it.bitrateKbps }
-                            )
+                        sortAudioStreams(info.audioOptions.distinctBy { it.streamKey })
                     }
                     val videoIsMuxed = state.selectedVideoOption?.isMuxed == true
 
@@ -726,22 +734,21 @@ fun SuccessContentView(
                         height = state.selectedVideoHeight,
                         durationSeconds = totalSelectedDurationSec,
                         videoCodec = state.batchVideoCodec,
-                        audioPreference = state.batchMergeAudioExtension
+                        audioCodec = state.batchAudioCodec,
+                        audioQuality = state.batchAudioQuality
                     )
-                    val batchAudioLabel = when (state.batchMergeAudioExtension) {
-                        "M4A" -> "AAC 128k"
-                        "Opus" -> "Opus 160k"
-                        else -> if (state.batchVideoCodec.equals("VP9", ignoreCase = true)) {
-                            "Opus 160k (auto)"
-                        } else {
-                            "AAC 128k (auto)"
-                        }
+                    val batchAudioCodecLabel = when (state.batchAudioCodec) {
+                        DownloadDefaults.AUDIO_CODEC_AAC -> "AAC"
+                        DownloadDefaults.AUDIO_CODEC_OPUS -> "Opus"
+                        else -> "Best audio"
                     }
+                    val batchAudioLabel = "$batchAudioCodecLabel " +
+                        "${batchAudioTargetKbps(state.batchVideoCodec, state.batchAudioCodec, state.batchAudioQuality)}k"
 
                     Spacer(modifier = Modifier.height(10.dp))
                     SelectionChipRow(
                         label = "Video format / codec",
-                        options = listOf("Auto", "H.264", "VP9", "AV1").map { SelectionChip(it, it) },
+                        options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { SelectionChip(it, it) },
                         selectedKey = state.batchVideoCodec,
                         accentColor = accent.color,
                         onSelected = { codec -> codec?.let(onBatchVideoCodecSelected) }
@@ -759,15 +766,24 @@ fun SuccessContentView(
 
                     Spacer(modifier = Modifier.height(10.dp))
                     SelectionChipRow(
-                        label = "Audio track (merged) · per video",
-                        options = listOf(
-                            SelectionChip("Auto", "Auto (best)"),
-                            SelectionChip("M4A", "M4A · AAC"),
-                            SelectionChip("Opus", "Opus · 160k")
-                        ),
-                        selectedKey = state.batchMergeAudioExtension,
+                        label = "Audio format · per video",
+                        options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
+                            SelectionChip(key, label.removePrefix("Audio format: "))
+                        },
+                        selectedKey = state.batchAudioCodec,
                         accentColor = accent.color,
-                        onSelected = { ext -> ext?.let(onBatchMergeAudioExtensionSelected) }
+                        onSelected = { codec -> codec?.let(onBatchAudioCodecSelected) }
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SelectionChipRow(
+                        label = "Audio bitrate · per video",
+                        options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
+                            SelectionChip(key, label.removePrefix("Audio bitrate: "))
+                        },
+                        selectedKey = state.batchAudioQuality,
+                        accentColor = accent.color,
+                        onSelected = { quality -> quality?.let(onBatchAudioQualitySelected) }
                     )
 
                     Spacer(modifier = Modifier.height(6.dp))
@@ -785,8 +801,9 @@ fun SuccessContentView(
                 }
             } else {
             val distinctAudios = remember(info.audioOptions) {
-                info.audioOptions.distinctBy { "${it.extension.lowercase()}_${it.bitrateKbps}" }
+                sortAudioStreams(info.audioOptions.distinctBy { it.streamKey })
             }
+            val multiTrackAudio = distinctAudios.map { it.trackKey }.distinct().size > 1
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -797,19 +814,27 @@ fun SuccessContentView(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         rowOptions.forEach { audio ->
-                            val isSelected = audio.extension == state.selectedAudioExtension &&
-                                    audio.bitrateKbps == state.selectedAudioBitrateKbps
+                            val isSelected = state.selectedAudioStreamKey
+                                ?.let { it == audio.streamKey }
+                                ?: (audio.extension == state.selectedAudioExtension &&
+                                    audio.bitrateKbps == state.selectedAudioBitrateKbps)
                             val sizeLabel = if (isBatch) calculateAudioSizeText(audio.extension, audio.bitrateKbps) else audio.formattedSize
                             val audioBadge = "${audio.acodec} ${if (audio.bitrateKbps > 0) "${audio.bitrateKbps}k" else ""}".trim()
-                            val cardSubtitle = if (sizeLabel.isNotBlank()) sizeLabel else audioBadge
-                            val audioTitle = "${audio.extension.uppercase()} ${if (audio.bitrateKbps > 0) "${audio.bitrateKbps}k" else ""}".trim()
+                            val cardSubtitle = if (sizeLabel.isNotBlank()) {
+                                if (multiTrackAudio) "$audioBadge · $sizeLabel" else sizeLabel
+                            } else audioBadge
+                            val audioTitle = buildString {
+                                audioOriginalTag(audio, distinctAudios).takeIf { it.isNotBlank() }?.let { append("$it · ") }
+                                if (multiTrackAudio) append(audioTrackChipLabel(audio) + " · ")
+                                append("${audio.extension.uppercase()} ${if (audio.bitrateKbps > 0) "${audio.bitrateKbps}k" else ""}".trim())
+                            }
                             Box(modifier = Modifier.weight(1f)) {
                                 FloatingQualityGridCard(
                                     title = audioTitle,
                                     sizeText = cardSubtitle,
                                     isSelected = isSelected,
                                     onClick = {
-                                        onAudioSelected(audio.extension, audio.bitrateKbps)
+                                        onAudioSelected(audio.streamKey)
                                     }
                                 )
                             }
@@ -1135,6 +1160,7 @@ fun SuccessContentView(
         val activeCount = (if (isBatch && state.addNumberPrefix) 1 else 0) +
                 (if (!isBatch && hasSponsors && state.cutSponsor) 1 else 0) +
                 (if (state.embedSubtitles) 1 else 0) +
+                (if (state.saveSubtitleFile) 1 else 0) +
                 (if (state.embedChapters) 1 else 0)
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -1214,14 +1240,33 @@ fun SuccessContentView(
                             )
                         }
 
-                        // Embed Subtitles
+                        // Embed Subtitles (validated WebVTT; forces yt-dlp when selected)
                         AdvancedOptionSwitchRow(
                             title = "Embed subtitles",
-                            subtitle = "Include subtitle stream in file",
+                            subtitle = "English manual → auto fallback · WebVTT",
                             checked = state.embedSubtitles,
                             onCheckedChange = onToggleEmbedSubtitles,
                             accentColor = accent.color
                         )
+
+                        // Sidecar .vtt file next to the media
+                        AdvancedOptionSwitchRow(
+                            title = "Save .vtt subtitles",
+                            subtitle = "Validated WebVTT sidecar next to media",
+                            checked = state.saveSubtitleFile,
+                            onCheckedChange = onToggleSaveSubtitleFile,
+                            accentColor = accent.color
+                        )
+
+                        if (state.embedSubtitles || state.saveSubtitleFile) {
+                            AdvancedOptionSwitchRow(
+                                title = "Auto-caption fallback",
+                                subtitle = "Use auto captions when manual English is missing",
+                                checked = state.writeAutoSubtitles,
+                                onCheckedChange = onToggleSubtitleAutoFallback,
+                                accentColor = accent.color
+                            )
+                        }
 
                         // Embed Chapters
                         AdvancedOptionSwitchRow(

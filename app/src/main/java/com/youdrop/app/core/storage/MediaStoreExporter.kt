@@ -72,6 +72,25 @@ object MediaStoreExporter {
         return files.maxByOrNull { it.length() }
     }
 
+    /**
+     * Locates the finished WebVTT sidecar in the task sandbox. Used only when the user explicitly
+     * asked for a subtitle file next to the media; `.part`/temporary files are ignored and the
+     * largest plausible VTT wins when yt-dlp wrote multiple languages before deleting extras.
+     */
+    fun findFinishedSubtitleFile(workDir: File): File? {
+        val candidates = workDir.walkTopDown()
+            .filter { file ->
+                file.isFile &&
+                    file.extension.equals("vtt", ignoreCase = true) &&
+                    !file.name.endsWith(".part") &&
+                    file.length() > 30L
+            }
+            .toList()
+        // The engine's validated prefetch file always wins over any leftover yt-dlp subtitle.
+        return candidates.firstOrNull { it.name == "youdrop-subtitles.vtt" }
+            ?: candidates.maxByOrNull { it.length() }
+    }
+
     fun exportToPublicDownloads(
         context: Context,
         sourceFile: File,
@@ -321,6 +340,7 @@ object MediaStoreExporter {
             "mp3" -> "audio/mpeg"
             "webm" -> if (isAudioOnly) "audio/webm" else "video/webm"
             "mkv" -> "video/x-matroska"
+            "vtt" -> "text/vtt"
             else -> if (isAudioOnly) "audio/*" else "video/*"
         }
     }

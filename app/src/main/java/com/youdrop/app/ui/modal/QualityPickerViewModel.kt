@@ -4,11 +4,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.extractor.AudioQualityOption
+import com.youdrop.app.core.extractor.BatchPlaylistItem
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.ResolvedMediaInfo
+import com.youdrop.app.core.extractor.SubtitleTracks
+import com.youdrop.app.core.extractor.sortedForPicker
 import com.youdrop.app.core.extractor.VideoQualityOption
+import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.core.webview.DownloadTriggerPayload
 import com.youdrop.app.core.webview.WebViewSessionManager
 import java.util.concurrent.ConcurrentHashMap
@@ -23,22 +27,32 @@ sealed interface QualityPickerUiState {
     data class Success(
         val mediaInfo: ResolvedMediaInfo,
         val isAudioOnlyTab: Boolean = false,
-        val selectedVideoHeight: Int = 1080,
+        val selectedVideoHeight: Int = 360,
         val selectedVideoOption: VideoQualityOption? = null,
         val selectedAudioExtension: String = "m4a",
-        val selectedAudioBitrateKbps: Int = 160,
+        val selectedAudioBitrateKbps: Int = 0,
+        /** Exact concrete audio-only stream (track + container + bitrate) chosen for the Audio tab. */
+        val selectedAudioStreamKey: String? = null,
         /** Exact audio stream key (track + container + bitrate) to mux with video; null = automatic. */
         val selectedMergeAudioStreamKey: String? = null,
-        /** Playlist-wide video codec preference: Auto, H.264, VP9 or AV1. */
-        val batchVideoCodec: String = "Auto",
-        /** Playlist-wide audio container preference: Auto, M4A or Opus. */
-        val batchMergeAudioExtension: String = "Auto",
+        /** Playlist-wide video codec preference: H.264, VP9 or AV1 (mirrors script q.codec). */
+        val batchVideoCodec: String = "AV1",
+        /** Playlist-wide audio codec preference: any, AAC or Opus (mirrors script q.acodec). */
+        val batchAudioCodec: String = "Opus",
+        /** Playlist-wide audio quality preference: high, 128, medium, 70 or low (script q.audio). */
+        val batchAudioQuality: String = "medium",
         val enableAria2cTurbo: Boolean = false,
         val selectedBatchUrls: Set<String> = emptySet(),
-        val orderedBatchItems: List<com.youdrop.app.core.extractor.BatchPlaylistItem> = emptyList(),
-        val addNumberPrefix: Boolean = true,
+        val orderedBatchItems: List<BatchPlaylistItem> = emptyList(),
+        val addNumberPrefix: Boolean = false,
         val cutSponsor: Boolean = false,
-        val embedSubtitles: Boolean = false,
+        val embedSubtitles: Boolean = true,
+        /** Save validated WebVTT sidecar file(s) next to the media instead of embedding. */
+        val saveSubtitleFile: Boolean = false,
+        /** Allow automatic English captions when manual English subtitles are missing. */
+        val writeAutoSubtitles: Boolean = true,
+        /** yt-dlp `--sub-langs` filter captured from defaults (exact English codes, no wildcards). */
+        val subtitleLanguages: String = SubtitleTracks.ENGLISH_SUB_LANGS,
         val embedChapters: Boolean = false,
         val selectedDownloadFolder: String = "Download/YouDrop"
     ) : QualityPickerUiState {
@@ -51,12 +65,27 @@ sealed interface QualityPickerUiState {
         val effectiveMergeAudio: AudioQualityOption?
             get() = if (isAudioOnlyTab) null else resolveMergeAudio(mediaInfo, this, selectedVideoOption)
 
+        /** Concrete stream selected on the Audio-only tab. */
+        val effectiveAudioOnlyStream: AudioQualityOption?
+            get() {
+                val options = mediaInfo.audioOptions
+                selectedAudioStreamKey?.let { key ->
+                    options.firstOrNull { it.streamKey == key }?.let { return it }
+                }
+                options.firstOrNull {
+                    it.extension.equals(selectedAudioExtension, ignoreCase = true) &&
+                        (selectedAudioBitrateKbps <= 0 || it.bitrateKbps == selectedAudioBitrateKbps)
+                }?.let { return it }
+                options.firstOrNull { it.bitrateKbps == selectedAudioBitrateKbps }?.let { return it }
+                return options.firstOrNull()
+            }
+
         /** Container of the finished file, derived from the video + audio pair. */
         val effectiveOutputContainer: String
             get() = when {
-                isAudioOnlyTab -> selectedAudioExtension
+                isAudioOnlyTab -> effectiveAudioOnlyStream?.extension ?: selectedAudioExtension
                 mediaInfo is ResolvedMediaInfo.PlaylistOrChannel ->
-                    resolveBatchContainer(batchVideoCodec, batchMergeAudioExtension)
+                    resolveBatchContainer(batchVideoCodec, batchAudioCodec)
                 else -> resolveOutputContainer(selectedVideoOption, effectiveMergeAudio)
             }
 
@@ -93,6 +122,9 @@ class QualityPickerViewModel : ViewModel() {
     /** Bumped on every load(); stale resolve coroutines are ignored so a refresh can supersede them. */
     private var loadGeneration = 0
 
+    /** URLs with an in-flight one-tap quick download; prevents double-enqueue from rapid taps. */
+    private val quickInFlight = ConcurrentHashMap.newKeySet<String>()
+
     fun load(payload: DownloadTriggerPayload) {
         val generation = ++loadGeneration
 
@@ -121,30 +153,85 @@ class QualityPickerViewModel : ViewModel() {
     }
 
     private fun buildSuccessState(resolved: ResolvedMediaInfo): QualityPickerUiState.Success {
-        val defaultHeight = resolved.videoOptions.firstOrNull { it.height <= 1080 }?.height
-            ?: resolved.videoOptions.firstOrNull()?.height ?: 1080
+        val defaults = DownloadDefaults.current
 
-        val defaultVideoOption = resolved.videoOptions.firstOrNull { it.height == defaultHeight && it.vcodec == "H.264" }
-            ?: resolved.videoOptions.firstOrNull { it.height == defaultHeight }
+        // Mirror the userscript defaults exactly: chooseVideo prefers adaptive (video-only)
+        // streams and falls back to the full list; chooseAudio filters default/original first.
+        val videoOnlyCandidates = resolved.videoOptions.filter { !it.isMuxed }
+        val videoPool = videoOnlyCandidates.ifEmpty { resolved.videoOptions }
+        val defaultVideoOption = chooseVideo(videoPool, defaults.resolutionHeight, defaults.videoCodec)
+            ?: resolved.videoOptions.firstOrNull()
 
-        val defaultAudio = resolved.audioOptions.firstOrNull { it.extension == "m4a" }
+        val defaultAudio = chooseAudio(resolved.audioOptions, defaults.audioCodec, defaults.audioQuality)
             ?: resolved.audioOptions.firstOrNull()
 
         val playlistItems = (resolved as? ResolvedMediaInfo.PlaylistOrChannel)?.items ?: emptyList()
         val allBatchUrls = playlistItems.map { it.url }.toSet()
 
+        val embedSubs = defaults.subtitleMode == DownloadDefaults.SUBTITLE_MODE_EMBED
+        val saveSubs = defaults.subtitleMode == DownloadDefaults.SUBTITLE_MODE_SIDECAR
+
+        val fallbackAudioExt = when (defaults.audioCodec.trim().uppercase()) {
+            "AAC" -> "m4a"
+            "OPUS" -> "opus"
+            else -> defaultAudio?.extension ?: "m4a"
+        }
+
         return QualityPickerUiState.Success(
             mediaInfo = resolved,
             isAudioOnlyTab = false,
-            selectedVideoHeight = defaultHeight,
+            selectedVideoHeight = defaultVideoOption?.height ?: defaults.resolutionHeight,
             selectedVideoOption = defaultVideoOption,
-            selectedAudioExtension = defaultAudio?.extension ?: "m4a",
-            selectedAudioBitrateKbps = defaultAudio?.bitrateKbps ?: 160,
+            selectedAudioExtension = defaultAudio?.extension ?: fallbackAudioExt,
+            selectedAudioBitrateKbps = defaultAudio?.bitrateKbps ?: 0,
+            selectedAudioStreamKey = defaultAudio?.streamKey,
+            selectedMergeAudioStreamKey = defaultAudio?.streamKey,
+            batchVideoCodec = defaults.videoCodec,
+            batchAudioCodec = defaults.audioCodec,
+            batchAudioQuality = defaults.audioQuality,
             enableAria2cTurbo = false,
             selectedBatchUrls = allBatchUrls,
             orderedBatchItems = playlistItems,
-            addNumberPrefix = true
+            addNumberPrefix = defaults.numberPrefix,
+            cutSponsor = false,
+            embedSubtitles = embedSubs,
+            saveSubtitleFile = saveSubs,
+            writeAutoSubtitles = defaults.writeAutoSubtitles,
+            subtitleLanguages = defaults.subtitleLanguages,
+            embedChapters = defaults.embedChapters
         )
+    }
+
+    /**
+     * Resolves formats without opening the picker and synthesizes the request using persisted
+     * defaults. Used by one-tap quick download (native FAB and injected card chips in Quick mode).
+     */
+    fun prepareQuickDownload(payload: DownloadTriggerPayload, onResult: (Result<DownloadRequestSpec>) -> Unit) {
+        val url = payload.url
+        if (!quickInFlight.add(url)) return
+        fun finish(result: Result<DownloadRequestSpec>) {
+            quickInFlight.remove(url)
+            onResult(result)
+        }
+        val cached = cacheLookup(url)
+        if (cached != null) {
+            val spec = buildSpecFromState(buildSuccessState(cached))
+            if (spec != null) finish(Result.success(spec))
+            else finish(Result.failure(IllegalStateException("Could not prepare quick download")))
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val resolved = DualEngineMetadataResolver.resolve(payload)
+                cacheStore(url, resolved)
+                val spec = buildSpecFromState(buildSuccessState(resolved))
+                if (spec != null) finish(Result.success(spec))
+                else finish(Result.failure(IllegalStateException("Could not prepare quick download")))
+            } catch (e: Exception) {
+                Timber.e(e, "Quick download resolve failed for %s", url)
+                finish(Result.failure(e))
+            }
+        }
     }
 
     private fun cacheLookup(url: String): ResolvedMediaInfo? {
@@ -189,9 +276,14 @@ class QualityPickerViewModel : ViewModel() {
     fun selectVideoHeight(height: Int) {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
         val currentCodec = current.selectedVideoOption?.vcodec
-        val bestOption = current.mediaInfo.videoOptions.firstOrNull { it.height == height && it.vcodec == currentCodec }
-            ?: current.mediaInfo.videoOptions.firstOrNull { it.height == height && it.vcodec == "H.264" }
-            ?: current.mediaInfo.videoOptions.firstOrNull { it.height == height }
+        val defaultCodec = DownloadDefaults.current.videoCodec
+        val bestOption = current.mediaInfo.videoOptions.firstOrNull {
+            it.height == height && !it.isMuxed && currentCodec != null && codecMatches(it.vcodec, currentCodec)
+        } ?: current.mediaInfo.videoOptions.firstOrNull {
+            it.height == height && !it.isMuxed && codecMatches(it.vcodec, defaultCodec)
+        } ?: current.mediaInfo.videoOptions.firstOrNull {
+            it.height == height && currentCodec != null && codecMatches(it.vcodec, currentCodec)
+        } ?: current.mediaInfo.videoOptions.firstOrNull { it.height == height }
         _uiState.value = current.copy(
             selectedVideoHeight = height,
             selectedVideoOption = bestOption
@@ -208,10 +300,29 @@ class QualityPickerViewModel : ViewModel() {
 
     fun selectAudio(extension: String, bitrate: Int) {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        val match = current.mediaInfo.audioOptions.firstOrNull {
+            it.extension.equals(extension, ignoreCase = true) && it.bitrateKbps == bitrate
+        }
         _uiState.value = current.copy(
             selectedAudioExtension = extension,
-            selectedAudioBitrateKbps = bitrate
+            selectedAudioBitrateKbps = bitrate,
+            selectedAudioStreamKey = match?.streamKey
         )
+    }
+
+    fun selectAudioStream(stream: AudioQualityOption) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        _uiState.value = current.copy(
+            selectedAudioExtension = stream.extension,
+            selectedAudioBitrateKbps = stream.bitrateKbps,
+            selectedAudioStreamKey = stream.streamKey
+        )
+    }
+
+    fun selectAudioStreamByKey(streamKey: String) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        val stream = current.mediaInfo.audioOptions.firstOrNull { it.streamKey == streamKey } ?: return
+        selectAudioStream(stream)
     }
 
     fun selectMergeAudioStream(streamKey: String?) {
@@ -224,9 +335,17 @@ class QualityPickerViewModel : ViewModel() {
         _uiState.value = current.copy(batchVideoCodec = codec)
     }
 
-    fun selectBatchMergeAudioExtension(extension: String) {
+    fun selectBatchAudioCodec(codec: String) {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
-        _uiState.value = current.copy(batchMergeAudioExtension = extension)
+        _uiState.value = current.copy(batchAudioCodec = codec)
+    }
+
+    /** Kept as an alias so older callers keep compiling while the UI migrates to selectBatchAudioCodec. */
+    fun selectBatchMergeAudioExtension(extension: String) = selectBatchAudioCodec(extension)
+
+    fun selectBatchAudioQuality(quality: String) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        _uiState.value = current.copy(batchAudioQuality = quality)
     }
 
     fun toggleAria2c(enabled: Boolean) {
@@ -280,7 +399,26 @@ class QualityPickerViewModel : ViewModel() {
 
     fun toggleEmbedSubtitles(enabled: Boolean) {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
-        _uiState.value = current.copy(embedSubtitles = enabled)
+        _uiState.value = current.copy(
+            embedSubtitles = enabled,
+            saveSubtitleFile = if (enabled) false else current.saveSubtitleFile
+        )
+    }
+
+    fun toggleSaveSubtitleFile(enabled: Boolean) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        _uiState.value = current.copy(
+            saveSubtitleFile = enabled,
+            embedSubtitles = if (enabled) false else current.embedSubtitles
+        )
+    }
+
+    fun toggleSubtitleAutoFallback(enabled: Boolean) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        _uiState.value = current.copy(
+            writeAutoSubtitles = enabled,
+            subtitleLanguages = if (enabled) SubtitleTracks.ENGLISH_SUB_LANGS else "en"
+        )
     }
 
     fun toggleEmbedChapters(enabled: Boolean) {
@@ -300,50 +438,66 @@ class QualityPickerViewModel : ViewModel() {
      */
     fun buildDownloadRequestSpec(): DownloadRequestSpec? {
         val state = _uiState.value as? QualityPickerUiState.Success ?: return null
+        return buildSpecFromState(state)
+    }
+
+    private fun buildSpecFromState(state: QualityPickerUiState.Success): DownloadRequestSpec? {
         val info = state.mediaInfo
 
         val isAudio = state.isAudioOnlyTab
         val isBatch = info is ResolvedMediaInfo.PlaylistOrChannel
         val chosenVideo = state.selectedVideoOption
             ?: info.videoOptions.firstOrNull { it.height == state.selectedVideoHeight }
+            ?: info.videoOptions.firstOrNull()
 
         // The muxed audio stream is chosen independently from the Audio tab selection.
-        // Automatic mode prefers the default/original track and a container compatible
-        // with the video container (M4A for MP4, Opus for WebM).
         val mergeAudio = if (isAudio) null else state.effectiveMergeAudio
-        // Auto keeps only the container preference: pinning its track/bitrate would make the
-        // request look like an explicit pick and disable the progressive <=360p shortcut.
         val explicitAudioPick = !isAudio && !isBatch && state.selectedMergeAudioStreamKey != null
-        val mergeAudioLanguage = if (explicitAudioPick) mergeAudio?.audioLanguage else null
-        val mergeAudioBitrate = if (explicitAudioPick) mergeAudio?.bitrateKbps else null
-        val mergeAudioPreference = when (mergeAudio?.extension?.lowercase()) {
-            "opus" -> "Opus"
-            "m4a" -> "M4A"
-            else -> "Auto"
+        val mergeAudioLanguage = if (!isBatch && !isAudio) mergeAudio?.audioLanguage else null
+        val mergeAudioBitrate = when {
+            isBatch || isAudio -> null
+            explicitAudioPick -> mergeAudio?.bitrateKbps
+            else -> null
         }
+        val mergeAudioPreference = when {
+            isBatch -> scriptAudioCodecToBuilder(state.batchAudioCodec)
+            else -> when (mergeAudio?.extension?.lowercase()) {
+                "opus" -> "Opus"
+                "m4a" -> "M4A"
+                else -> "Auto"
+            }
+        }
+        val batchAudioBitrateKbps = if (isBatch) {
+            batchAudioQualityToBitrateCap(state.batchAudioQuality)
+        } else null
 
         val formatSelector = when {
             isAudio -> FormatSelectorBuilder.buildAudioSelector(
-                state.selectedAudioExtension,
-                state.selectedAudioBitrateKbps.takeIf { it > 0 }
+                state.effectiveAudioOnlyStream?.extension ?: state.selectedAudioExtension,
+                state.effectiveAudioOnlyStream?.bitrateKbps?.takeIf { it > 0 }
+                    ?: state.selectedAudioBitrateKbps.takeIf { it > 0 }
             )
             isBatch -> FormatSelectorBuilder.buildVideoSelector(
                 state.selectedVideoHeight,
                 state.batchVideoCodec,
-                state.batchMergeAudioExtension
+                mergeAudioPreference,
+                null,
+                batchAudioBitrateKbps
             )
             else -> FormatSelectorBuilder.buildVideoSelector(
                 chosenVideo?.height ?: state.selectedVideoHeight,
-                chosenVideo?.vcodec ?: "H.264",
+                chosenVideo?.vcodec ?: state.batchVideoCodec,
                 mergeAudioPreference,
                 mergeAudioLanguage,
                 mergeAudioBitrate
             )
         }
 
+        val chosenAudio = if (isAudio) state.effectiveAudioOnlyStream else null
+
         val ext = when {
-            isAudio -> state.selectedAudioExtension
-            isBatch -> resolveBatchContainer(state.batchVideoCodec, state.batchMergeAudioExtension)
+            isAudio -> chosenAudio?.extension ?: state.selectedAudioExtension
+            isBatch -> resolveBatchContainer(state.batchVideoCodec, state.batchAudioCodec)
             else -> resolveOutputContainer(chosenVideo, mergeAudio)
         }
 
@@ -364,11 +518,7 @@ class QualityPickerViewModel : ViewModel() {
 
         val selectedSize = if (!isBatch) {
             if (isAudio) {
-                val match = info.audioOptions.firstOrNull {
-                    it.extension.equals(state.selectedAudioExtension, ignoreCase = true) &&
-                    (state.selectedAudioBitrateKbps <= 0 || it.bitrateKbps == state.selectedAudioBitrateKbps)
-                } ?: info.audioOptions.firstOrNull { it.bitrateKbps == state.selectedAudioBitrateKbps }
-                match?.estimatedBytes?.takeIf { it > 0L } ?: 0L
+                chosenAudio?.estimatedBytes?.takeIf { it > 0L } ?: 0L
             } else {
                 val videoBytes = chosenVideo?.videoOnlyBytes?.takeIf { it > 0L }
                 if (chosenVideo?.isMuxed == true || videoBytes == null) {
@@ -383,7 +533,8 @@ class QualityPickerViewModel : ViewModel() {
                 height = state.selectedVideoHeight,
                 durationSeconds = totalSelectedDuration,
                 videoCodec = state.batchVideoCodec,
-                audioPreference = state.batchMergeAudioExtension
+                audioCodec = state.batchAudioCodec,
+                audioQuality = state.batchAudioQuality
             ).totalBytes
         }
 
@@ -403,18 +554,9 @@ class QualityPickerViewModel : ViewModel() {
 
         val singleSponsors = (info as? ResolvedMediaInfo.SingleVideo)?.sponsorSegments ?: emptyList()
 
-        val vid = com.youdrop.app.core.extractor.DualEngineMetadataResolver.extractVideoId(info.url)
+        val vid = DualEngineMetadataResolver.extractVideoId(info.url)
         val cleanUrl = DualEngineMetadataResolver.sanitizeMediaUrl(info.url)
         val thumb = info.thumbnailUrl?.takeIf { it.isNotBlank() } ?: vid?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
-
-        val chosenAudio = if (isAudio) {
-            info.audioOptions.firstOrNull {
-                it.extension.equals(state.selectedAudioExtension, ignoreCase = true) &&
-                (state.selectedAudioBitrateKbps <= 0 || it.bitrateKbps == state.selectedAudioBitrateKbps)
-            } ?: info.audioOptions.firstOrNull { it.bitrateKbps == state.selectedAudioBitrateKbps }
-        } else {
-            mergeAudio
-        }
 
         val mergeAudioUrl = mergeAudio?.directStreamUrl
             ?: chosenVideo?.matchedAudioStreamUrl
@@ -450,6 +592,21 @@ class QualityPickerViewModel : ViewModel() {
             else -> matchedAudioCodec
         }
 
+        val wantsSubtitles = !isAudio && (state.embedSubtitles || state.saveSubtitleFile)
+        val pickedSubtitle = if (wantsSubtitles) {
+            SubtitleTracks.pickEnglish(info.subtitleTracks, state.writeAutoSubtitles)
+        } else null
+        val subtitleUrl = pickedSubtitle?.baseUrl?.let { SubtitleTracks.normalizeVttUrl(it) ?: it }
+        val subtitleLanguage = pickedSubtitle?.languageCode
+        val subtitleIsAuto = pickedSubtitle?.isAutoGenerated ?: false
+
+        val batchMergeAudioExtension = when {
+            !isBatch -> null
+            state.batchAudioCodec.equals(DownloadDefaults.AUDIO_CODEC_OPUS, ignoreCase = true) -> "opus"
+            state.batchAudioCodec.equals(DownloadDefaults.AUDIO_CODEC_AAC, ignoreCase = true) -> "m4a"
+            else -> null
+        }
+
         return DownloadRequestSpec(
             url = cleanUrl,
             title = info.title,
@@ -465,8 +622,14 @@ class QualityPickerViewModel : ViewModel() {
             batchItems = batchItems,
             cutSponsor = state.cutSponsor,
             sponsorSegments = singleSponsors,
-            embedSubtitles = state.embedSubtitles,
-            embedChapters = state.embedChapters,
+            embedSubtitles = if (isAudio) false else state.embedSubtitles,
+            embedChapters = if (isAudio) false else state.embedChapters,
+            subtitleLanguages = if (wantsSubtitles) SubtitleTracks.sanitizeYtDlpSubLanguages(state.subtitleLanguages) else null,
+            writeAutoSubtitles = state.writeAutoSubtitles,
+            saveSubtitleFile = if (isAudio) false else state.saveSubtitleFile,
+            subtitleUrl = subtitleUrl,
+            subtitleLanguage = subtitleLanguage,
+            subtitleIsAuto = subtitleIsAuto,
             downloadFolder = state.selectedDownloadFolder,
             poToken = WebViewSessionManager.currentPoToken,
             visitorData = WebViewSessionManager.currentVisitorData,
@@ -488,18 +651,18 @@ class QualityPickerViewModel : ViewModel() {
                 info.diagnostics.map { DownloadDiagnostics.redact(it) }
             ),
             isDirectMuxed = if (isAudio) true else (chosenVideo?.isMuxed ?: false),
-            videoCodecPreference = if (isBatch) state.batchVideoCodec.takeIf { it != "Auto" } else chosenVideo?.vcodec,
+            videoCodecPreference = if (isBatch) state.batchVideoCodec.takeIf { !it.equals("Auto", ignoreCase = true) } else chosenVideo?.vcodec,
             mergeAudioTrackId = if (isBatch || isAudio || !explicitAudioPick) null else mergeAudio?.audioTrackId,
             mergeAudioTrackName = if (isBatch || isAudio || !explicitAudioPick) null else mergeAudio?.audioTrackName,
             mergeAudioLanguage = if (isBatch || isAudio || !explicitAudioPick) null else mergeAudio?.audioLanguage,
             mergeAudioExtension = when {
                 isAudio -> null
-                isBatch -> state.batchMergeAudioExtension.takeIf { it != "Auto" }?.lowercase()
+                isBatch -> batchMergeAudioExtension
                 else -> mergeAudio?.extension
             },
             mergeAudioBitrateKbps = when {
-                isBatch -> null
-                isAudio -> state.selectedAudioBitrateKbps.takeIf { it > 0 }
+                isBatch -> batchAudioBitrateKbps
+                isAudio -> chosenAudio?.bitrateKbps?.takeIf { it > 0 } ?: state.selectedAudioBitrateKbps.takeIf { it > 0 }
                 else -> mergeAudioBitrate
             }
         )
@@ -511,35 +674,149 @@ class QualityPickerViewModel : ViewModel() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Userscript-aligned selection helpers (1DM YouTube v4.6.1)
+// ---------------------------------------------------------------------------
+
+internal fun codecMatches(vcodec: String, preference: String): Boolean {
+    val wanted = preference.trim().uppercase()
+    if (wanted.isBlank() || wanted == "AUTO") return true
+    val v = vcodec.trim().uppercase()
+    return when (wanted) {
+        "H.264", "H264", "AVC" -> v.contains("264") || v.contains("AVC")
+        "VP9", "VP09" -> v.contains("VP9") || v.contains("VP09")
+        "AV1", "AV01" -> v.contains("AV1") || v.contains("AV01")
+        else -> v == wanted
+    }
+}
+
 /**
- * Chooses the output container for a single video. The pair has to be legal, otherwise the
- * muxer produces files that many players refuse:
- *   H.264/AV1 + AAC = MP4, VP9 + Opus = WebM, every mixed combination = MKV.
+ * Mirrors the userscript's `chooseVideo(list, res, codec)`:
+ * exact height+codec, else exact height, else the immediate upper resolution tier (preferring
+ * the requested codec inside that tier), else the nearest lower resolution, else the first entry.
+ */
+internal fun chooseVideo(
+    list: List<VideoQualityOption>,
+    res: Int,
+    codec: String
+): VideoQualityOption? {
+    if (list.isEmpty()) return null
+    val exact = list.firstOrNull { it.height == res && codecMatches(it.vcodec, codec) }
+        ?: list.firstOrNull { it.height == res }
+    if (exact != null) return exact
+    val upperHeights = list.filter { it.height > res }.map { it.height }.distinct().sorted()
+    if (upperHeights.isNotEmpty()) {
+        val tier = list.filter { it.height == upperHeights.first() }
+        return tier.firstOrNull { codecMatches(it.vcodec, codec) } ?: tier.firstOrNull()
+    }
+    return list.filter { it.height < res }
+        .sortedByDescending { it.height }
+        .firstOrNull()
+        ?: list.firstOrNull()
+}
+
+/**
+ * Whether [stream] belongs to the original/default audio track. Mirrors the script rule:
+ * if any track is explicitly named/marked "original", only those tracks are considered original;
+ * otherwise YouTube's default-track flag (or the legacy untracked stream) wins.
+ */
+internal fun isOriginalAudioStream(
+    stream: AudioQualityOption,
+    allStreams: List<AudioQualityOption>
+): Boolean = stream.isOriginalTrackAmong(allStreams)
+
+/**
+ * Audio stream ordering requested by the user: original track(s) highest→lowest bitrate first,
+ * then every other stream highest→lowest bitrate.
+ */
+internal fun sortAudioStreams(streams: List<AudioQualityOption>): List<AudioQualityOption> =
+    streams.sortedForPicker()
+
+/**
+ * Mirrors the userscript's `chooseAudio(list, codec, quality)`:
+ * filter default/original tracks first (fallback to all), prefer the exact requested codec if
+ * present (`codec`: "any" | "AAC" | "Opus"), sort bitrate descending, then:
+ * `high`=first, `low`=last, `medium`=`pool[floor(len/2)]`, numeric target=closest bitrate.
+ */
+internal fun chooseAudio(
+    list: List<AudioQualityOption>,
+    codec: String,
+    quality: String
+): AudioQualityOption? {
+    if (list.isEmpty()) return null
+    val defaultTracks = list.filter { isOriginalAudioStream(it, list) }
+    var pool = if (defaultTracks.isNotEmpty()) defaultTracks else list
+    val codecNorm = codec.trim().uppercase()
+    val same = when (codecNorm) {
+        "", "ANY", "AUTO" -> emptyList()
+        "AAC", "M4A" -> pool.filter {
+            it.extension.equals("m4a", ignoreCase = true) ||
+                it.acodec.contains("AAC", ignoreCase = true) ||
+                it.acodec.contains("MP4A", ignoreCase = true)
+        }
+        "OPUS", "WEBM" -> pool.filter {
+            it.extension.equals("opus", ignoreCase = true) ||
+                it.acodec.contains("OPUS", ignoreCase = true)
+        }
+        else -> pool.filter { it.acodec.equals(codec.trim(), ignoreCase = true) }
+    }
+    if (same.isNotEmpty()) pool = same
+    pool = pool.sortedByDescending { it.bitrateKbps }
+    if (pool.isEmpty()) return null
+    return when (quality.trim().lowercase()) {
+        "high" -> pool.first()
+        "low" -> pool.last()
+        "medium" -> pool[pool.size / 2]
+        else -> {
+            val target = quality.trim().toDoubleOrNull()?.times(1000.0)
+                ?: return pool.first()
+            pool.minByOrNull { kotlin.math.abs(it.bitrateKbps * 1000.0 - target) } ?: pool.first()
+        }
+    }
+}
+
+/**
+ * Mirrors the userscript's `mergeExtension(video, audio)` container rules:
+ *  - VP8/VP9/AV1 + Opus/Vorbis → WebM
+ *  - AVC/HEVC/AV1/VP9 + AAC/MP3/AC3/EC3/ALAC → MP4
+ *  - everything else → MKV
  */
 internal fun resolveOutputContainer(
     video: VideoQualityOption?,
     audio: AudioQualityOption?
 ): String {
     if (video == null) return "mp4"
-    if (video.isMuxed) return video.container.ifBlank { "mp4" }
+    if (video.isMuxed) return video.container.ifBlank { "mp4" }.lowercase()
+    if (audio == null) return video.container.ifBlank { "mp4" }.lowercase()
 
-    val videoFamily = video.vcodec.trim().uppercase()
-    val audioExt = audio?.extension?.lowercase()
+    val v = video.vcodec.trim().uppercase().replace("H264", "H.264")
+    val codec = audio.acodec.trim().uppercase()
+    val ext = audio.extension.trim().lowercase()
 
-    return when {
-        videoFamily == "VP9" && (audioExt == null || audioExt == "opus") -> "webm"
-        videoFamily == "VP9" && audioExt == "m4a" -> "mkv"
-        (videoFamily == "H.264" || videoFamily == "AV1" || videoFamily == "H264" || videoFamily == "AVC") &&
-            (audioExt == null || audioExt == "m4a") -> "mp4"
-        audioExt == null -> video.container.ifBlank { "mp4" }
-        else -> "mkv"
-    }
+    val videoWebm = v.contains("VP8") || v.contains("VP9") || v.contains("VP09") ||
+        v.contains("AV1") || v.contains("AV01")
+    val audioWebm = ext == "opus" || ext == "webm" ||
+        codec.contains("OPUS") || codec.contains("VORBIS") ||
+        codec.contains("MP4A.AD") || codec.contains("MP4A.DD")
+    if (videoWebm && audioWebm) return "webm"
+
+    val videoMp4 = v.contains("H.264") || v.contains("H264") || v.contains("AVC") ||
+        v.contains("HEVC") || v.contains("HVC") || v.contains("HEV") ||
+        v.contains("AV1") || v.contains("AV01") || v.contains("VP9") || v.contains("VP09") ||
+        v.contains("MP4V.20")
+    val audioMp4 = ext == "m4a" || ext == "aac" || codec.contains("AAC") ||
+        codec.contains("MP4A") || codec.contains("MP3") || codec.contains("AC-3") ||
+        codec.contains("AC3") || codec.contains("EC-3") || codec.contains("EC3") ||
+        codec.contains("ALAC")
+    if (videoMp4 && audioMp4) return "mp4"
+
+    return "mkv"
 }
 
 /**
  * Selects the audio stream to mux with [video]. An exact pick always wins, even when it forces
- * a different container. Otherwise the default/original track is preferred, using a container
- * that matches the video output (M4A with MP4, Opus with WebM).
+ * a different container. Otherwise the original track is preferred, using a container that
+ * matches the video output (M4A with MP4, Opus with WebM).
  */
 internal fun resolveMergeAudio(
     info: ResolvedMediaInfo,
@@ -555,28 +832,67 @@ internal fun resolveMergeAudio(
     }
 
     val preferredExt = when {
-        video?.vcodec?.equals("VP9", ignoreCase = true) == true -> "opus"
+        video?.vcodec?.let { it.contains("VP9", true) || it.contains("AV1", true) } == true -> "opus"
         (video?.container ?: "mp4").equals("mp4", ignoreCase = true) -> "m4a"
         else -> "opus"
     }
-    val compatible = info.audioOptions.filter { it.extension.equals(preferredExt, ignoreCase = true) }
-    val base = compatible.ifEmpty { info.audioOptions }
+    // Default audio must be the uploader's original track. Container compatibility is only a
+    // tie-breaker inside the original pool; if the original is AAC and the video is VP9/AV1 the
+    // merge container simply follows via mergeExtension (MP4), never a dubbed track.
+    val all = info.audioOptions
+    val originalPool = all.filter { it.isOriginalTrackAmong(all) }.ifEmpty { all }
+    val compatible = originalPool.filter { it.extension.equals(preferredExt, ignoreCase = true) }
+    val base = compatible.ifEmpty { originalPool }
+    return base.maxByOrNull { it.bitrateKbps } ?: all.maxByOrNull { it.bitrateKbps }
+}
 
-    return base.filter { it.isOriginalOrDefault }.maxByOrNull { it.bitrateKbps }
-        ?: base.maxByOrNull { it.bitrateKbps }
+internal fun scriptAudioCodecToBuilder(audioCodec: String): String {
+    return when (audioCodec.trim().uppercase()) {
+        "AAC", "M4A" -> "M4A"
+        "OPUS", "WEBM" -> "Opus"
+        else -> "Auto"
+    }
+}
+
+/** Maps a script audio-quality option to a yt-dlp bitrate cap for playlist-wide selectors. */
+internal fun batchAudioQualityToBitrateCap(quality: String): Int? {
+    return when (quality.trim().lowercase()) {
+        "high" -> null
+        "128" -> 128
+        "medium" -> 100
+        "70" -> 70
+        "low" -> 48
+        else -> quality.trim().toIntOrNull()
+    }
+}
+
+/** Estimated audio bitrate used by the picker's playlist size estimate. */
+internal fun batchAudioTargetKbps(videoCodec: String, audioCodec: String, audioQuality: String): Int {
+    val codecNorm = audioCodec.trim().uppercase()
+    val preferredOpus = codecNorm == "OPUS" || codecNorm == "WEBM" ||
+        (codecNorm != "AAC" && codecNorm != "M4A" && videoCodec.equals("VP9", ignoreCase = true))
+    return batchAudioQualityToBitrateCap(audioQuality)
+        ?: (if (preferredOpus) 160 else 128)
 }
 
 /**
- * Chooses the output container for a playlist preference pair. Same legality rules as single
- * videos: VP9+Opus in WebM, AVC/AV1+AAC in MP4, mixed pairs in MKV.
+ * Chooses the output container for a playlist preference pair using the script merge rules.
  */
-internal fun resolveBatchContainer(videoCodec: String, audioPreference: String): String {
-    val video = videoCodec.trim().uppercase()
-    val audio = audioPreference.trim().uppercase()
+internal fun resolveBatchContainer(videoCodec: String, audioCodec: String): String {
+    val video = videoCodec.trim().uppercase().replace("H264", "H.264")
+    val audio = when (audioCodec.trim().uppercase()) {
+        "OPUS", "WEBM" -> "OPUS"
+        "AAC", "M4A" -> "AAC"
+        else -> "ANY"
+    }
     return when {
-        video == "VP9" && (audio == "AUTO" || audio == "OPUS") -> "webm"
-        video == "VP9" && audio == "M4A" -> "mkv"
-        (video == "H.264" || video == "AV1" || video == "AUTO") && audio == "OPUS" -> "mkv"
+        audio == "OPUS" && (video == "VP9" || video == "AV1") -> "webm"
+        audio == "OPUS" && video == "H.264" -> "mkv"
+        audio == "AAC" && (video == "H.264" || video == "VP9" || video == "AV1") -> "mp4"
+        audio == "OPUS" -> "webm"
+        audio == "ANY" && video == "VP9" -> "webm"
+        audio == "ANY" -> "mp4"
+        video == "VP9" || video == "AV1" -> "webm"
         else -> "mp4"
     }
 }
@@ -595,7 +911,8 @@ internal fun estimateBatchSize(
     height: Int,
     durationSeconds: Long,
     videoCodec: String,
-    audioPreference: String
+    audioCodec: String,
+    audioQuality: String
 ): BatchSizeEstimate {
     if (durationSeconds <= 0L) return BatchSizeEstimate(0L, 0L)
     val videoBps = when {
@@ -606,11 +923,7 @@ internal fun estimateBatchSize(
         height >= 480 -> 1_000_000L
         else -> 500_000L
     }
-    val audioKbps = when (audioPreference.trim().uppercase()) {
-        "M4A" -> 128
-        "OPUS" -> 160
-        else -> if (videoCodec.equals("VP9", ignoreCase = true)) 160 else 128
-    }
+    val audioKbps = batchAudioTargetKbps(videoCodec, audioCodec, audioQuality)
     return BatchSizeEstimate(
         videoBytes = (videoBps * durationSeconds) / 8L,
         audioBytes = (audioKbps * 1000L * durationSeconds) / 8L

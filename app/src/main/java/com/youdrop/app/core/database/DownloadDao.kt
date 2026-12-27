@@ -28,8 +28,18 @@ interface DownloadDao {
     """)
     fun getActiveTasksFlow(): Flow<List<DownloadTaskEntity>>
 
+    @Query("SELECT * FROM download_tasks WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING', 'PAUSED') ORDER BY queueGroup ASC, queueIndex ASC, createdAt ASC")
+    suspend fun getInFlightTasks(): List<DownloadTaskEntity>
+
     @Query("SELECT COUNT(*) FROM download_tasks WHERE status IN ('DOWNLOADING', 'MERGING')")
     suspend fun getActiveDownloadingCount(): Int
+
+    /** URLs currently pending/downloading, used to skip duplicate queue entries. */
+    @Query("SELECT url FROM download_tasks WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
+    suspend fun getActiveUrls(): List<String>
+
+    @Query("SELECT COUNT(*) FROM download_tasks WHERE url = :url AND status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
+    suspend fun countActiveByUrl(url: String): Int
 
     @Query("SELECT * FROM download_tasks WHERE status = 'COMPLETED' ORDER BY updatedAt DESC")
     fun getCompletedTasksFlow(): Flow<List<DownloadTaskEntity>>
@@ -46,11 +56,53 @@ interface DownloadDao {
     @Query("UPDATE download_tasks SET status = 'PENDING', speedText = '', updatedAt = :updatedAt WHERE status IN ('DOWNLOADING', 'MERGING', 'EXPANDING')")
     suspend fun resetInterruptedTasks(updatedAt: Long = System.currentTimeMillis())
 
-    @Query("UPDATE download_tasks SET status = 'PAUSED', updatedAt = :updatedAt WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
-    suspend fun pauseAllTasks(updatedAt: Long = System.currentTimeMillis())
+    @Query("UPDATE download_tasks SET status = 'PAUSED', speedText = '', etaSeconds = -1, activeConnections = 0, updatedAt = :updatedAt WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
+    suspend fun pauseAllTasks(updatedAt: Long = System.currentTimeMillis()): Int
+
+    /**
+     * Pauses one active task. Scoped to active statuses so a stale pause request can never
+     * overwrite a COMPLETED/FAILED row or re-pause a task that already resumed.
+     */
+    @Query("""
+        UPDATE download_tasks
+        SET status = 'PAUSED', speedText = '', etaSeconds = -1, activeConnections = 0, updatedAt = :updatedAt
+        WHERE id = :id AND status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')
+    """)
+    suspend fun pauseTask(id: String, updatedAt: Long = System.currentTimeMillis()): Int
+
+    /**
+     * Used by the processor's cancellation handler: only flips a row that is still actively
+     * transferring. A concurrent serialized resume may already have written PENDING; this query
+     * must never regress that back to PAUSED.
+     */
+    @Query("""
+        UPDATE download_tasks
+        SET status = 'PAUSED', speedText = '', etaSeconds = -1, activeConnections = 0, updatedAt = :updatedAt
+        WHERE id = :id AND status IN ('DOWNLOADING', 'MERGING', 'EXPANDING')
+    """)
+    suspend fun pauseTaskIfRunning(id: String, updatedAt: Long = System.currentTimeMillis()): Int
+
+    /**
+     * Resets a cancelled/interrupted in-flight row back to PENDING without touching PAUSED rows
+     * (an explicit pause owns PAUSED) or PENDING rows (a resumed task already owns PENDING).
+     */
+    @Query("""
+        UPDATE download_tasks
+        SET status = 'PENDING', speedText = '', etaSeconds = -1, activeConnections = 0, updatedAt = :updatedAt
+        WHERE id = :id AND status IN ('DOWNLOADING', 'MERGING', 'EXPANDING')
+    """)
+    suspend fun resetTaskToPendingIfRunning(id: String, updatedAt: Long = System.currentTimeMillis()): Int
+
+    /** Resumes one PAUSED task to PENDING, preserving progress/partial-file pointers. */
+    @Query("""
+        UPDATE download_tasks
+        SET status = 'PENDING', errorMessage = NULL, speedText = '', updatedAt = :updatedAt
+        WHERE id = :id AND status = 'PAUSED'
+    """)
+    suspend fun resumeTask(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query("UPDATE download_tasks SET status = 'PENDING', updatedAt = :updatedAt WHERE status = 'PAUSED'")
-    suspend fun resumeAllTasks(updatedAt: Long = System.currentTimeMillis())
+    suspend fun resumeAllTasks(updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
     suspend fun getTaskById(id: String): DownloadTaskEntity?
@@ -73,6 +125,10 @@ interface DownloadDao {
     @Query("UPDATE download_tasks SET diagnosticsLog = :diagnostics, updatedAt = :updatedAt WHERE id = :id")
     suspend fun replaceDiagnostics(id: String, diagnostics: String, updatedAt: Long = System.currentTimeMillis())
 
+    /** Clears persisted per-task diagnostic timelines from the Settings "Clear Debug Logs" action. */
+    @Query("UPDATE download_tasks SET diagnosticsLog = '' WHERE diagnosticsLog IS NOT NULL AND diagnosticsLog != ''")
+    suspend fun clearAllDiagnostics()
+
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
     fun getTaskByIdFlow(id: String): Flow<DownloadTaskEntity?>
 
@@ -87,6 +143,13 @@ interface DownloadDao {
 
     @Query("UPDATE download_tasks SET status = :status, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: String, status: TaskStatus, updatedAt: Long = System.currentTimeMillis())
+
+    /**
+     * Atomically claims a PENDING row for execution. Returns 0 when a concurrent pause/delete
+     * already changed the row, so the loop never overwrites PAUSED with DOWNLOADING.
+     */
+    @Query("UPDATE download_tasks SET status = 'DOWNLOADING', updatedAt = :updatedAt WHERE id = :id AND status = 'PENDING'")
+    suspend fun claimPendingTask(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query("UPDATE download_tasks SET status = :status, updatedAt = :updatedAt WHERE id = :id AND status NOT IN ('COMPLETED', 'CANCELLED')")
     suspend fun updateStatusIfNotTerminal(id: String, status: TaskStatus, updatedAt: Long = System.currentTimeMillis()): Int
@@ -104,7 +167,7 @@ interface DownloadDao {
             etaSeconds = :eta, 
             status = :status, 
             updatedAt = :updatedAt 
-        WHERE id = :id
+        WHERE id = :id AND status IN ('DOWNLOADING', 'MERGING', 'EXPANDING')
     """)
     suspend fun updateProgress(
         id: String,
@@ -158,7 +221,7 @@ interface DownloadDao {
     suspend fun markFailed(id: String, error: String, updatedAt: Long = System.currentTimeMillis())
 
     @Query("UPDATE download_tasks SET status = 'PENDING', progressPercent = 0.0, downloadedBytes = 0, speedText = '', activeConnections = 0, segmentProgressCsv = '', errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun resetForRetry(id: String, updatedAt: Long = System.currentTimeMillis())
+    suspend fun resetForRetry(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query("DELETE FROM download_tasks WHERE id = :id")
     suspend fun deleteTask(id: String)

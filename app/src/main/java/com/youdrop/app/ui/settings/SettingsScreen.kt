@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
@@ -84,6 +86,7 @@ import com.youdrop.app.core.diagnostics.DebugReportBuilder
 import com.youdrop.app.core.engine.DownloadEngineMode
 import com.youdrop.app.core.engine.DownloadEnginePreferences
 import com.youdrop.app.core.engine.YtDlpUpdater
+import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.core.webview.AdBlockEngine
 import kotlinx.coroutines.launch
 import timber.log.Timber
@@ -120,6 +123,7 @@ fun SettingsScreen(
     val isBackgroundPlayEnabled by AdBlockEngine.isBackgroundPlayEnabled.collectAsState()
     val maxConcurrent by AdBlockEngine.maxConcurrentDownloads.collectAsState()
     val engineMode by DownloadEnginePreferences.mode.collectAsState()
+    val downloadDefaults by DownloadDefaults.defaults.collectAsState()
 
     val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
     var isBatteryIgnoring by remember {
@@ -596,6 +600,116 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // SECTION 2B: DOWNLOAD DEFAULTS (mirrors userscript defaults)
+            SettingsCard(title = "Download Defaults", icon = Icons.Default.Speed) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Preselects the quality picker and Quick downloads (card button / FAB / shared links). Explicit picks in the picker still win for that download.",
+                        fontSize = 11.sp,
+                        color = currentTheme.textSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DefaultsOptionRow(
+                        label = "Video resolution",
+                        options = DownloadDefaults.RESOLUTION_OPTIONS.map { (height, label) ->
+                            height.toString() to label
+                        },
+                        selectedKey = downloadDefaults.resolutionHeight.toString(),
+                        onSelect = { key -> key.toIntOrNull()?.let { DownloadDefaults.setResolution(context, it) } }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    DefaultsOptionRow(
+                        label = "Video format / codec",
+                        options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { it to it },
+                        selectedKey = downloadDefaults.videoCodec,
+                        onSelect = { DownloadDefaults.setVideoCodec(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    DefaultsOptionRow(
+                        label = "Audio format",
+                        options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
+                            key to label.removePrefix("Audio format: ")
+                        },
+                        selectedKey = downloadDefaults.audioCodec,
+                        onSelect = { DownloadDefaults.setAudioCodec(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    DefaultsOptionRow(
+                        label = "Audio bitrate",
+                        options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
+                            key to label.removePrefix("Audio bitrate: ")
+                        },
+                        selectedKey = downloadDefaults.audioQuality,
+                        onSelect = { DownloadDefaults.setAudioQuality(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    DefaultsOptionRow(
+                        label = "Subtitles",
+                        options = DownloadDefaults.SUBTITLE_MODE_OPTIONS,
+                        selectedKey = downloadDefaults.subtitleMode,
+                        onSelect = { DownloadDefaults.setSubtitleMode(context, it) }
+                    )
+
+                    if (downloadDefaults.wantsSubtitles) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        DefaultsOptionRow(
+                            label = "English subtitle preference",
+                            options = DownloadDefaults.SUBTITLE_PREFERENCE_OPTIONS.map { (key, label) ->
+                                key to label.removePrefix("English: ")
+                            },
+                            selectedKey = downloadDefaults.subtitlePreference,
+                            onSelect = { DownloadDefaults.setSubtitlePreference(context, it) }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DefaultsSwitchRow(
+                        title = "Embed chapters",
+                        subtitle = "Include chapter markers when available",
+                        checked = downloadDefaults.embedChapters,
+                        onCheckedChange = { DownloadDefaults.setEmbedChapters(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DefaultsSwitchRow(
+                        title = "Prefix playlist numbers",
+                        subtitle = "Number tracks 01, 02... in playlist order",
+                        checked = downloadDefaults.numberPrefix,
+                        onCheckedChange = { DownloadDefaults.setNumberPrefix(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DefaultsSwitchRow(
+                        title = "Show quick download button",
+                        subtitle = "One-tap button on YouTube video and playlist pages",
+                        checked = downloadDefaults.showQuickButton,
+                        onCheckedChange = { DownloadDefaults.setShowQuickButton(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    DefaultsOptionRow(
+                        label = "Video card button action",
+                        options = DownloadDefaults.CARD_ACTION_OPTIONS,
+                        selectedKey = downloadDefaults.cardActionMode,
+                        onSelect = { DownloadDefaults.setCardActionMode(context, it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Subtitle tracks are embedded as a soft subtitle stream inside the merged file. yt-dlp handles subtitles as fallback when the direct caption fetch or native merge cannot run.",
+                        fontSize = 10.sp,
+                        color = currentTheme.textMuted
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
             // SECTION 2: BROWSER & PRIVACY
             SettingsCard(title = "Browser & Playback", icon = Icons.Default.Block) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -911,10 +1025,44 @@ fun SettingsScreen(
                         Text("Copy Debug Diagnostics", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                runCatching { DebugReportBuilder.clear(context) }
+                                    .onSuccess {
+                                        Toast.makeText(
+                                            context,
+                                            "Debug logs cleared",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    .onFailure { error ->
+                                        Toast.makeText(
+                                            context,
+                                            "Could not clear debug logs: ${error.message ?: "unknown error"}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = currentTheme.pillTrackBg,
+                            contentColor = currentTheme.textPrimary
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Clear Debug Logs", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
                     Spacer(modifier = Modifier.height(6.dp))
 
                     Text(
-                        text = "Copies client, quality, per-client failures, fallback chain and timestamps for recent downloads. Tokens, signatures and cookies are redacted.",
+                        text = "Copies a compact timeline: engine/fallback decisions, token state, queue pickup delay, timings and errors for recent tasks. Tokens, signatures and cookies are redacted. Clear removes saved task/queue logs.",
                         fontSize = 10.sp,
                         color = currentTheme.textMuted
                     )
@@ -968,6 +1116,96 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
         }
+    }
+}
+
+@Composable
+private fun DefaultsOptionRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    selectedKey: String,
+    onSelect: (String) -> Unit
+) {
+    val theme = AppTheme.colors
+    val accent = AppTheme.accent
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            color = theme.textPrimary
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            options.forEach { (key, text) ->
+                val selected = key == selectedKey
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) accent.color else theme.pillBg,
+                    border = BorderStroke(1.dp, if (selected) accent.color else theme.dividerColor),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(key) }
+                ) {
+                    Text(
+                        text = text,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) accent.text else theme.textSecondary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DefaultsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val theme = AppTheme.colors
+    val accent = AppTheme.accent
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                color = theme.textPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = theme.textSecondary
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = accent.text,
+                checkedTrackColor = accent.color,
+                uncheckedThumbColor = theme.textMuted,
+                uncheckedTrackColor = theme.pillBg
+            )
+        )
     }
 }
 

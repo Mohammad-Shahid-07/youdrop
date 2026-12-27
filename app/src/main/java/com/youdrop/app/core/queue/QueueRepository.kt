@@ -8,6 +8,7 @@ import androidx.work.WorkManager
 import com.youdrop.app.core.database.AppDatabase
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DebugEventLog
 import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.extractor.DownloadRequestSpec
@@ -15,16 +16,22 @@ import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailStore
 import com.youdrop.app.core.worker.DownloadNotificationManager
+import com.youdrop.app.core.worker.DownloadQueueService
 import com.youdrop.app.core.worker.DownloadQueueWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import timber.log.Timber
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class QueueRepository(private val context: Context) {
 
@@ -32,6 +39,34 @@ class QueueRepository(private val context: Context) {
     private val dao = database.downloadDao()
     private val workManager = WorkManager.getInstance(context)
     private val scope = CoroutineScope(Dispatchers.IO)
+
+    // Every user control transition (pause/resume/retry/delete/pauseAll/resumeAll) runs in
+    // submission order on one serialized lane. Previously each launched independently on IO and
+    // a late PAUSED write could land after a resume's PENDING write, leaving the row stuck PAUSED
+    // ("Download will start in a moment") or re-pausing a freshly resumed task.
+    private val controlDispatcher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "youdrop-queue-control").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+    private val controlScope = CoroutineScope(SupervisorJob() + controlDispatcher)
+    private val controlMutex = Mutex()
+
+    private fun runControl(action: suspend () -> Unit) {
+        controlScope.launch {
+            controlMutex.withLock { action() }
+        }
+    }
+
+    private suspend fun logTaskDiag(taskId: String, tag: String, message: String) {
+        runCatching {
+            dao.appendDiagnostics(
+                taskId,
+                DownloadDiagnostics.format(
+                    message = DownloadDiagnostics.redact(message),
+                    tag = tag
+                )
+            )
+        }
+    }
 
     val allTasks: Flow<List<DownloadTaskEntity>> = dao.getAllTasksFlow()
     val activeTasks: Flow<List<DownloadTaskEntity>> = dao.getActiveTasksFlow()
@@ -46,8 +81,24 @@ class QueueRepository(private val context: Context) {
         }
     }
 
+    /** True when a task for [url] is already pending or actively downloading. */
+    suspend fun isAlreadyQueued(url: String): Boolean {
+        return runCatching { dao.countActiveByUrl(url) > 0 }.getOrDefault(false)
+    }
+
     fun enqueue(spec: DownloadRequestSpec) {
         scope.launch {
+            DebugEventLog.record(
+                context,
+                "queue",
+                "enqueue requested type=${spec.mediaType} batch=${spec.isBatch} id=${spec.id.take(8)}"
+            )
+            val activeUrls = runCatching { dao.getActiveUrls().toSet() }.getOrDefault(emptySet())
+            if (!spec.isBatch && activeUrls.contains(spec.url)) {
+                DebugEventLog.record(context, "queue", "duplicate skipped url=${spec.url.take(64)}")
+                Timber.i("QueueRepository: Skipped duplicate active single download: %s", spec.url)
+                return@launch
+            }
             val sponsorJson = spec.sponsorSegments.takeIf { it.isNotEmpty() }?.let { segs ->
                 segs.joinToString(";") { "${it.first}-${it.second}" }
             }
@@ -57,7 +108,13 @@ class QueueRepository(private val context: Context) {
             if (spec.isBatch) {
                 if (spec.batchItems.isNotEmpty()) {
                     // Bulk insert pre-selected playlist items with genuine titles and thumbnails
-                    val entities = spec.batchItems.mapIndexed { index, item ->
+                    val batchItemsToQueue = spec.batchItems.filterNot { activeUrls.contains(it.url) }
+                    if (batchItemsToQueue.isEmpty()) {
+                        DebugEventLog.record(context, "queue", "duplicate skipped all ${spec.batchItems.size} batch items")
+                        Timber.i("QueueRepository: Skipped batch; all %d items already queued", spec.batchItems.size)
+                        return@launch
+                    }
+                    val entities = batchItemsToQueue.mapIndexed { index, item ->
                         val itemBytes = estimateItemBytes(
                             isAudio = spec.mediaType == "AUDIO",
                             targetHeight = spec.targetHeight,
@@ -88,6 +145,12 @@ class QueueRepository(private val context: Context) {
                             sponsorSegmentsJson = sponsorJson,
                             embedSubtitles = spec.embedSubtitles,
                             embedChapters = spec.embedChapters,
+                            subtitleLanguages = spec.subtitleLanguages,
+                            writeAutoSubtitles = spec.writeAutoSubtitles,
+                            saveSubtitleFile = spec.saveSubtitleFile,
+                            subtitleUrl = null,
+                            subtitleLanguage = spec.subtitleLanguage,
+                            subtitleIsAuto = spec.subtitleIsAuto,
                             downloadFolder = spec.downloadFolder,
                             videoCodecPreference = spec.videoCodecPreference,
                             mergeAudioTrackId = spec.mergeAudioTrackId,
@@ -104,12 +167,18 @@ class QueueRepository(private val context: Context) {
                     prefetchThumbnails(entities)
                     Timber.i("QueueRepository: Enqueued %d batch items for playlist: %s", entities.size, spec.title)
                 } else if (spec.batchUrls.isNotEmpty()) {
+                    val batchUrlsToQueue = spec.batchUrls.filterNot { activeUrls.contains(it) }
+                    if (batchUrlsToQueue.isEmpty()) {
+                        DebugEventLog.record(context, "queue", "duplicate skipped all ${spec.batchUrls.size} batch urls")
+                        Timber.i("QueueRepository: Skipped batch; all %d URLs already queued", spec.batchUrls.size)
+                        return@launch
+                    }
                     val defaultItemBytes = estimateItemBytes(
                         isAudio = spec.mediaType == "AUDIO",
                         targetHeight = spec.targetHeight,
                         durationSeconds = 240L
                     )
-                    val entities = spec.batchUrls.mapIndexed { index, url ->
+                    val entities = batchUrlsToQueue.mapIndexed { index, url ->
                         val itemVid = DualEngineMetadataResolver.extractVideoId(url)
                         val itemThumb = itemVid?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
                         DownloadTaskEntity(
@@ -135,6 +204,12 @@ class QueueRepository(private val context: Context) {
                             sponsorSegmentsJson = sponsorJson,
                             embedSubtitles = spec.embedSubtitles,
                             embedChapters = spec.embedChapters,
+                            subtitleLanguages = spec.subtitleLanguages,
+                            writeAutoSubtitles = spec.writeAutoSubtitles,
+                            saveSubtitleFile = spec.saveSubtitleFile,
+                            subtitleUrl = null,
+                            subtitleLanguage = spec.subtitleLanguage,
+                            subtitleIsAuto = spec.subtitleIsAuto,
                             downloadFolder = spec.downloadFolder,
                             videoCodecPreference = spec.videoCodecPreference,
                             mergeAudioTrackId = spec.mergeAudioTrackId,
@@ -180,6 +255,12 @@ class QueueRepository(private val context: Context) {
                     sponsorSegmentsJson = sponsorJson,
                     embedSubtitles = spec.embedSubtitles,
                     embedChapters = spec.embedChapters,
+                    subtitleLanguages = spec.subtitleLanguages,
+                    writeAutoSubtitles = spec.writeAutoSubtitles,
+                    saveSubtitleFile = spec.saveSubtitleFile,
+                    subtitleUrl = spec.subtitleUrl,
+                    subtitleLanguage = spec.subtitleLanguage,
+                    subtitleIsAuto = spec.subtitleIsAuto,
                     downloadFolder = spec.downloadFolder,
                     resolvedVideoStreamUrl = spec.resolvedVideoStreamUrl,
                     resolvedAudioStreamUrl = spec.resolvedAudioStreamUrl,
@@ -209,7 +290,9 @@ class QueueRepository(private val context: Context) {
                 Timber.i("QueueRepository: Enqueued single download: %s [%s] with thumb: %s", spec.title, spec.formatSelector, effectiveThumb)
             }
 
-            // Trigger WorkManager UIDT sequential execution
+            // Start immediately via the dataSync foreground service; WorkManager remains the
+            // durable fallback for process death / blocked background starts.
+            DebugEventLog.record(context, "queue", "enqueue committed id=${spec.id.take(8)}")
             startQueueWorker()
         }
     }
@@ -266,6 +349,7 @@ class QueueRepository(private val context: Context) {
         try {
             val playlistInfo = PlaylistInfo.getInfo(ServiceList.YouTube, spec.url)
             val items = playlistInfo.relatedItems
+            val activeUrls = runCatching { dao.getActiveUrls().toSet() }.getOrDefault(emptySet())
             val queueGroupTimestamp = System.currentTimeMillis()
             val entities = items.mapIndexedNotNull { index, item ->
                 val cleanUrl = when {
@@ -274,6 +358,7 @@ class QueueRepository(private val context: Context) {
                     item.url.startsWith("/") -> "https://www.youtube.com${item.url}"
                     else -> "https://www.youtube.com/watch?v=${item.url}"
                 } ?: return@mapIndexedNotNull null
+                if (activeUrls.contains(cleanUrl)) return@mapIndexedNotNull null
 
                 val itemBytes = estimateItemBytes(
                     isAudio = spec.mediaType == "AUDIO",
@@ -302,6 +387,12 @@ class QueueRepository(private val context: Context) {
                     cutSponsor = spec.cutSponsor,
                     embedSubtitles = spec.embedSubtitles,
                     embedChapters = spec.embedChapters,
+                    subtitleLanguages = spec.subtitleLanguages,
+                    writeAutoSubtitles = spec.writeAutoSubtitles,
+                    saveSubtitleFile = spec.saveSubtitleFile,
+                    subtitleUrl = null,
+                    subtitleLanguage = spec.subtitleLanguage,
+                    subtitleIsAuto = spec.subtitleIsAuto,
                     videoCodecPreference = spec.videoCodecPreference,
                     mergeAudioTrackId = spec.mergeAudioTrackId,
                     mergeAudioTrackName = spec.mergeAudioTrackName,
@@ -340,6 +431,12 @@ class QueueRepository(private val context: Context) {
                 cutSponsor = spec.cutSponsor,
                 embedSubtitles = spec.embedSubtitles,
                 embedChapters = spec.embedChapters,
+                subtitleLanguages = spec.subtitleLanguages,
+                writeAutoSubtitles = spec.writeAutoSubtitles,
+                saveSubtitleFile = spec.saveSubtitleFile,
+                subtitleUrl = null,
+                subtitleLanguage = spec.subtitleLanguage,
+                subtitleIsAuto = spec.subtitleIsAuto,
                 videoCodecPreference = spec.videoCodecPreference,
                 mergeAudioExtension = spec.mergeAudioExtension
             )
@@ -348,90 +445,240 @@ class QueueRepository(private val context: Context) {
     }
 
     fun startQueueWorker() {
+        // Bypass JobScheduler's 2-4 minute expedited-job quota delays with an immediate
+        // user-initiated dataSync foreground service. WorkManager is still enqueued as the
+        // durable fallback (process death, reboot, background-restricted start).
+        val immediate = DownloadQueueService.requestStart(context)
+        DebugEventLog.record(context, "queue", "start requested immediate=$immediate")
         scope.launch {
-            val activeCount = dao.getActiveDownloadingCount()
-            // Always KEEP so existing live worker and active downloads are never cancelled mid-flight
-            val policy = ExistingWorkPolicy.KEEP
-            val request = OneTimeWorkRequestBuilder<DownloadQueueWorker>()
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .build()
-
-            workManager.enqueueUniqueWork(
-                WORK_NAME,
-                policy,
-                request
+            val activeCount = runCatching { dao.getActiveDownloadingCount() }.getOrDefault(0)
+            DebugEventLog.record(
+                context,
+                "queue",
+                "workmanager fallback enqueue active=$activeCount immediate=$immediate"
             )
-            Timber.d("QueueRepository: Scheduled OneTimeWorkRequest for DownloadQueueWorker (activeCount=%d, policy=%s)", activeCount, policy)
+            // Always KEEP so an existing live worker and active downloads are never cancelled.
+            enqueueWorkManagerFallback(context)
+            Timber.d(
+                "QueueRepository: Queue start requested (immediate=%b, activeCount=%d)",
+                immediate,
+                activeCount
+            )
         }
     }
 
     fun pauseTask(taskId: String) {
-        DownloadEngineExecutor.pauseTask(taskId)
-        DownloadQueueWorker.cancelJob(taskId)
-        scope.launch {
-            val updatedRows = dao.updateStatusIfNotTerminal(taskId, TaskStatus.PAUSED)
+        runControl {
+            val before = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            val artifacts = runCatching {
+                DownloadEngineExecutor.inspectResumeArtifacts(context, taskId).summary
+            }.getOrNull()
+            DebugEventLog.record(
+                context,
+                "control",
+                "pause requested task=${taskId.take(8)} status=${before?.status}"
+            )
+            logTaskDiag(
+                taskId,
+                "pause",
+                "requested previous=${before?.status} progress=${before?.progressPercent?.toInt()}% " +
+                    "downloaded=${before?.downloadedBytes} ${artifacts.orEmpty()}"
+            )
+            val killed = DownloadEngineExecutor.pauseTask(taskId)
+            DownloadQueueWorker.cancelJob(taskId)
+            val updatedRows = runCatching { dao.pauseTask(taskId) }.getOrDefault(0)
+            val after = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "pause",
+                "applied rows=$updatedRows status=${after?.status} progress=${after?.progressPercent?.toInt()}% " +
+                    "downloaded=${after?.downloadedBytes} processKilled=$killed ${artifacts.orEmpty()}"
+            )
+            DebugEventLog.record(
+                context,
+                "control",
+                "pause applied task=${taskId.take(8)} rows=$updatedRows status=${after?.status}"
+            )
             if (updatedRows > 0) {
-                dao.getTaskById(taskId)?.let { task ->
+                after?.let { task ->
                     DownloadNotificationManager.postStatusNotification(context, task)
                 }
                 Timber.i("QueueRepository: Paused task %s", taskId)
+            } else {
+                Timber.i("QueueRepository: Pause had no effect for %s (status=%s)", taskId, after?.status)
             }
         }
     }
 
     fun pauseAll() {
-        DownloadEngineExecutor.pauseAllTasks()
-        DownloadQueueWorker.cancelAllJobs()
-        scope.launch {
-            dao.pauseAllTasks()
-            Timber.i("QueueRepository: Paused all active tasks")
+        runControl {
+            val inFlight = runCatching { dao.getInFlightTasks() }.getOrDefault(emptyList())
+            val active = inFlight.filter {
+                it.status == TaskStatus.PENDING || it.status == TaskStatus.DOWNLOADING ||
+                    it.status == TaskStatus.MERGING || it.status == TaskStatus.EXPANDING
+            }
+            DebugEventLog.record(context, "control", "pauseAll requested active=${active.size}")
+            active.forEach { task ->
+                val artifacts = runCatching {
+                    DownloadEngineExecutor.inspectResumeArtifacts(context, task.id).summary
+                }.getOrNull()
+                logTaskDiag(
+                    task.id,
+                    "pause",
+                    "requested (pauseAll) previous=${task.status} progress=${task.progressPercent.toInt()}% " +
+                        "downloaded=${task.downloadedBytes} ${artifacts.orEmpty()}"
+                )
+            }
+            DownloadEngineExecutor.pauseAllTasks()
+            DownloadQueueWorker.cancelAllJobs()
+            val rows = runCatching { dao.pauseAllTasks() }.getOrDefault(0)
+            active.forEach { task ->
+                logTaskDiag(
+                    task.id,
+                    "pause",
+                    "applied (pauseAll) rows=$rows progress=${task.progressPercent.toInt()}% downloaded=${task.downloadedBytes}"
+                )
+            }
+            DebugEventLog.record(context, "control", "pauseAll applied rows=$rows")
+            Timber.i("QueueRepository: Paused all active tasks (rows=%d)", rows)
         }
     }
 
     fun resumeTask(taskId: String) {
-        DownloadEngineExecutor.resumeTask(taskId)
-        scope.launch {
-            val updatedRows = dao.updateStatusIfNotTerminal(taskId, TaskStatus.PENDING)
+        runControl {
+            val before = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            val artifacts = runCatching {
+                DownloadEngineExecutor.inspectResumeArtifacts(context, taskId)
+            }.getOrNull()
+            DebugEventLog.record(
+                context,
+                "control",
+                "resume requested task=${taskId.take(8)} status=${before?.status}"
+            )
+            logTaskDiag(
+                taskId,
+                "resume",
+                "requested previous=${before?.status} progress=${before?.progressPercent?.toInt()}% " +
+                    "downloaded=${before?.downloadedBytes} ${artifacts?.summary ?: "artifacts=unavailable"}"
+            )
+            DownloadEngineExecutor.resumeTask(taskId)
+            if (before?.status == TaskStatus.FAILED) {
+                // A FAILED task shown with the retry/resume control must actually restart; the
+                // scoped resume query only touches PAUSED rows, so route FAILED through a full
+                // retry reset (progress cleared, error cleared, back to PENDING + queue wake).
+                val rows = runCatching { dao.resetForRetry(taskId) }.getOrDefault(0)
+                val afterReset = runCatching { dao.getTaskById(taskId) }.getOrNull()
+                logTaskDiag(
+                    taskId,
+                    "resume",
+                    "routed FAILED task to retry reset rows=$rows newStatus=${afterReset?.status} " +
+                        "progress=${afterReset?.progressPercent?.toInt()}% ${artifacts?.summary.orEmpty()}"
+                )
+                DebugEventLog.record(
+                    context,
+                    "control",
+                    "resume(FAILED->retry) task=${taskId.take(8)} rows=$rows status=${afterReset?.status}"
+                )
+                if (rows > 0) startQueueWorker()
+                Timber.i("QueueRepository: Resume routed FAILED task %s to retry (rows=%d)", taskId, rows)
+                return@runControl
+            }
+            val updatedRows = runCatching { dao.resumeTask(taskId) }.getOrDefault(0)
+            val after = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "resume",
+                "applied rows=$updatedRows previous=${before?.status} newStatus=${after?.status} " +
+                    "progress=${after?.progressPercent?.toInt()}% resumable=${artifacts?.hasPartial == true} " +
+                    "${artifacts?.summary.orEmpty()}"
+            )
+            DebugEventLog.record(
+                context,
+                "control",
+                "resume applied task=${taskId.take(8)} rows=$updatedRows status=${after?.status}"
+            )
             if (updatedRows > 0) {
                 startQueueWorker()
                 Timber.i("QueueRepository: Resumed task %s", taskId)
+            } else if (after?.status == TaskStatus.PENDING) {
+                // Already resumed (or reset) by an earlier action; make sure the runner is awake.
+                startQueueWorker()
+                Timber.i("QueueRepository: Resume re-awoke queue for already-PENDING task %s", taskId)
+            } else {
+                Timber.i("QueueRepository: Resume had no effect for %s (status=%s)", taskId, after?.status)
             }
         }
     }
 
     fun resumeAll() {
-        DownloadEngineExecutor.resumeAllTasks()
-        scope.launch {
-            dao.resumeAllTasks()
-            startQueueWorker()
-            Timber.i("QueueRepository: Resumed all paused tasks")
+        runControl {
+            val paused = runCatching {
+                dao.getInFlightTasks().filter { it.status == TaskStatus.PAUSED }
+            }.getOrDefault(emptyList())
+            paused.forEach { task ->
+                val artifacts = runCatching {
+                    DownloadEngineExecutor.inspectResumeArtifacts(context, task.id).summary
+                }.getOrNull()
+                logTaskDiag(
+                    task.id,
+                    "resume",
+                    "requested (resumeAll) previous=PAUSED progress=${task.progressPercent.toInt()}% " +
+                        "downloaded=${task.downloadedBytes} ${artifacts.orEmpty()}"
+                )
+            }
+            DownloadEngineExecutor.resumeAllTasks()
+            val rows = runCatching { dao.resumeAllTasks() }.getOrDefault(0)
+            DebugEventLog.record(context, "control", "resumeAll applied rows=$rows")
+            if (rows > 0) {
+                startQueueWorker()
+            }
+            Timber.i("QueueRepository: Resumed all paused tasks (rows=%d)", rows)
         }
     }
 
     fun retryTask(taskId: String) {
-        DownloadEngineExecutor.resumeTask(taskId)
-        scope.launch {
-            dao.resetForRetry(taskId)
-            startQueueWorker()
-            Timber.i("QueueRepository: Retried task %s", taskId)
+        runControl {
+            val before = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "retry",
+                "requested previous=${before?.status} progress=${before?.progressPercent?.toInt()}% " +
+                    "downloaded=${before?.downloadedBytes}"
+            )
+            DownloadEngineExecutor.resumeTask(taskId)
+            val rows = runCatching { dao.resetForRetry(taskId) }.getOrDefault(0)
+            val after = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "retry",
+                "applied rows=$rows newStatus=${after?.status} progress=${after?.progressPercent?.toInt()}%"
+            )
+            DebugEventLog.record(
+                context,
+                "control",
+                "retry started task=${taskId.take(8)} rows=$rows status=${after?.status}"
+            )
+            if (rows > 0) startQueueWorker()
+            Timber.i("QueueRepository: Retried task %s (rows=%d)", taskId, rows)
         }
     }
 
     fun cancelTask(taskId: String) {
-        DownloadEngineExecutor.cancelTask(context, taskId)
-        DownloadQueueWorker.cancelJob(taskId)
-        DownloadNotificationManager.cancelProgressNotification(context, taskId)
-        scope.launch {
+        runControl {
+            DownloadEngineExecutor.cancelTask(context, taskId)
+            DownloadQueueWorker.cancelJob(taskId)
+            DownloadNotificationManager.cancelProgressNotification(context, taskId)
             dao.deleteTask(taskId)
             Timber.i("QueueRepository: Cancelled and deleted task %s", taskId)
         }
     }
 
     fun resetInterruptedTasks() {
-        scope.launch {
-            val interruptedCount = dao.countInterruptedTasks()
+        runControl {
+            val interruptedCount = runCatching { dao.countInterruptedTasks() }.getOrDefault(0)
             if (interruptedCount > 0) {
                 dao.resetInterruptedTasks()
+                DebugEventLog.record(context, "control", "reset interrupted rows=$interruptedCount")
                 startQueueWorker()
                 Timber.i("QueueRepository: Reset and re-queued %d interrupted task(s)", interruptedCount)
             }
@@ -439,7 +686,7 @@ class QueueRepository(private val context: Context) {
     }
 
     fun deleteTask(taskId: String) {
-        scope.launch {
+        runControl {
             val task = dao.getTaskById(taskId)
             DownloadEngineExecutor.cancelTask(context, taskId)
             dao.deleteTask(taskId)
@@ -476,6 +723,28 @@ class QueueRepository(private val context: Context) {
 
     companion object {
         const val WORK_NAME = "youdrop_download_queue"
+
+        /** Schedules the WorkManager fallback runner without requiring a QueueRepository instance. */
+        fun enqueueWorkManagerFallback(context: Context) {
+            val appContext = context.applicationContext
+            runCatching {
+                val request = OneTimeWorkRequestBuilder<DownloadQueueWorker>()
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    .build()
+                WorkManager.getInstance(appContext).enqueueUniqueWork(
+                    WORK_NAME,
+                    ExistingWorkPolicy.KEEP,
+                    request
+                )
+            }.onFailure { error ->
+                DebugEventLog.record(
+                    appContext,
+                    "queue",
+                    "workmanager enqueue failed: ${error.javaClass.simpleName}: ${error.message}"
+                )
+                Timber.w(error, "QueueRepository: Could not enqueue WorkManager fallback")
+            }
+        }
 
         @Volatile
         private var INSTANCE: QueueRepository? = null

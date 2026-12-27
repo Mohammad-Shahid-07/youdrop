@@ -111,6 +111,7 @@ object FastDirectDownloader {
         videoSource: DirectStreamSource? = null,
         audioSource: DirectStreamSource? = null,
         concurrency: Int = PARALLEL_CONNECTIONS,
+        onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (
             percent: Int,
             downloadedBytes: Long,
@@ -183,6 +184,7 @@ object FastDirectDownloader {
                             emitProgress(true)
                         }
                     },
+                    onDiag = onDiag,
                     onBytesRead = { bytesJustRead ->
                         downloadedAtomic.addAndGet(bytesJustRead)
                         emitProgress(false)
@@ -198,6 +200,7 @@ object FastDirectDownloader {
                     throw kotlinx.coroutines.CancellationException("Task $taskId was paused before finalizing")
                 }
                 SegmentResumeState.delete(stateFile)
+                runCatching { File(parentDir, partialFile.name + ".identity").delete() }
                 if (outputFile.exists() && !outputFile.delete()) {
                     error("Could not replace existing output file ${outputFile.name}")
                 }
@@ -271,6 +274,7 @@ object FastDirectDownloader {
                             reportProgress(true)
                         }
                     },
+                    onDiag = { line -> onDiag("video: $line") },
                     onBytesRead = { delta ->
                         downloadedAtomic.addAndGet(delta)
                         reportProgress(false)
@@ -297,6 +301,7 @@ object FastDirectDownloader {
                             reportProgress(true)
                         }
                     },
+                    onDiag = { line -> onDiag("audio: $line") },
                     onBytesRead = { delta ->
                         downloadedAtomic.addAndGet(delta)
                         reportProgress(false)
@@ -353,6 +358,8 @@ object FastDirectDownloader {
             // Only a finished file clears the byte maps and the stream partials.
             SegmentResumeState.delete(videoStateFile)
             SegmentResumeState.delete(audioStateFile)
+            runCatching { File(parentDir, tempVideo.name + ".identity").delete() }
+            runCatching { File(parentDir, tempAudio.name + ".identity").delete() }
             runCatching { tempVideo.delete() }
             runCatching { tempAudio.delete() }
 
@@ -373,18 +380,35 @@ object FastDirectDownloader {
         activeConns: AtomicInteger,
         onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
         onResumedBytes: (Long) -> Unit = {},
+        onDiag: suspend (String) -> Unit = {},
         onBytesRead: (Long) -> Unit
     ) = coroutineScope {
         if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
             throw kotlinx.coroutines.CancellationException("Task $taskId was paused")
         }
 
-        // Unknown length (no clen=, no Content-Length): a byte map is impossible, so stream once
-        // and accept that this particular stream cannot be resumed.
-        if (totalBytes <= 0L) {
+        var effectiveTotal = totalBytes
+        if (effectiveTotal <= 0L) {
+            val savedTotal = SegmentResumeState.readSavedTotalBytes(stateFile)
+            if (savedTotal != null && savedTotal > 0L) {
+                effectiveTotal = savedTotal
+                onDiag("${targetFile.name}: length probe failed; using saved segment-state total=$savedTotal")
+            }
+        }
+
+        // Unknown length (no clen=, no Content-Length, no saved state): stream sequentially with
+        // open-ended Range resume so a paused partial part file is appended instead of overwritten.
+        if (effectiveTotal <= 0L) {
             activeConns.incrementAndGet()
             try {
-                downloadByteRange(taskId, url, source, targetFile, startByte = 0L, endByte = -1L, onBytesRead = onBytesRead)
+                downloadUnknownLengthResumable(
+                    taskId = taskId,
+                    url = url,
+                    source = source,
+                    targetFile = targetFile,
+                    onDiag = onDiag,
+                    onBytesRead = onBytesRead
+                )
                 onSegmentProgress(0, 1f)
             } finally {
                 activeConns.decrementAndGet()
@@ -393,27 +417,46 @@ object FastDirectDownloader {
         }
 
         // One socket for tiny streams (<= 2 MB), IDM-style parallel ranges above it.
-        val requestedSegments = if (totalBytes <= 2L * 1024L * 1024L) 1 else parallelCount.coerceAtLeast(1)
+        val requestedSegments = if (effectiveTotal <= 2L * 1024L * 1024L) 1 else parallelCount.coerceAtLeast(1)
         if (!targetFile.exists()) {
             // Byte offsets recorded for a temp file that is gone cannot be restored safely.
             SegmentResumeState.delete(stateFile)
         }
+        val partBytesBefore = if (targetFile.exists()) targetFile.length() else 0L
+        val stateBytesBefore = if (stateFile.exists()) stateFile.length() else 0L
+        val notes = mutableListOf<String>()
+        val streamId = SegmentResumeState.streamIdentity(url, effectiveTotal, source?.formatId)
         val resume = SegmentResumeState.open(
             stateFile = stateFile,
-            streamId = SegmentResumeState.streamIdentity(url, totalBytes),
-            totalBytes = totalBytes,
-            planned = SegmentResumeState.plan(totalBytes, requestedSegments)
+            streamId = streamId,
+            totalBytes = effectiveTotal,
+            planned = SegmentResumeState.plan(effectiveTotal, requestedSegments),
+            onMessage = { notes.add(it) }
         )
-        if (resume.downloadedTotal() == 0L && targetFile.exists() && targetFile.length() > 0L) {
+        val restoredBytes = resume.downloadedTotal()
+        if (restoredBytes > 0L) {
+            onDiag(
+                "${targetFile.name}: resume restored $restoredBytes/$effectiveTotal bytes " +
+                    "(partBytes=$partBytesBefore stateBytes=$stateBytesBefore id=$streamId)"
+            )
+        } else {
+            onDiag(
+                "${targetFile.name}: fresh start 0/$effectiveTotal bytes " +
+                    "(partBytes=$partBytesBefore stateBytes=$stateBytesBefore id=$streamId " +
+                    "${notes.joinToString("; ").ifBlank { "state had no saved segments" }})"
+            )
+        }
+        if (restoredBytes == 0L && targetFile.exists() && targetFile.length() > 0L) {
             // Fresh map over a stale/foreign `.part` (rotated format id or leftover bytes):
             // truncate so old trailing bytes can never survive behind the rewritten ranges.
+            onDiag("${targetFile.name}: truncating stale partial bytes=${targetFile.length()}")
             RandomAccessFile(targetFile, "rw").use { it.setLength(0L) }
         }
 
         // Paint the restored byte map before the first socket opens so the UI resumes at the real
         // percentage instead of dropping to zero.
         resume.segments.indices.forEach { index -> onSegmentProgress(index, resume.fraction(index)) }
-        resume.downloadedTotal().takeIf { it > 0L }?.let(onResumedBytes)
+        restoredBytes.takeIf { it > 0L }?.let(onResumedBytes)
 
         try {
             resume.segments.mapIndexed { index, segment ->
@@ -455,6 +498,120 @@ object FastDirectDownloader {
         } finally {
             // Pause/cancellation lands here too: flush the byte map so the next run continues.
             resume.persist(force = true)
+        }
+    }
+
+    /**
+     * Sequential fallback for streams whose length cannot be probed. Partial bytes are appended
+     * with an open-ended `Range: bytes=<n>-` request (verified with 206 + Content-Range) instead
+     * of overwriting the `.part` from byte 0. If the server ignores Range (200), the partial is
+     * truncated and the stream restarts, and diagnostics record that exact reason.
+     */
+    private suspend fun downloadUnknownLengthResumable(
+        taskId: String?,
+        url: String,
+        source: DirectStreamSource?,
+        targetFile: File,
+        onDiag: suspend (String) -> Unit,
+        onBytesRead: (Long) -> Unit
+    ) {
+        val identityFile = File(targetFile.parentFile, targetFile.name + ".identity")
+        val currentIdentity = SegmentResumeState.streamIdentity(url, 0L, source?.formatId)
+        var existing = if (targetFile.exists()) targetFile.length() else 0L
+        if (existing > 0L) {
+            val savedIdentity = runCatching { if (identityFile.isFile) identityFile.readText().trim() else null }.getOrNull()
+            if (savedIdentity != currentIdentity) {
+                onDiag(
+                    "${targetFile.name}: unknown-length partial bytes=$existing has no matching identity " +
+                        "(state=${savedIdentity ?: "none"} current=$currentIdentity); restarting from byte 0"
+                )
+                runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(0L) } }
+                existing = 0L
+            } else {
+                onDiag("${targetFile.name}: unknown stream length; trying open-ended Range resume from byte $existing")
+            }
+        } else {
+            onDiag("${targetFile.name}: unknown stream length; starting from byte 0")
+        }
+        runCatching {
+            targetFile.parentFile?.mkdirs()
+            identityFile.writeText(currentIdentity)
+        }
+
+        var attempt = 0
+        while (true) {
+            attempt++
+            val startByte = if (targetFile.exists()) targetFile.length() else 0L
+            val reqBuilder = createStreamRequestBuilder(url, source)
+            if (startByte > 0L) reqBuilder.addHeader("Range", "bytes=$startByte-")
+            try {
+                streamHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (response.code == 403 || response.code == 410) {
+                        throw StreamUrlDeadException("Stream URL rejected (HTTP ${response.code})")
+                    }
+                    if (!response.isSuccessful) error("Stream HTTP error: ${response.code}")
+                    val body = response.body ?: error("Empty stream body")
+                    var append = false
+                    if (startByte > 0L) {
+                        if (response.code == 206) {
+                            val rangeStart = response.header("Content-Range")
+                                ?.substringAfter("bytes ", "")
+                                ?.substringBefore("-")
+                                ?.trim()
+                                ?.toLongOrNull()
+                            if (rangeStart != null && rangeStart != startByte) {
+                                onDiag(
+                                    "${targetFile.name}: open-ended Range mismatch start=$rangeStart " +
+                                        "expected=$startByte; restarting from byte 0"
+                                )
+                                append = false
+                            } else {
+                                append = true
+                                onDiag("${targetFile.name}: open-ended resume accepted at byte $startByte")
+                            }
+                        } else {
+                            onDiag(
+                                "${targetFile.name}: server ignored open-ended Range " +
+                                    "(HTTP ${response.code}); restarting from byte 0"
+                            )
+                            append = false
+                        }
+                    }
+                    RandomAccessFile(targetFile, "rw").use { raf ->
+                        if (append) {
+                            raf.seek(startByte)
+                        } else {
+                            raf.setLength(0L)
+                            raf.seek(0L)
+                        }
+                        val buffer = ByteArray(64 * 1024)
+                        val input = body.byteStream()
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            coroutineContext.ensureActive()
+                            if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
+                                throw kotlinx.coroutines.CancellationException("Task $taskId was paused")
+                            }
+                            raf.write(buffer, 0, read)
+                            onBytesRead(read.toLong())
+                        }
+                    }
+                    return
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: StreamUrlDeadException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt >= 3) throw e
+                val nowBytes = if (targetFile.exists()) targetFile.length() else 0L
+                onDiag(
+                    "${targetFile.name}: open-ended stream interrupted at byte $nowBytes " +
+                        "(${e.javaClass.simpleName}: ${e.message}); retrying attempt ${attempt + 1}/3"
+                )
+                delay(250L * attempt)
+            }
         }
     }
 

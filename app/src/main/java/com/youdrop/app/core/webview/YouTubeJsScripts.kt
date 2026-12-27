@@ -168,6 +168,176 @@ object YouTubeJsScripts {
 
     var lastPlayerRequestClientName = '';
     var lastCapturedPoToken = '';
+    var lastSentPlaybackPot = '';
+    var lastSentPoDiagKey = '';
+    var poWpcScanAttempts = 0;
+    var poDiag = {
+        playerReqs: 0,
+        playerReqKinds: {},
+        playerClients: {},
+        reqHasSid: false,
+        respHasSid: false,
+        respHasPot: false,
+        playbackReqs: 0,
+        playbackHasPot: false,
+        playbackClients: {},
+        bgStHr: '?',
+        hasWpc: false,
+        wpcPath: 'none'
+    };
+
+    function diagKeysCsv(map) {
+        var out = [];
+        for (var k in map) {
+            if (Object.prototype.hasOwnProperty.call(map, k) && k) out.push(k);
+        }
+        return out.length ? out.join(',') : '-';
+    }
+
+    function queryParamFromUrl(url, name) {
+        try {
+            if (!url || typeof url !== 'string') return '';
+            var re = new RegExp('[?&]' + name + '=([^&#]+)');
+            var match = re.exec(url);
+            if (!match || !match[1]) return '';
+            try { return decodeURIComponent(match[1]); } catch (e) { return match[1]; }
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function recordPlaybackUrl(url, sourceLabel) {
+        if (!url || typeof url !== 'string') return;
+        if (url.indexOf('googlevideo.com') === -1 || url.indexOf('/videoplayback') === -1) return;
+        poDiag.playbackReqs++;
+        var clientParam = queryParamFromUrl(url, 'c').toLowerCase();
+        if (clientParam && /^[a-z0-9_]{2,32}$/.test(clientParam)) {
+            poDiag.playbackClients[clientParam] = true;
+        }
+        var pot = queryParamFromUrl(url, 'pot');
+        if (pot) {
+            poDiag.playbackHasPot = true;
+            if (pot !== lastSentPlaybackPot) {
+                lastSentPlaybackPot = pot;
+                if (window.YouDropBridge && window.YouDropBridge.onVideoPlaybackPot) {
+                    try {
+                        window.YouDropBridge.onVideoPlaybackPot(pot, clientParam || 'mweb', sourceLabel || 'videoplayback_js');
+                    } catch (e) {}
+                }
+            }
+        }
+    }
+
+    function scanPerformancePlaybackEntries() {
+        try {
+            if (!window.performance || typeof window.performance.getEntriesByType !== 'function') return;
+            var entries = window.performance.getEntriesByType('resource');
+            if (!entries || !entries.length) return;
+            var startIdx = entries.length > 60 ? entries.length - 60 : 0;
+            for (var i = startIdx; i < entries.length; i++) {
+                var name = entries[i] && entries[i].name;
+                if (name && name.indexOf('googlevideo.com') !== -1 && name.indexOf('/videoplayback') !== -1) {
+                    var pot = queryParamFromUrl(name, 'pot');
+                    var c = queryParamFromUrl(name, 'c').toLowerCase();
+                    if (c && /^[a-z0-9_]{2,32}$/.test(c)) poDiag.playbackClients[c] = true;
+                    if (pot) {
+                        poDiag.playbackHasPot = true;
+                        if (pot !== lastSentPlaybackPot) {
+                            lastSentPlaybackPot = pot;
+                            if (window.YouDropBridge && window.YouDropBridge.onVideoPlaybackPot) {
+                                try {
+                                    window.YouDropBridge.onVideoPlaybackPot(pot, c || 'mweb', 'perf_resource');
+                                } catch (e) {}
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    function probeWebPoClientReadOnly() {
+        try {
+            var cfg = window.ytcfg;
+            if (cfg && typeof cfg.get === 'function') {
+                var exp = cfg.get('EXPERIMENT_FLAGS');
+                if (exp && Object.prototype.hasOwnProperty.call(exp, 'bg_st_hr')) {
+                    poDiag.bgStHr = exp.bg_st_hr ? 'yes' : 'no';
+                }
+            }
+        } catch (e) {}
+        if (poDiag.hasWpc) return;
+        try {
+            var topWin = window.top || window;
+            var direct = topWin['havuokmhhs-0'];
+            if (direct && direct.bevasrs && typeof direct.bevasrs.wpc === 'function') {
+                poDiag.hasWpc = true;
+                poDiag.wpcPath = 'direct';
+                return;
+            }
+            if (poWpcScanAttempts < 3) {
+                poWpcScanAttempts++;
+                var keys = Object.getOwnPropertyNames(topWin);
+                var limit = keys.length > 2000 ? 2000 : keys.length;
+                for (var i = 0; i < limit; i++) {
+                    try {
+                        var v = topWin[keys[i]];
+                        if (v && typeof v === 'object' && v.bevasrs && typeof v.bevasrs.wpc === 'function') {
+                            poDiag.hasWpc = true;
+                            poDiag.wpcPath = 'scan';
+                            return;
+                        }
+                    } catch (e) {}
+                }
+            }
+        } catch (e) {}
+    }
+
+    function reportPoDiagnostics(force) {
+        try {
+            scanPerformancePlaybackEntries();
+            probeWebPoClientReadOnly();
+            var kinds = diagKeysCsv(poDiag.playerReqKinds);
+            var clients = diagKeysCsv(poDiag.playerClients);
+            var pbClients = diagKeysCsv(poDiag.playbackClients);
+            var key = [
+                poDiag.playerReqs, kinds, clients,
+                poDiag.reqHasSid ? 1 : 0, poDiag.respHasSid ? 1 : 0, poDiag.respHasPot ? 1 : 0,
+                poDiag.playbackReqs, poDiag.playbackHasPot ? 1 : 0, pbClients,
+                poDiag.bgStHr, poDiag.hasWpc ? 1 : 0, poDiag.wpcPath
+            ].join('|');
+            if (!force && key === lastSentPoDiagKey) return;
+            lastSentPoDiagKey = key;
+            if (window.YouDropBridge && window.YouDropBridge.onPoDiagnostics) {
+                window.YouDropBridge.onPoDiagnostics(
+                    poDiag.playerReqs,
+                    kinds,
+                    clients,
+                    !!poDiag.reqHasSid,
+                    !!poDiag.respHasSid,
+                    !!poDiag.respHasPot,
+                    poDiag.playbackReqs,
+                    !!poDiag.playbackHasPot,
+                    pbClients,
+                    poDiag.bgStHr,
+                    !!poDiag.hasWpc,
+                    poDiag.wpcPath
+                );
+            }
+        } catch (e) {}
+    }
+
+    function recordPlayerReqDiag(kind, bodyObj) {
+        try {
+            poDiag.playerReqs++;
+            if (kind) poDiag.playerReqKinds[kind] = true;
+            var rc = clientNameFromPayload(bodyObj);
+            if (rc) poDiag.playerClients[String(rc).toLowerCase()] = true;
+            if (bodyObj && bodyObj.serviceIntegrityDimensions && bodyObj.serviceIntegrityDimensions.poToken) {
+                poDiag.reqHasSid = true;
+            }
+        } catch (e) {}
+    }
 
     function clientNameFromPayload(payload) {
         try {
@@ -178,19 +348,49 @@ object YouTubeJsScripts {
         }
     }
 
-    function extractTokensFromPayload(payload, fallbackClientName) {
+    function extractPotFromPlayerPayload(payload) {
+        try {
+            var streaming = payload && payload.streamingData;
+            if (!streaming) return null;
+            var lists = [];
+            if (streaming.adaptiveFormats && streaming.adaptiveFormats.length) lists.push(streaming.adaptiveFormats);
+            if (streaming.formats && streaming.formats.length) lists.push(streaming.formats);
+            for (var li = 0; li < lists.length; li++) {
+                var formats = lists[li];
+                for (var i = 0; i < formats.length; i++) {
+                    var url = formats[i] && formats[i].url;
+                    if (!url || typeof url !== 'string') continue;
+                    var pot = queryParamFromUrl(url, 'pot');
+                    if (pot) return pot;
+                }
+            }
+        } catch (e) {}
+        return null;
+    }
+
+    function extractTokensFromPayload(payload, fallbackClientName, isResponse) {
         if (!payload || typeof payload !== 'object') return;
         try {
             var poToken = null;
+            var potFromUrl = null;
             var visitorData = null;
             var clientName = null;
 
             if (payload.serviceIntegrityDimensions && payload.serviceIntegrityDimensions.poToken) {
                 poToken = payload.serviceIntegrityDimensions.poToken;
                 lastCapturedPoToken = poToken;
+                if (isResponse) poDiag.respHasSid = true;
+                else poDiag.reqHasSid = true;
+            }
+            potFromUrl = extractPotFromPlayerPayload(payload);
+            if (potFromUrl) {
+                poDiag.respHasPot = true;
+            }
+            if (payload.responseContext && payload.responseContext.visitorData) {
+                visitorData = payload.responseContext.visitorData;
             }
             if (payload.context && payload.context.client) {
-                if (payload.context.client.visitorData) {
+                if (payload.context.client.visitorData && !visitorData) {
                     visitorData = payload.context.client.visitorData;
                 }
                 if (payload.context.client.clientName) {
@@ -199,16 +399,46 @@ object YouTubeJsScripts {
             }
             if (!clientName && fallbackClientName) clientName = fallbackClientName;
             if (!clientName && lastPlayerRequestClientName) clientName = lastPlayerRequestClientName;
-            if (clientName) lastPlayerRequestClientName = clientName;
+            if (clientName) {
+                lastPlayerRequestClientName = clientName;
+                if (isResponse) poDiag.playerClients[String(clientName).toLowerCase()] = true;
+            }
 
             if (poToken || visitorData) {
                 if (window.YouDropBridge && window.YouDropBridge.onSessionTokens) {
                     window.YouDropBridge.onSessionTokens(poToken || '', visitorData || '', clientName || '');
                 }
             }
+            if (potFromUrl && potFromUrl !== lastSentPlaybackPot) {
+                lastSentPlaybackPot = potFromUrl;
+                if (window.YouDropBridge && window.YouDropBridge.onVideoPlaybackPot) {
+                    window.YouDropBridge.onVideoPlaybackPot(potFromUrl, (clientName || 'mweb').toLowerCase(), 'format_url');
+                }
+            }
         } catch (e) {
             console.error('[YouDrop] Token extract error:', e);
         }
+    }
+
+    var visitorDataSent = false;
+    function emitYtcfgVisitorData() {
+        if (visitorDataSent) return;
+        try {
+            var cfg = window.ytcfg;
+            var visitor = '';
+            if (cfg) {
+                if (typeof cfg.get === 'function') visitor = cfg.get('VISITOR_DATA') || '';
+                if (!visitor && cfg.data_ && cfg.data_.VISITOR_DATA) visitor = cfg.data_.VISITOR_DATA;
+            }
+            if (!visitor) {
+                var meta = document.querySelector('meta[name="visitor-data"], meta[itemprop="visitorData"]');
+                if (meta && meta.content) visitor = meta.content;
+            }
+            if (visitor && window.YouDropBridge && window.YouDropBridge.onSessionTokens) {
+                visitorDataSent = true;
+                window.YouDropBridge.onSessionTokens('', visitor, '');
+            }
+        } catch (e) {}
     }
 
     function sanitizePlayerResponse(payload) {
@@ -361,6 +591,9 @@ object YouTubeJsScripts {
                 var json = await resp.json();
                 if (json && json.playabilityStatus && json.playabilityStatus.status === 'OK' && json.streamingData) {
                     json.__youdropClientKey = 'VISIONOS';
+                    // VISIONOS can succeed without a page player request carrying a PO token.
+                    // Capture any token/visitorData/pot= already present before returning the JSON.
+                    extractTokensFromPayload(json, 'VISIONOS', true);
                     return json;
                 }
             }
@@ -388,11 +621,13 @@ object YouTubeJsScripts {
     var lastSentResponseVideoId = '';
     function checkInitialPlayerResponse() {
         try {
+            emitYtcfgVisitorData();
             var curVid = getCurrentVideoId();
             if (!curVid || curVid === lastSentResponseVideoId) return;
 
             var res = readPlayerResponseFromPage(curVid);
             if (res && res.videoDetails && res.videoDetails.videoId) {
+                extractTokensFromPayload(res, clientNameFromPayload(res) || 'WEB', true);
                 window.__youdropLatestPlayerResponse = res;
                 lastSentResponseVideoId = res.videoDetails.videoId;
                 if (window.YouDropBridge && window.YouDropBridge.onPlayerResponse) {
@@ -419,14 +654,50 @@ object YouTubeJsScripts {
         var isInternalVisionOs = !!(init && init.__youdropInternal);
         try {
             var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-            if (!isInternalVisionOs && url.indexOf('/youtubei/v1/player') !== -1 && init && init.body) {
-                try {
-                    var bodyObj = JSON.parse(init.body);
-                    var reqClient = clientNameFromPayload(bodyObj);
-                    if (reqClient) lastPlayerRequestClientName = reqClient;
-                    extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName);
-                    window.__youDropLastPlayerClient = reqClient || lastPlayerRequestClientName;
-                } catch (e) {}
+            if (url && url.indexOf('googlevideo.com') !== -1 && url.indexOf('/videoplayback') !== -1) {
+                recordPlaybackUrl(url, 'videoplayback_fetch');
+            }
+            if (!isInternalVisionOs && url.indexOf('/youtubei/v1/player') !== -1) {
+                if (init && init.body) {
+                    try {
+                        var bodyObj = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+                        if (bodyObj) {
+                            recordPlayerReqDiag('fetch', bodyObj);
+                            var reqClient = clientNameFromPayload(bodyObj);
+                            if (reqClient) lastPlayerRequestClientName = reqClient;
+                            extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName, false);
+                            window.__youDropLastPlayerClient = reqClient || lastPlayerRequestClientName;
+                        } else {
+                            recordPlayerReqDiag('fetch', null);
+                        }
+                    } catch (e) {
+                        recordPlayerReqDiag('fetch', null);
+                    }
+                } else if (input && typeof input.clone === 'function') {
+                    // YouTube often calls fetch(new Request(...)) with no init; read the body
+                    // from a clone so PO tokens in serviceIntegrityDimensions are still captured.
+                    try {
+                        input.clone().text().then(function(text) {
+                            try {
+                                var bodyObj = JSON.parse(text);
+                                recordPlayerReqDiag('fetch', bodyObj);
+                                var reqClient = clientNameFromPayload(bodyObj);
+                                if (reqClient) lastPlayerRequestClientName = reqClient;
+                                extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName, false);
+                                window.__youDropLastPlayerClient = reqClient || lastPlayerRequestClientName;
+                                reportPoDiagnostics(false);
+                            } catch (e) {
+                                recordPlayerReqDiag('fetch', null);
+                            }
+                        }).catch(function() {
+                            recordPlayerReqDiag('fetch', null);
+                        });
+                    } catch (e) {
+                        recordPlayerReqDiag('fetch', null);
+                    }
+                } else {
+                    recordPlayerReqDiag('fetch', null);
+                }
             }
         } catch (e) {}
 
@@ -437,7 +708,8 @@ object YouTubeJsScripts {
                     return response.clone().text().then(function(text) {
                         try {
                             var data = JSON.parse(text);
-                            extractTokensFromPayload(data, window.__youDropLastPlayerClient || lastPlayerRequestClientName);
+                            extractTokensFromPayload(data, window.__youDropLastPlayerClient || lastPlayerRequestClientName, true);
+                            reportPoDiagnostics(false);
                             sanitizePlayerResponse(data);
 
                             if (data && data.videoDetails && data.videoDetails.videoId) {
@@ -474,14 +746,26 @@ object YouTubeJsScripts {
     };
     XMLHttpRequest.prototype.send = function(body) {
         try {
-            if (this.__youdropUrl && this.__youdropUrl.indexOf('/youtubei/v1/player') !== -1 && body) {
-                try {
-                    var bodyObj = JSON.parse(body);
-                    var reqClient = clientNameFromPayload(bodyObj);
-                    if (reqClient) lastPlayerRequestClientName = reqClient;
-                    this.__youdropPlayerClientName = reqClient;
-                    extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName);
-                } catch (e) {}
+            if (this.__youdropUrl && typeof this.__youdropUrl === 'string' &&
+                this.__youdropUrl.indexOf('googlevideo.com') !== -1 &&
+                this.__youdropUrl.indexOf('/videoplayback') !== -1) {
+                recordPlaybackUrl(this.__youdropUrl, 'videoplayback_xhr');
+            }
+            if (this.__youdropUrl && this.__youdropUrl.indexOf('/youtubei/v1/player') !== -1) {
+                if (body) {
+                    try {
+                        var bodyObj = JSON.parse(body);
+                        recordPlayerReqDiag('xhr', bodyObj);
+                        var reqClient = clientNameFromPayload(bodyObj);
+                        if (reqClient) lastPlayerRequestClientName = reqClient;
+                        this.__youdropPlayerClientName = reqClient;
+                        extractTokensFromPayload(bodyObj, reqClient || lastPlayerRequestClientName, false);
+                    } catch (e) {
+                        recordPlayerReqDiag('xhr', null);
+                    }
+                } else {
+                    recordPlayerReqDiag('xhr', null);
+                }
             }
         } catch (e) {}
 
@@ -491,7 +775,8 @@ object YouTubeJsScripts {
                 if (xhr.readyState === 4) {
                     try {
                         var data = JSON.parse(xhr.responseText);
-                        extractTokensFromPayload(data, xhr.__youdropPlayerClientName || lastPlayerRequestClientName);
+                        extractTokensFromPayload(data, xhr.__youdropPlayerClientName || lastPlayerRequestClientName, true);
+                        reportPoDiagnostics(false);
                         sanitizePlayerResponse(data);
                         if (data && data.videoDetails && data.videoDetails.videoId) {
                             window.__youdropLatestPlayerResponse = data;
@@ -767,7 +1052,290 @@ object YouTubeJsScripts {
         }
     }
 
+    // =========================================================================
+    // SECTION 2.5: Card button modes, one-tap quick button and toasts
+    // =========================================================================
+    // Mirrors the 1DM userscript card UX on top of the native bridge:
+    // - 'quick' (default): tapping a card chip queues persisted defaults in one tap
+    // - 'panel': tapping a card chip opens the native quality picker for that video
+    // - 'off': no injected card chips (and no quick button)
+    // A long press (550 ms) on a card chip toggles quick <-> panel and persists natively.
+    var vgCardMode = 'quick';
+    try {
+        var vgStoredCardMode = localStorage.getItem('idmyt-card-mode');
+        if (vgStoredCardMode === 'quick' || vgStoredCardMode === 'panel' || vgStoredCardMode === 'off') {
+            vgCardMode = vgStoredCardMode;
+        }
+    } catch (e) {}
+    var vgShowQuickButton = true;
+    var vgQueuedVids = {};
+    var vgCardBusy = {};
+    var vgCardFinal = {};
+    var vgCardArm = '';
+    var vgCardArmTimer = null;
+    var vgChipButtons = [];
+    var vgQfab = null;
+    var vgToast = null;
+    var vgToastTimer = null;
+    var vgGlobalStyleAdded = false;
+
+    function vgEnsureGlobalStyle() {
+        if (vgGlobalStyleAdded) return;
+        vgGlobalStyleAdded = true;
+        try {
+            var st = document.createElement('style');
+            st.id = '__youdrop_quick_style__';
+            st.textContent = '' +
+                '#idmyt-qfab{position:fixed!important;right:12px!important;bottom:calc(env(safe-area-inset-bottom, 0px) + 156px)!important;width:52px!important;height:52px!important;margin:0!important;padding:0!important;border-radius:50%!important;background:#fff!important;color:#e00!important;box-shadow:0 4px 18px rgba(0,0,0,.45)!important;display:flex!important;align-items:center!important;justify-content:center!important;z-index:2147483646!important;cursor:pointer!important;-webkit-tap-highlight-color:transparent!important;user-select:none!important;-webkit-user-select:none!important;touch-action:manipulation!important;font:700 28px/1 system-ui,sans-serif!important}' +
+                '#idmyt-qfab:before{content:"\\2193"}' +
+                '#idmyt-qfab[data-s="busy"]:before{content:"\\2026"}' +
+                '#idmyt-qfab[data-s="done"]:before{content:"\\2713"}' +
+                '#idmyt-qfab[data-s="fail"]:before{content:"!"}' +
+                '#idmyt-qfab[data-s="done"]{color:#1a8f3a!important}' +
+                '#idmyt-qfab[data-s="fail"]{color:#c62828!important}' +
+                '#idmyt-qfab[data-s="busy"]{color:#b26a00!important}' +
+                '#idmyt-qfab[hidden]{display:none!important}' +
+                '#idmyt-toast{position:fixed!important;left:50%!important;bottom:calc(env(safe-area-inset-bottom, 0px) + 220px)!important;transform:translateX(-50%)!important;max-width:calc(100vw - 32px)!important;padding:9px 14px!important;border-radius:999px!important;background:rgba(18,18,18,.92)!important;color:#fff!important;font:600 12px/1.35 system-ui,sans-serif!important;text-align:center!important;z-index:2147483647!important;pointer-events:none!important;box-shadow:0 4px 18px rgba(0,0,0,.4)!important}' +
+                '#idmyt-toast[hidden]{display:none!important}';
+            (document.head || document.documentElement).appendChild(st);
+        } catch (e) {}
+    }
+
+    function showToast(text) {
+        if (!text) return;
+        vgEnsureGlobalStyle();
+        if (!vgToast) {
+            vgToast = document.createElement('div');
+            vgToast.id = 'idmyt-toast';
+            vgToast.setAttribute('role', 'status');
+            vgToast.setAttribute('aria-live', 'polite');
+            vgToast.hidden = true;
+            (document.body || document.documentElement).appendChild(vgToast);
+        }
+        vgToast.textContent = text;
+        vgToast.hidden = false;
+        if (vgToastTimer) clearTimeout(vgToastTimer);
+        vgToastTimer = setTimeout(function() { if (vgToast) vgToast.hidden = true; }, 3500);
+    }
+
+    function vgPaintVid(vid) {
+        vgEnsureGlobalStyle();
+        for (var i = vgChipButtons.length - 1; i >= 0; i--) {
+            var b = vgChipButtons[i];
+            if (!b || !b.isConnected) { vgChipButtons.splice(i, 1); continue; }
+            if (!vid || b.__vgVid === vid) {
+                var key = b.__vgVid;
+                var busy = !!vgCardBusy[key];
+                b.dataset.state = busy ? 'busy' : (vgCardFinal[key] || (vgQueuedVids[key] ? 'done' : 'idle'));
+                if (b.__vgSetLoading) {
+                    try {
+                        if (busy) {
+                            b.classList.add('vg-loading');
+                        } else {
+                            b.__vgSetLoading(false);
+                        }
+                    } catch (e) {}
+                }
+            }
+        }
+        if (vgQfab && vgQfab.dataset.v) {
+            var qv = vgQfab.dataset.v;
+            if (!vid || qv === vid) {
+                vgQfab.dataset.s = vgCardBusy[qv] ? 'busy' : (vgCardFinal[qv] || (vgQueuedVids[qv] ? 'done' : 'idle'));
+            }
+        }
+    }
+
+    function vgApplyCardMode(announce) {
+        if (vgCardMode === 'off') {
+            try {
+                var hosts = document.querySelectorAll('[data-youdrop-host]');
+                for (var i = 0; i < hosts.length; i++) hosts[i].remove();
+                var marked = document.querySelectorAll('[data-youdrop-has-btn]');
+                for (var j = 0; j < marked.length; j++) marked[j].removeAttribute('data-youdrop-has-btn');
+            } catch (e) {}
+            if (vgQfab) vgQfab.hidden = true;
+        } else if (window.__youdropScanNodes) {
+            window.__youdropScanNodes();
+        }
+        vgUpdateQuickFab();
+        if (announce) {
+            showToast(vgCardMode === 'quick' ? 'Card buttons: one tap download' :
+                vgCardMode === 'panel' ? 'Card buttons: open panel' : 'Card buttons: off');
+        }
+    }
+
+    function vgSetCardMode(mode, announce) {
+        if (mode !== 'quick' && mode !== 'panel' && mode !== 'off') return;
+        vgCardMode = mode;
+        try { localStorage.setItem('idmyt-card-mode', mode); } catch (e) {}
+        try {
+            if (window.YouDropBridge && window.YouDropBridge.onCardModeChanged) {
+                window.YouDropBridge.onCardModeChanged(mode);
+            }
+        } catch (e) {}
+        vgApplyCardMode(announce);
+    }
+
+    function vgCurrentVideoId() {
+        try {
+            var u = new URL(window.location.href);
+            if (u.pathname === '/watch') {
+                var v = u.searchParams.get('v') || '';
+                return /^[A-Za-z0-9_-]{11}$/.test(v) ? v : '';
+            }
+            var m = u.pathname.match(/^\/(?:shorts|live|embed|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+            return m ? m[1] : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function vgUpdateQuickFab() {
+        var show = vgCardMode !== 'off' && vgShowQuickButton;
+        var single = /^\/(?:watch|shorts|live|v|embed)(?:\/|$)/.test(window.location.pathname || '');
+        var vid = show && single ? vgCurrentVideoId() : '';
+        if (!vid) {
+            if (vgQfab) vgQfab.hidden = true;
+            return;
+        }
+        vgEnsureGlobalStyle();
+        if (!vgQfab) {
+            vgQfab = document.createElement('div');
+            vgQfab.id = 'idmyt-qfab';
+            vgQfab.setAttribute('role', 'button');
+            vgQfab.setAttribute('aria-label', 'Download this video (one tap)');
+            (document.body || document.documentElement).appendChild(vgQfab);
+        }
+        if (vgQfab.dataset.v !== vid) {
+            vgQfab.dataset.v = vid;
+        }
+        vgQfab.dataset.s = vgCardBusy[vid] ? 'busy' : (vgCardFinal[vid] || (vgQueuedVids[vid] ? 'done' : 'idle'));
+        vgQfab.hidden = false;
+    }
+
+    function vgQueuedArm(vid) {
+        if (vid && vgQueuedVids[vid] && vgCardArm !== vid) {
+            vgCardArm = vid;
+            if (vgCardArmTimer) clearTimeout(vgCardArmTimer);
+            vgCardArmTimer = setTimeout(function() { vgCardArm = ''; }, 5000);
+            showToast('Already queued \u00b7 tap again to download anyway');
+            return true;
+        }
+        vgCardArm = '';
+        return false;
+    }
+
+    function vgQuickPageDownload(vid) {
+        if (!vid || vgCardBusy[vid]) return;
+        if (vgQueuedArm(vid)) return;
+        if (!window.YouDropBridge || !window.YouDropBridge.onQuickDownloadClicked) {
+            showToast('Quick download is unavailable');
+            return;
+        }
+        var title = (document.title || '').replace(/\s*-\s*YouTube\s*$/, '').trim() || 'YouTube Media';
+        var url = 'https://www.youtube.com/watch?v=' + vid;
+        var json = '';
+        try {
+            var cand = readPlayerResponseFromPage(vid);
+            if (cand) json = JSON.stringify(cand);
+        } catch (e) {}
+        var dur = 0;
+        try {
+            var v = document.querySelector('video.html5-main-video') || document.querySelector('video');
+            if (v && isFinite(v.duration) && v.duration > 0) dur = Math.round(v.duration);
+        } catch (e) {}
+        vgCardBusy[vid] = true;
+        vgPaintVid(vid);
+        reportPoDiagnostics(true);
+        try {
+            window.YouDropBridge.onQuickDownloadClicked(url, 'VIDEO', title, json, dur, '');
+        } catch (e) {
+            vgCardBusy[vid] = false;
+            vgPaintVid(vid);
+            showToast('Could not queue video');
+        }
+    }
+
+    function vgQfabTarget(e) {
+        try {
+            return e.target && e.target.closest ? e.target.closest('#idmyt-qfab') : null;
+        } catch (e) {
+            return null;
+        }
+    }
+    var vgQfabBlockTypes = ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup'];
+    for (var vgQi = 0; vgQi < vgQfabBlockTypes.length; vgQi++) {
+        window.addEventListener(vgQfabBlockTypes[vgQi], function(e) {
+            if (vgQfabTarget(e)) {
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+            }
+        }, true);
+    }
+    window.addEventListener('touchend', function(e) {
+        if (vgQfabTarget(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+    }, true);
+    window.addEventListener('contextmenu', function(e) {
+        if (vgQfabTarget(e)) e.preventDefault();
+    }, true);
+    window.addEventListener('click', function(e) {
+        var b = vgQfabTarget(e);
+        if (!b) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (b.dataset.v) vgQuickPageDownload(b.dataset.v);
+    }, true);
+
+    // Native result callback for an injected card chip / quick button quick download.
+    window.__youdropQuickResult = function(vid, ok, message) {
+        var key = vid || '';
+        if (key) {
+            vgCardBusy[key] = false;
+            vgCardFinal[key] = ok ? 'done' : 'fail';
+            if (ok) vgQueuedVids[key] = true;
+        }
+        vgPaintVid(key);
+        try {
+            if (window.__youdropActiveTriggerBtn) {
+                if (!key || window.__youdropActiveTriggerBtn.__vgVid === key) {
+                    var active = window.__youdropActiveTriggerBtn;
+                    if (active.__vgSetLoading) active.__vgSetLoading(false);
+                    window.__youdropActiveTriggerBtn = null;
+                }
+            }
+        } catch (e) {}
+        if (message) showToast(message);
+    };
+
+    // Native pushes persisted defaults + queued video ids after every page load and queue change.
+    window.__youdropConfigure = function(cfg) {
+        try {
+            if (!cfg) return;
+            if (typeof cfg.cardMode === 'string' &&
+                (cfg.cardMode === 'quick' || cfg.cardMode === 'panel' || cfg.cardMode === 'off')) {
+                vgCardMode = cfg.cardMode;
+                try { localStorage.setItem('idmyt-card-mode', vgCardMode); } catch (e) {}
+            }
+            if (typeof cfg.showQuickButton === 'boolean') vgShowQuickButton = cfg.showQuickButton;
+            if (Object.prototype.toString.call(cfg.queued) === '[object Array]') {
+                var next = {};
+                for (var q = 0; q < cfg.queued.length; q++) {
+                    if (cfg.queued[q]) next[String(cfg.queued[q])] = true;
+                }
+                vgQueuedVids = next;
+            }
+            vgApplyCardMode(false);
+            vgPaintVid('');
+        } catch (e) {}
+    };
+
     function createShadowButton(cardNode) {
+        if (vgCardMode === 'off') return;
         var topCard = getTopCard(cardNode);
         if (!topCard) return;
         // Never inject into a page-level header (the native FAB covers those pages).
@@ -832,6 +1400,24 @@ object YouTubeJsScripts {
             '    background: transparent;' +
             '    color: #f1f1f1;' +
             '}' +
+            '.vg-btn[data-state="done"] {' +
+            '    color: #1a8f3a;' +
+            '}' +
+            '.vg-btn.vg-dark[data-state="done"] {' +
+            '    color: #4ade80;' +
+            '}' +
+            '.vg-btn[data-state="fail"] {' +
+            '    color: #c62828;' +
+            '}' +
+            '.vg-btn.vg-dark[data-state="fail"] {' +
+            '    color: #f87171;' +
+            '}' +
+            '.vg-btn[data-state="busy"] {' +
+            '    color: #b26a00;' +
+            '}' +
+            '.vg-btn.vg-dark[data-state="busy"] {' +
+            '    color: #fbbf24;' +
+            '}' +
             '.vg-btn:active {' +
             '    transform: scale(0.92);' +
             '    background: rgba(0, 0, 0, 0.10);' +
@@ -873,12 +1459,24 @@ object YouTubeJsScripts {
             '}';
 
         var isCompactContext = topCard.matches('ytm-compact-video-renderer, ytm-compact-playlist-renderer');
+        var cardVid = '';
+        try {
+            var cardLink = topCard.querySelector('a[href*="/watch"], a[href*="/shorts/"]');
+            if (cardLink) {
+                var vMatch = (cardLink.href || '').match(/(?:v=|\/shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+                if (vMatch) cardVid = vMatch[1];
+            }
+        } catch (e) {}
 
         var btn = document.createElement('button');
         btn.className = 'vg-btn' + (isCompactContext ? ' vg-compact' : '');
         btn.setAttribute('aria-label', 'Download');
+        btn.dataset.vid = cardVid;
+        btn.__vgVid = cardVid;
+        btn.dataset.state = vgCardFinal[cardVid] || (vgQueuedVids[cardVid] ? 'done' : 'idle');
         if (vgIsDarkTheme()) btn.classList.add('vg-dark');
         vgRegisterThemeButton(btn);
+        vgChipButtons.push(btn);
 
         var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         svg.setAttribute('viewBox', '0 0 24 24');
@@ -906,6 +1504,46 @@ object YouTubeJsScripts {
         }
         // Exposed so the native ack (sheet opened) can stop the spinner deterministically.
         btn.__vgSetLoading = setBtnLoading;
+
+        // Long press (550 ms) toggles quick <-> panel mode without triggering a download.
+        var pressTimer = null, pressFired = false, pressStartX = 0, pressStartY = 0;
+        function cancelPressTimer() {
+            if (pressTimer) {
+                clearTimeout(pressTimer);
+                pressTimer = null;
+            }
+        }
+        function onPressDown(e) {
+            if (vgCardMode === 'off') return;
+            pressFired = false;
+            var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
+            pressStartX = pt.clientX || 0;
+            pressStartY = pt.clientY || 0;
+            cancelPressTimer();
+            pressTimer = setTimeout(function() {
+                pressTimer = null;
+                pressFired = true;
+                try { if (btn.__vgSetLoading) btn.__vgSetLoading(false); } catch (err) {}
+                if (window.__youdropActiveTriggerBtn === btn) window.__youdropActiveTriggerBtn = null;
+                vgSetCardMode(vgCardMode === 'quick' ? 'panel' : 'quick', true);
+            }, 550);
+        }
+        function onPressMove(e) {
+            if (!pressTimer) return;
+            var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
+            var cx = pt.clientX || 0, cy = pt.clientY || 0;
+            if (Math.abs(cx - pressStartX) > 10 || Math.abs(cy - pressStartY) > 10) cancelPressTimer();
+        }
+        btn.addEventListener('pointerdown', onPressDown, true);
+        btn.addEventListener('touchstart', onPressDown, { capture: true, passive: true });
+        btn.addEventListener('mousedown', onPressDown, true);
+        btn.addEventListener('contextmenu', function(e) { e.preventDefault(); e.stopPropagation(); }, true);
+        window.addEventListener('pointermove', onPressMove, true);
+        window.addEventListener('touchmove', onPressMove, { capture: true, passive: true });
+        window.addEventListener('pointerup', cancelPressTimer, true);
+        window.addEventListener('pointercancel', cancelPressTimer, true);
+        window.addEventListener('mouseup', cancelPressTimer, true);
+        window.addEventListener('touchend', cancelPressTimer, true);
 
         function handleDownloadTrigger(e) {
             e.stopPropagation();
@@ -1056,7 +1694,31 @@ object YouTubeJsScripts {
 
             var playlistItemsJson = (itemType === 'PLAYLIST' && playlistItems && playlistItems.length > 0) ? JSON.stringify(playlistItems) : '';
 
+            // Quick mode: one tap queues persisted defaults for an individual video. Playlist /
+            // channel cards still open the picker so a whole list is never queued by accident.
+            if (vgCardMode === 'quick' && itemType === 'VIDEO' && targetVid &&
+                window.YouDropBridge && window.YouDropBridge.onQuickDownloadClicked) {
+                if (vgQueuedArm(targetVid)) {
+                    setBtnLoading(false);
+                    if (window.__youdropActiveTriggerBtn === btn) window.__youdropActiveTriggerBtn = null;
+                    return;
+                }
+                btn.__vgVid = targetVid;
+                vgCardBusy[targetVid] = true;
+                vgPaintVid(targetVid);
+                try {
+                    window.YouDropBridge.onQuickDownloadClicked(cleanUrl, itemType, title, inlinePlayerJson, durationSec, playlistItemsJson);
+                } catch (err) {
+                    vgCardBusy[targetVid] = false;
+                    vgPaintVid(targetVid);
+                    setBtnLoading(false);
+                    showToast('Could not queue video');
+                }
+                return;
+            }
+
             function sendTrigger(jsonStr) {
+                reportPoDiagnostics(true);
                 if (window.YouDropBridge && window.YouDropBridge.onDownloadClicked) {
                     window.YouDropBridge.onDownloadClicked(cleanUrl, itemType, title, jsonStr || '', durationSec, playlistItemsJson);
                 }
@@ -1082,8 +1744,27 @@ object YouTubeJsScripts {
             }
         }
 
-        btn.addEventListener('click', handleDownloadTrigger, true);
-        btn.addEventListener('touchend', handleDownloadTrigger, true);
+        btn.addEventListener('click', function(e) {
+            if (pressFired) {
+                pressFired = false;
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                return;
+            }
+            handleDownloadTrigger(e);
+        }, true);
+        btn.addEventListener('touchend', function(e) {
+            if (pressFired) {
+                // Keep pressFired until the trailing click so the long press never downloads.
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                return;
+            }
+            cancelPressTimer();
+            handleDownloadTrigger(e);
+        }, true);
 
         shadow.appendChild(style);
         shadow.appendChild(btn);
@@ -1196,6 +1877,8 @@ object YouTubeJsScripts {
             }).catch(function(){});
         }
         scheduleScan();
+        vgUpdateQuickFab();
+        reportPoDiagnostics(false);
         if (window.__youdropReportPageChrome) window.__youdropReportPageChrome();
     }
 
@@ -1208,6 +1891,8 @@ object YouTubeJsScripts {
         checkInitialPlayerResponse();
         if (window.__youdropScanNodes) window.__youdropScanNodes();
         vgSyncButtonThemes();
+        vgUpdateQuickFab();
+        reportPoDiagnostics(false);
         if (window.__youdropReportPageChrome) window.__youdropReportPageChrome();
     }, 1000);
 
@@ -1268,8 +1953,35 @@ object YouTubeJsScripts {
     }, { passive: true });
 
     window.__youdropScanNodes();
+    vgUpdateQuickFab();
+    emitYtcfgVisitorData();
     checkInitialPlayerResponse();
+    reportPoDiagnostics(true);
     vgReportPageChrome();
 })();
     """.trimIndent()
+
+    /**
+     * Pushes persisted defaults and the queued video ids into the already-injected page script.
+     * Called right after INJECTION_SCRIPT on every navigation and whenever Settings or the task
+     * queue changes, so card buttons, the quick button and "already queued" warnings stay in sync.
+     */
+    fun buildConfigScript(
+        cardActionMode: String,
+        showQuickButton: Boolean,
+        queuedVideoIds: Collection<String>
+    ): String {
+        val mode = when (cardActionMode.trim().uppercase(java.util.Locale.US)) {
+            "PANEL" -> "panel"
+            "OFF" -> "off"
+            else -> "quick"
+        }
+        val queuedJson = queuedVideoIds
+            .asSequence()
+            .filter { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+            .distinct()
+            .joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+        return "(function(){try{if(window.__youdropConfigure){window.__youdropConfigure(" +
+            "{cardMode:'$mode',showQuickButton:$showQuickButton,queued:$queuedJson});}}catch(e){}})();"
+    }
 }

@@ -22,7 +22,14 @@ object FormatSelectorBuilder {
         audioLanguage: String? = null,
         audioBitrateKbps: Int? = null
     ): String {
-        val normalizedCodec = vcodec.trim().uppercase()
+        val rawCodec = vcodec.trim().uppercase()
+        val normalizedCodec = when {
+            rawCodec.contains("264") || rawCodec.contains("AVC") -> "H.264"
+            rawCodec.contains("VP9") || rawCodec.contains("VP09") || rawCodec.contains("VP8") -> "VP9"
+            rawCodec.contains("AV1") || rawCodec.contains("AV01") -> "AV1"
+            rawCodec.isBlank() || rawCodec == "AUTO" -> "AUTO"
+            else -> rawCodec
+        }
         val normalizedAudio = audioPreference.trim().uppercase()
         val languageFilter = audioLanguage
             ?.trim()
@@ -68,10 +75,14 @@ object FormatSelectorBuilder {
         }
         val preferredAudio = "$audioBase${bitrateCap.orEmpty()}${languageFilter.orEmpty()}"
 
-        return "$videoBase+$preferredAudio/" +
-                "$videoBase+$audioBase/" +
-                "bestvideo[height<=$height]+bestaudio/" +
-                "best[height<=$height]/best"
+        return buildString {
+            append("$videoBase+$preferredAudio/")
+            if (preferredAudio != audioBase) {
+                append("$videoBase+$audioBase/")
+            }
+            append("bestvideo[height<=$height]+bestaudio/")
+            append("best[height<=$height]/best")
+        }
     }
 
     /**

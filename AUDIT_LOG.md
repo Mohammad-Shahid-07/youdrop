@@ -2911,3 +2911,263 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - [x] Room v8 -> v9 migration additive; diagnostics persisted per task for all queue creation paths.
 - [x] Settings "Copy Debug Diagnostics" copies redacted report with client/quality/failure/fallback/timestamps.
 - [ ] On-device smoke test of Fast/Compatibility native download, PO Token capture, fallback, and logcat capture.
+
+## Audit Entry - December 26, 2026: Immediate Queue Start, Persistent PO Tokens, Compact Debug Report and Cycle/Timing Diagnostics (Urgent Fixes)
+
+- **Date/Time**: 2026-12-26T14:30:00+05:30
+- **Scope**: Eliminate the 2-5 minute pre-transfer wait reported on `v0.01-native-direct`, stop the UI flapping between connecting/preparing and a fake "Downloading 0%", and make copied debug reports explain every repeated stage cycle and real phase duration instead of millisecond fallback noise.
+
+### 1. Timestamp & Target Files/Components
+
+- **New `app/src/main/java/com/youdrop/app/core/worker/DownloadQueueService.kt`**: immediate user-initiated foreground service (`foregroundServiceType="dataSync"`, `exported=false`) that acquires the queue runner as soon as a download is enqueued; promotes via `startForeground` and falls back to WorkManager on failure; hands pending work to WorkManager on system destroy.
+- **New `app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**: shared queue loop behind a process-wide `Mutex` used by both the service and WorkManager (so the same task can never run twice); logs `[worker] picked ... waited=<ms>ms` diagnostics and app-level events; handles pause/cancel/failure and MediaStore export.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueWorker.kt`**: durable WorkManager fallback delegating to `DownloadQueueProcessor` and promoting to foreground only when it owns the loop.
+- **`app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt`**: `startQueueWorker()` requests the immediate service first, always enqueues WorkManager fallback with `ExistingWorkPolicy.KEEP`, and records `queue` events in `DebugEventLog`.
+- **New `app/src/main/java/com/youdrop/app/core/diagnostics/DebugEventLog.kt`**: persisted SharedPreferences ring buffer (40 lines) for pre-pick scheduling/lifecycle events (`queue`, `service`, `worker`).
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DownloadDiagnostics.kt`**: safe inline values (`yes/no/true/false/-/none/...`) are preserved by redaction so `poToken=yes` is no longer turned into `poToken=<redacted>`; real tokens/signatures/cookies still redact.
+- **`app/src/main/java/com/youdrop/app/core/webview/WebViewSessionManager.kt` / `YouTubeJsScripts.kt` / `YouTubeJsBridge.kt` / `App.kt`**: PO Token and visitorData captured from VISIONOS/player JSON, JS fetch/XHR hooks, player JSON payloads, response visitorData and `pot=` URL params, and persisted to SharedPreferences (`init(context)` in `App.onCreate`) with `poTokenAgeSeconds()` so pickup/activity delays cannot lose them.
+- **`app/src/main/java/com/youdrop/app/core/extractor/DualEngineMetadataResolver.kt` / `InnerTubeFastClient.kt`**: capture tokens from resolver/InnerTube JSON into the same persisted store.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: real session/stage elapsed timings for Stage 1/2 (`start`, `success session=.. total=..`, `failed after ..ms`), per-line key yt-dlp logging (first output, webpage/player/format/retries/errors/destination/merger, redacted and capped), `first transfer` marker, `aborted` with last three key lines, and `cycle#N prev->next lasted=..ms total=..ms progress=..% downloaded=.. speed=".." line=".."` records for every UI-visible stage category change.
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**: compact combined report (last 5 tasks, capped/deduped logs, last 12 events) and single-task report (100 lines); adds timing summary (`pickupDelay`, `engineStart`, `ytdlpStart`, `ytdlpFirstOutput`, `firstTransfer`, `ytdlpSuccess`, `cycles`), `slow gaps` (top 6 log gaps >=1s), and cycle-preserving log selection; `buildTask`/`clear`.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`**: `appendDiagnostics`, `getRecentTasksForDiagnostics`, `clearAllDiagnostics`.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt` / `ui/queue/QueueDrawerModal.kt`**: per-task three-dot `Copy debug` menu; `hasActualTransfer` now requires real bytes/progress>0.1%/speed/merging so 0%-progress stages show the engine's real stage (Connecting/Preparing/Retrying/Starting transfer) with elapsed wait and never flip to "Downloading 0%"; sub-1% real progress is formatted with one decimal; queue drawer uses queued/preparing labels instead of blank.
+- **`app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`**: `Copy Debug Diagnostics` and `Clear Debug Logs` buttons.
+
+### 2. Technical Rationale
+
+- WorkManager's expedited job quota can delay initial execution by 2-4 minutes even when the app is in the foreground. A user-initiated `dataSync` foreground service starts immediately while WorkManager remains the durable fallback; a shared mutex prevents duplicate execution.
+- PO Tokens previously lived only in memory, so a process/activity delay between picker resolution and queue pickup lost them and forced yt-dlp extraction; persisting them prevents native from being skipped unnecessarily.
+- The published diagnostics redacted `poToken=yes` to `<redacted>` and lacked per-line/per-cycle timing context, so it could not explain why yt-dlp Stage 1 consumed 4+ minutes. Cycle logging now records the exact triggering yt-dlp line, duration of each visible stage, elapsed session time and progress, plus `slow gaps` in the report.
+- UI labels must reflect real state: until bytes flow, progress stays at 0 and the card shows the engine stage and elapsed wait; a bare "0%" is only allowed as a fake stage and is suppressed.
+
+### 3. Architecture & State Flow
+
+1. User confirms picker -> `QueueRepository.enqueue(spec)` persists task(s) -> `startQueueWorker()` calls `DownloadQueueService.requestStart(context)` (immediate) and `enqueueWorkManagerFallback(context)` (durable).
+2. Service or WorkManager enters `DownloadQueueProcessor.run()`, holds `loopMutex`, resets interrupted rows, picks pending tasks, logs `[worker] picked ... waited=..ms`, launches per-task execution.
+3. `DownloadEngineExecutor` resolves/refreshes direct sources, attempts native Fast/JVM only when exact match + captured PO Token, then runs yt-dlp Stage 1 and authenticated Stage 2. Each yt-dlp session logs key lines, retries, first output, first transfer, aborts, and UI-category cycles.
+4. `ProgressUpdate` writes update Room and notification; `DownloadsScreen` derives the visible label from real progress/bytes vs connecting stage.
+5. Copy debug (Settings combined or Downloads task menu) builds the redacted report; Clear debug wipes task diagnostics and the app-level event ring.
+
+### 4. Code / Schema Specification
+
+- `DownloadQueueService.requestStart(context)`: starts `DownloadQueueService` with `ContextCompat.startForegroundService` on O+ inside `runCatching`, returns Boolean.
+- `DownloadQueueProcessor.run(context, runner, isStopped, onLoopStarted)`: `loopMutex.withLock`, concurrency = `AdBlockEngine.maxConcurrentDownloads` clamped 1..5, polls pending tasks (250 ms), spawns per-task jobs, cancels/resets on stop.
+- `DebugEventLog.record/read/clear`: SharedPreferences `youdrop_debug_events` ring of 40 redacted lines.
+- `DownloadDiagnostics.isSafeInlineValue(raw)`: true for empty, `<...>`, and safe set (`yes/no/true/false/none/null/-/unknown/auto/present/missing/ok/fail/failed/success/enabled/disabled/redacted/set/unset/empty`); redaction keeps safe values in query/inline/cookie patterns.
+- `DownloadEngineExecutor.runDownloadSession(..., stageTag, ...)`: builds request flags (must include `--write-subs` etc. in Phase 3), callback tracks `sessionStartMs`, `firstOutputLogged`, `firstTransferLogged`, `lastUiCategory`, `cycleCount` (<=40 logged), `retryCount` (<=20 logged), `keyLineCount` (<=35 logged), tail 3 key lines; `uiCategory` = merging / retrying / starting-transfer / connecting / preparing / downloading / downloading-0; logs `cycle#N prev->next lasted=..ms total=..ms progress=..% downloaded=.. speed=".." line=".."`. Outer stage logs `session=..ms total=..ms` or `failed after ..ms`. Catch logs `aborted +..ms: <error> lastLines=...`.
+- `DebugReportBuilder.formatTask`: parses timestamped entries, computes `pickedAt/startLoggedAt/ytdlpStartAt/ytdlpFirstOutputAt/firstTransferAt/ytdlpSuccessAt/cycleCount`, top-6 gaps >=1s; emits `timing:` and `slow gaps:` before logs; combined report keeps priority lines (`cycle#`, stage tags, errors, worker) and truncated lines.
+- `DownloadsScreen`: `hasActualTransfer = progressPercent > 0.1 || downloadedBytes > 0 || speedText contains "/s" || status == MERGING`; `isConnecting` for DOWNLOADING/PENDING/EXPANDING without actual transfer; label = real stage trimmed or Connecting/Preparing download + total + elapsed wait; PENDING shows Starting queue/Queued (1s threshold); sub-1% progress uses `%.1f`.
+
+### 5. Edge Cases & Anti-Bot Defenses Covered
+
+- Service promotion failure or system destroy triggers WorkManager fallback; WorkManager and service cannot run the same task twice due to `loopMutex` and DB status re-check before launch.
+- Pause/cancel throws `CancellationException`; diagnostics catch block skips logging for cancellations; paused rows are preserved as PAUSED.
+- Token redaction preserves only safe presence labels, never real token values; PO Token is persisted only on-device in SharedPreferences and still sent only to matching client requests (no cookies to googlevideo).
+- Cycle/raw line logging is bounded per session (40 cycles, 20 retries, 35 key lines, 180 chars, whitespace collapsed, redacted) so debug logs cannot grow unbounded or leak secrets.
+- "Downloading 0%" is never shown while connecting; UI cannot flap on retries because category stays connecting/preparing/retrying until real transfer bytes/progress arrive.
+
+### 6. Verification
+
+- `.\gradlew.bat :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` in 2m 27s (only deprecated `WebResourceRequest.url` warnings).
+- sizeof/debug report logic reviewed for timestamp parsing, gap calculation and cycle line preservation.
+- JS injection script syntax verified via extracted `new Function(js)` (`JS syntax OK`, 61914 chars).
+- Full `lintAnalyzeDebug` + `assembleRelease` run follows with Phase 3-4 build verification.
+
+### 7. Supervisor Review Checklist
+
+- [x] Immediate foreground service + WorkManager fallback share a single queue processor/mutex.
+- [x] PO Token/visitorData persisted across process/activity delays and captured from VISIONOS JSON, JS hooks, Request bodies and InnerTube.
+- [x] Diagnostics redaction keeps safe status values; real tokens/signatures/cookies remain redacted.
+- [x] Debug report includes queue pickup delay, real yt-dlp session timing, per-cycle transitions with durations/triggering lines, first output/first transfer markers and slow gaps.
+- [x] UI never shows fake "Downloading 0%" while connecting and no longer flaps on retries/stage changes.
+- [x] Per-task "Copy debug" menu in Downloads and Settings "Clear Debug Logs" implemented.
+- [ ] On-device smoke test with new APK (no device attached locally).
+
+---
+
+## Audit Entry - December 27, 2026: Userscript Defaults, Embedded Subtitles, Original Audio Ordering, Pause/Resume Reliability and Card Quick Modes (Phases 3-4)
+
+- **Date/Time**: 2026-12-27T11:00:00+05:30
+- **Scope**: Mirror the 1DM userscript defaults/options, embed English subtitles as soft streams with yt-dlp fallback, label/order original ("og") audio tracks first, fix pause/resume getting stuck or restarting from zero with diagnostics, and add script-style quick/panel/off card modes with one-tap quick downloads.
+
+### 1. Timestamp & Target Files/Components
+
+- **New `app/src/main/java/com/youdrop/app/core/preferences/DownloadDefaults.kt`**: persisted script defaults (`res=360`, `codec=AV1`, `acodec=Opus`, `audio=medium`, English subtitles on, chapters optional, card prefix off, card action mode `QUICK`, quick FAB on) plus script option lists/labels and `--sub-langs` derivation; initialized in `App.onCreate`.
+- **New `app/src/main/java/com/youdrop/app/core/extractor/SubtitleTracks.kt` / `app/src/main/java/com/youdrop/app/core/engine/SubtitleFetcher.kt` / `app/src/main/java/com/youdrop/app/core/engine/SubtitleEmbedder.kt`**: manual English (`^en(?:-|$)` and not `asr`) then auto English selection, HTTPS youtube.com timedtext URL resolution/normalization (`fmt=vtt`), `Range: bytes=0-1023` WebVTT validation (`200/206`, `WEBVTT` prefix, >30 bytes), Referer download, FFmpeg `-c copy` soft-subtitle embed (`mov_text` MP4 / `webvtt` WebM/MKV) and sidecar-only helper.
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt` / `DualEngineMetadataResolver.kt` / `FormatModels.kt`**: caption tracks extracted into resolved media info (`subtitleTracks`), subtitle fields on request spec/task (URL, language, isAuto), `chooseAudio(list, codec, quality)` with default-original pool first/exact codec/sort desc/high-low-medium-closest bitrate, `chooseVideo` exact height+codec/height/upper tier/nearest lower/first, exact script `mergeExtension` parity, original-track detection (`FORMAT ORIGINAL`, `audioIsDefault`, untagged fallback), picker ordering (`sortedForPicker`) with original highest-to-lowest first then other languages high-to-low, and `orderAudioOptions`/original-aware `best*Audio`/`resolveMergeAudio`.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadTaskEntity.kt` / `AppDatabase.kt` / `DownloadDao.kt` / `QueueRepository.kt`**: Room v11 (`MIGRATION_10_11`) adds `subtitleUrl`, `subtitleLanguage`, `subtitleIsAuto`; task/request mapping persists subtitle and quick fields; scoped conditional pause/resume/claim/update queries; serialized single-thread control lane (`controlMutex`) with per-task diagnostics for pause/resume/pause-all/resume-all/retry/cancel/reset/delete and resume artifact summaries.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt` / `DownloadQueueService.kt` / `DownloadQueueWorker.kt`**: wake counter/sequence with idle grace window, atomic claim, generation-scoped job cancellation and map cleanup, failure handlers using scoped DAO updates, service runner generations + synchronized lifecycle, worker no longer skips when service is active (mutex-serialized), WorkManager fallback retained.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt` / `FastDirectDownloader.kt` / `DirectJvmStreamDownloader.kt` / `SegmentResumeState.kt` / `MediaStoreExporter.kt` / `DownloadDiagnostics.kt`**: generation guards; subtitle prefetch before native attempts (native disabled for embed tasks without validated WebVTT), post-merge FFmpeg embed, sidecar `.vtt` export only when explicitly chosen, yt-dlp mandatory fallback with preserved `--write-subs --write-auto-subs --sub-langs --sub-format vtt --convert-subs vtt --embed-subs --embed-chapters`; container expected-merge parity; fast=8 connections (6 video + 2 audio), compatibility=single connection, MediaMuxer only H.264+AAC→MP4; resume artifacts/markers/diagnostics, Content-Range validation, unknown-length `.identity` resumability and restart-from-zero protection.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt` / `QualityPickerBottomSheet.kt` / `SettingsScreen.kt`**: `prepareQuickDownload`, quick/card config sync, `buildSpecFromState` capture of subtitle/spec fields, `resolveOutputContainer`/`resolveBatchContainer`/`estimateBatchSize`/`scriptAudioCodecToBuilder`/`batchAudioQualityToBitrateCap`; audio picker "og" badge and original-first ordering (language groups high→low), batch codec/audio controls; Settings "Download Defaults" section (resolution/codec/audio codec/bitrate/subtitles/chapters/number prefix/card action mode/quick button) with `DefaultsOptionRow`/`DefaultsSwitchRow`.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsBridge.kt` / `YouTubeJsScripts.kt` / `ui/browser/YouTubeBrowserScreen.kt`**: `DownloadTriggerPayload.quick`, `onQuickDownloadClicked`/`onCardModeChanged`, script card modes (`QUICK`/`PANEL`/`OFF`, localStorage `idmyt-card-mode`, 550 ms long-press toggle, 5 s queued warning, busy/done/fail states, injected `#idmyt-qfab`), `__youdropConfigure`/`__youdropQuickResult`, WebView config injection after script start/finish/history and queue/default sync, shared `enqueueSpecWithPermissions` path.
+- **`app/src/main/java/com/youdrop/app/core/extractor/FormatSelectorBuilder.kt`**: codec aliases (`H.264`/`H264`/`AVC`, `VP9`/`VP09`/`VP8`, `AV1`/`AV01`) for selector building; batch bitrate caps (`high`→none, `128`→128, `medium`→100, `70`→70, `low`→48).
+- **`AUDIT_LOG.md`**: this entry.
+
+### 2. Technical Rationale
+
+- The userscript is the behavioral spec: default downloads must be 360p AV1+Opus medium without opening the picker, and the picker must show the same option labels/order/values.
+- Subtitles must be embedded inside the merged media by default (no stray `.vtt`), but native embedding is only attempted with a validated WebVTT `fmt=vtt` track; any subtitle failure is diagnostic-only and routes media through the mandatory yt-dlp fallback which still embeds subtitles/chapters.
+- Multi-language YouTube audio defaults to the uploader's original track; the picker marks original streams with "og" and sorts original variants (highest→lowest bitrate) before other languages (each high→low) so the resolver, native pairing and yt-dlp selector all agree.
+- Pause/resume previously raced: pause could be overwritten by a late progress write, or resume could see PAUSED and never re-wake the runner, or a new engine instance could restart from zero. Serializing control ops, scoped conditional SQL updates, wake sequences/grace windows, runner generations and generation-guarded engine state prevent both stuck-on-queued and restart-from-zero; resume diagnostics explain artifact state and which resume path was taken.
+- JS card quick mode is driven by native `DownloadDefaults.cardActionMode` (native Settings is source of truth) so quick/panel/off survive restarts and stay in sync across WebView reloads.
+
+### 3. Architecture & State Flow
+
+1. Settings edits persisted defaults -> `buildConfigScript(...)` injected into WebView -> `__youdropConfigure(...)` updates card buttons/FAB/quick defaults.
+2. Quick card tap or `#idmyt-qfab` -> `YouDropBridge.onQuickDownloadClicked` -> `QualityPickerViewModel.prepareQuickDownload(payload)` resolves with defaults -> `enqueueSpecWithPermissions` -> result ack via `__youdropQuickResult`; panel mode opens the picker sheet; off hides buttons/FAB.
+3. Picker resolution extracts video/audio/subtitle options -> picker sorts video/audio (`og` first) -> `buildSpecFromState` picks original audio and English subtitle -> spec persisted (Room v11) -> queue start.
+4. `QueueRepository` control lane handles pause/resume with conditional DAO updates + diagnostics; `DownloadQueueService`/`Worker` wake `DownloadQueueProcessor`, which claims atomically and launches generation-guarded `DownloadEngineExecutor`.
+5. Executor prefetches/validates VTT -> tries native Fast/JVM only on exact match + PO token -> merges with FFmpeg `-c copy` -> embeds subtitles if EMBED -> exports to MediaStore; otherwise falls back to yt-dlp Stage 1/2 with subtitle/chapter flags.
+6. Pause kills process/marks paused after preserving `.part`/segment state; resume clears paused set, re-wakes processor, restores segment artifacts or unknown-length `.identity`, and records resume explanation lines in task diagnostics.
+
+### 4. Code / Schema Specification
+
+- `DownloadDefaults`: defaults `resolutionHeight=360`, `videoCodec="AV1"`, `audioCodec="Opus"`, `audioQuality="medium"`, `embedSubtitles=true`, `writeAutoSubtitles=true`, `saveSubtitleFile=false`, `embedChapters=false`, `numberPrefix=false`, `cardActionMode="QUICK"`, `showQuickButton=true`; option constants/labels match script values; `subtitleLanguages` derived from subtitle preference.
+- `SubtitleTracks`: `pickEnglish(tracks, allowAuto)` -> manual English first else auto English; `normalizeVttUrl(baseUrl)` -> resolves against `https://www.youtube.com`, rejects non-HTTPS or non-youtube host, forces `fmt=vtt`; `isValidVttPrefix(bytes)` checks `WEBVTT` prefix.
+- `SubtitleFetcher.fetchForTask(context, task, workDir, onDiag)`: tries stored/refreshed caption URL, `Range: bytes=0-1023` probe requires 200/206 + `WEBVTT` + >30 bytes, downloads with Referer, writes temp `.vtt`; failures return null after diagnostic line, never throw to media path.
+- `SubtitleEmbedder.embed(input, subtitleFile, output, extension)`: FFmpeg `-c copy -c:s mov_text` (mp4) / `webvtt` (webm/mkv) with temp output + atomic replace; returns success/boolean with reason diagnostics.
+- `FormatModels`: `isExplicitOriginalTrack`, `isOriginalTrackAmong`, `sortedForPicker`, `streamKey`/`trackKey`; `chooseVideo`/`chooseAudio`/`resolveOutputContainer`/`resolveMergeAudio` match script semantics; `QualityPickerViewModel.resolveOutputContainer`/`resolveBatchContainer` and `DownloadEngineExecutor.expectedMergeContainer` use codec-driven merge rules (VP8/VP9/AV1 + Opus/Vorbis/mp4a.ad/dd -> webm; AVC/HEVC/AV1/VP9/mp4v.20 + AAC/MP3/AC3/EC3/ALAC -> mp4; else mkv).
+- `DownloadDao`: `pauseTask`, `pauseTaskIfRunning`, `resetTaskToPendingIfRunning`, `resumeTask`, `claimPendingTask`, `pauseAllTasks`/`resumeAllTasks` return affected row counts; `updateProgress` conditional on running/id; `getInFlightTasks`.
+- `QueueRepository`: `runControl {}` serializes mutations on a single-thread dispatcher; logs `pause`/`resume`/`pauseAll`/`resumeAll`/`retry`/`cancel`/`resetInterrupted` diagnostics with previous/after statuses, progress, downloaded bytes and resume artifacts.
+- `DownloadQueueProcessor`: wake sequence + `IDLE_GRACE_MS=1000`, lazy job launch with assign-before-start, `activeJobs.remove(task.id, job)`, atomic claim, scoped failure/pause handlers, interrupted-row recovery.
+- `DownloadQueueService`: `onStartCommand` always delivers start intent, synchronized runner generation, wake + relaunch loop, `stopSelfResult` gating, WorkManager fallback enqueue on promotion failure/destroy; `DownloadQueueWorker` always delegates to processor under mutex regardless of service state.
+- `DownloadEngineExecutor`: generation guard `activeGenerations[taskId]==gen && activeTasks[taskId]==true`; subtitle prefetch sets `nativeAllowed=false` when embed required and VTT unavailable; post-merge embed failure disables native and falls back to yt-dlp; yt-dlp option set includes `--write-subs --write-auto-subs --sub-langs <langs> --sub-format vtt --convert-subs vtt --embed-subs` (when embed) `--embed-chapters` (when enabled).
+- `YouTubeJsBridge`: `DownloadTriggerPayload(..., quick=false)`, `onQuickDownloadClicked(url, title, playerJson, duration, playlistItemsJson, itemType)`, `onCardModeChanged(mode)`.
+- `YouTubeJsScripts.buildConfigScript(...)`: injects quick defaults + card mode + queued video ids; `__youdropQuickResult(ok, message)` feedback.
+
+### 5. Edge Cases & Anti-Bot Defenses Covered
+
+- Subtitle fetch/validation/embed failures are diagnostic-only; media downloads never fail because of subtitles, and yt-dlp fallback remains mandatory and fully functional.
+- Native engines only run on exact codec/audio/container match + captured PO Token; MediaMuxer only for H.264+AAC MP4 and can never silently embed subtitles; non-matching pairs fall back to yt-dlp.
+- Original audio default is enforced in picker, native pairing and selector; explicit audio picks still win and force container per merge rules.
+- Pause racing with progress writes cannot leave a task stuck/queued or overwrite PAUSED; resume re-wakes the processor even when already PENDING; unknown-length resume requires validated Content-Range/total identity and otherwise restarts safely with diagnostic evidence.
+- Card quick double-tap warning (5 s) prevents accidental duplicate queue; `#idmyt-qfab` hidden when card mode off; long-press toggles quick/panel without triggering download.
+- Persisted defaults/card mode keep JS and native Settings aligned after reload/restart.
+
+### 6. Verification
+
+- Extracted injected JS syntax verified with `node --check` (exit 0).
+- `.\gradlew.bat :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` in 2m 25s (only existing deprecation warnings: `WebResourceRequest.url`, `databaseEnabled`).
+- `.\gradlew.bat :app:lintAnalyzeDebug :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL` in 19m 17s (73 tasks; lint and release R8/minify/package passed).
+- No Android device attached locally; on-device validation of embedded subtitles (FFmpeg `mov_text`/`webvtt` support), "og" ordering, quick card UI, defaults, and pause/resume diagnostics must be completed by the user.
+
+### 7. Supervisor Review Checklist
+
+- [x] Script defaults/options/labels persisted in `DownloadDefaults` and mirrored in Settings + picker.
+- [x] English subtitles embedded by default with validated WebVTT + yt-dlp fallback; sidecar only when explicitly chosen.
+- [x] Original audio track default, "og" badge, original-first high→low ordering.
+- [x] Container merge parity across picker, executor and yt-dlp selector aliases.
+- [x] Pause/resume control lane, scoped DAO updates, processor wake/grace/generation, service runner lifecycle and resume diagnostics.
+- [x] Card quick/panel/off modes synced from native Settings + quick download ack.
+- [x] Room v11 migration for subtitle fields registered.
+- [ ] On-device validation of subtitle embedding, audio labels/ordering and pause/resume behavior.
+
+---
+
+## Audit Entry - December 27, 2026: Device Report Fixes — Subtitle 429 Non-Fatal, FAILED Retry, Compact Debug and Faster yt-dlp Preparation
+
+- **Date/Time**: 2026-12-27T12:30:00+05:30
+- **Scope**: Fix the failures reported from a real device run (`app=0.01`, Android 9 OPPO CPH1859, Fast mode): subtitle HTTP 429 aborting the whole download, the retry button doing nothing on FAILED tasks, oversized task debug copies, and the ~2 minute "preparing" delay before the error.
+
+### 1. Timestamp & Target Files/Components
+
+- **`app/src/main/java/com/youdrop/app/core/extractor/SubtitleTracks.kt`**: added `ENGLISH_SUB_LANGS = "en,en-US,en-GB,en-orig"` and `sanitizeYtDlpSubLanguages(raw)`; any wildcard (`en.*`) or unsafe/malformed token now normalizes to the exact English list instead of matching every translated `en-*` track. Updated `FormatModels.kt`, `DownloadDefaults.kt`, `QualityPickerViewModel.kt`, `DownloadTaskEntity.kt` comments/defaults.
+- **`app/src/main/java/com/youdrop/app/core/engine/SubtitleFetcher.kt`**: `fetchForTask` now returns `FetchOutcome(subtitle, rateLimited)`; tracks HTTP 429 across probe/download/InnerTube re-mint; bounded prefetch wall time (`PREFETCH_BUDGET_MS=20s`, probe call timeout 5s, download 12s, InnerTube re-mint `REMINT_BUDGET_MS=8s`); diagnostics include final 429 label and `elapsed=` on success.
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**: `fetchCaptionTracks(videoId, maxTotalMs=8000)` stops profile attempts once the caption re-mint budget is exhausted.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Subtitle prefetch runs before any engine whenever subtitles are requested (not only when native is eligible). A validated prefetched VTT makes yt-dlp omit all subtitle flags (`--write-subs`/`--embed-subs` etc.) and the file is embedded/exported after media in `finalizeYtDlpWithPrefetchedSubtitle`.
+  - A prefetch failure caused by HTTP 429 sets `letYtDlpHandleSubtitles=false` with a diagnostic, so yt-dlp does not repeat the failing subtitle download before media; other prefetch failures still route to yt-dlp subtitle flags with the sanitized exact English language list.
+  - `runDownloadSession` takes `ytDlpHandlesSubtitles`; `runYtDlpStage` catches subtitle-only failures (`isSubtitleFailure`), disables yt-dlp subtitles and retries media-only in the same stage instead of cascading into Stage 2. Stage diagnostics now include `ytDlpSubs=` and `prefetchedSub=`.
+  - yt-dlp subtitle `[download]` lines are excluded from media bytes/progress and `first transfer` (`subtitleWritePhase`, UI label `Preparing subtitles...`).
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt` / `app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt` / `app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - `resetForRetry` returns affected rows. `QueueRepository.resumeTask` detects a FAILED row and routes it through `resetForRetry` + `startQueueWorker` (progress/error cleared, back to PENDING) with `resume(FAILED->retry)` diagnostics; `retryTask` logs rows/new status and only wakes the queue when rows > 0.
+  - Downloads tab cards route `onResume` to `retryTask` when `task.status == FAILED`, else `resumeTask`.
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**: single-task log cap 100→36 lines, combined 14→10, head 2, line cap 180 chars, events 8, slow gaps 4; priority log filter drops repetitive `[ytdlp1]/[ytdlp2] line ` mirrors except errors.
+- **`app/src/main/java/com/youdrop/app/core/storage/MediaStoreExporter.kt`**: sidecar lookup prefers the engine's validated `youdrop-subtitles.vtt` over any leftover yt-dlp `.vtt`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 2. Technical Rationale
+
+- Device log root cause 1 (subtitle 429): `--sub-langs en.*,en` matched 17 translated `en-*` tracks; yt-dlp downloads subtitles before media and aborts the task on the first `HTTP Error 429`. Both Stage 1 (public, +71.9s) and Stage 2 (authenticated, +51.8s) repeated extraction + subtitle attempts; `[jsc:quickjs]` challenge solving took ~44s/26s on the Android 9 device. The script's VisionOS lookup starts in 2–3s but its raw direct URLs return 403 without a matching PO Token; our native path only runs with a captured PO token, so that run correctly fell back to yt-dlp. The app now fetches/validates subtitles itself first (fast timedtext path, same as the script) and keeps yt-dlp from ever downloading a subtitle storm before media.
+- Device log root cause 2 (dead retry): FAILED task cards called `resumeTask`, whose scoped SQL only touches PAUSED rows → `rows=0`, no wake. FAILED now always goes through retry reset + queue wake.
+- Device log root cause 3 (long prep): removing the 17-track subtitle storm from yt-dlp, bounding subtitle prefetch, and handling subtitle-only failures inside the same stage removes duplicate extraction/retry cycles; only one yt-dlp extraction remains on devices without a PO Token (QuickJS challenge speed is CPU-bound on that device).
+- Device debug size reduced ~3x by tighter caps and dropping duplicate yt-dlp line mirrors while keeping error lines, stage cycles, timing and slow gaps.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:compileDebugKotlin --console=plain` (passed prior to Option C).
+- Full `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain` passed in 7m 50s (see Option C entry below).
+
+### 4. Supervisor Review Checklist
+
+- [x] `en.*` wildcard removed everywhere; yt-dlp subtitle language list is exact and sanitized.
+- [x] Prefetched validated VTT is embedded/exported by us and never re-downloaded by yt-dlp; 429 prefetch skips yt-dlp subtitle flags; subtitle-only failures never fail media.
+- [x] FAILED card retry works from Downloads tab, queue drawer, notification action and repository resume path.
+- [x] Single-task debug report capped and deduplicated.
+- [x] Subtitle timing budget bounded so dead/rate-limited timedtext cannot stall media start.
+
+
+## Audit Entry - December 27, 2026: Option C Passive PO Token Capture, Diagnostics & Longer Debug Reports
+
+- **Date/Time**: 2026-12-27T16:35:00+05:30
+- **Scope**: Fix passive PO Token capture blind spots (`googlevideo.com/videoplayback` `pot=`/`c=` and scanning all player formats), add secret-free `poDiag:` telemetry (including read-only `bg_st_hr` and `WebPoClient` availability probes), fix misleading `ytdlp2` `poToken=` logging, keep longer debug reports while debugging, and remove a duplicate clause in `FormatSelectorBuilder`.
+
+### 1. Root Cause & `debug.txt` Findings (9m53s Failure Analysis)
+
+- The user's `debug.txt` (captured on an older build before the Dec 27 device-report fixes) spent 593s before failing:
+  - Queue pickup `115ms`; native `fast`/`jvm` skipped in `6ms`/`5ms` due to `poToken=no`.
+  - `ytdlp1` (451.6s total, 0 media bytes): `13.3s` Python cold start, `110s` `[jsc:quickjs]` challenge solve, `59s` `m3u8`/info, `140s` stalled downloading a 3.42 KiB subtitle at 24.91 B/s, `122s` stalled until `ERROR: Unable to download video subtitles for 'en-zh-Hans': HTTP Error 429`.
+  - `ytdlp2` (141.7s total): `76s` cookie-mode webpage stall (`unable to extract yt initial data`), `32s` `[jsc:quickjs]` solve, `18s` `m3u8`, then `ERROR: Unable to download video subtitles for 'en-nl': HTTP Error 429`.
+- Passive capture blind spots identified:
+  - `YouTubeJsScripts.kt` and `WebViewSessionManager.kt` scanned only the first 8 entries of `adaptiveFormats || formats` for `pot=` and never inspected live `googlevideo.com/videoplayback` requests or `performance.getEntriesByType('resource')`.
+  - `YouTubeBrowserScreen.shouldInterceptRequest` never read `pot=` / `c=` from `videoplayback` requests.
+  - `DownloadEngineExecutor.kt` logged `poToken=!authExtractorArgs.isNullOrBlank()` for `ytdlp2`, which printed `poToken=yes` even when only `visitor_data` was present.
+  - No read-only diagnostics reported whether `/youtubei/v1/player` fired, what client names ran, whether `serviceIntegrityDimensions` appeared, or whether `bg_st_hr` / `bevasrs.wpc` exist on `m.youtube.com`.
+
+### 2. Timestamp & Target Files/Components
+
+- **`app/src/main/java/com/youdrop/app/core/webview/WebViewSessionManager.kt`**:
+  - Separate `player` (`serviceIntegrityDimensions.poToken`) and `gvs` (`pot=` from format/videoplayback URLs) token slots with `context`, `source`, client, and capture timestamps; `currentPoToken` reflects `player ?: gvs`.
+  - Deduplicates unchanged `SharedPreferences` writes (only persists when value/client/source changes or >60s old).
+  - `captureTokensFromPlayerJson` now scans all `adaptiveFormats` and `formats` entries.
+  - `getExtractorArgs()` emits `po_token=<client>.player+<tok>` for player tokens and `po_token=<client>.gvs+<tok>` for gvs tokens accurately.
+  - Added secret-free `PoCaptureDiag` state (`recordNativePlaybackRequest`, `updateJsDiagnostics`, `formatDiagnosticsSummary`).
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsBridge.kt`**:
+  - Added `onVideoPlaybackPot(pot, clientName, source)` and secret-free `onPoDiagnostics(...)` while keeping existing `onSessionTokens` intact.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**:
+  - Scans all `adaptiveFormats` and `formats` for `pot=`, routing URL `pot=` to `onVideoPlaybackPot(..., 'format_url')`.
+  - Passively reads `pot=` and `c=` from `fetch`, `XMLHttpRequest`, and the latest 60 `performance.getEntriesByType('resource')` `googlevideo.com/videoplayback` entries.
+  - Adds read-only `probeWebPoClientReadOnly()` checking `ytcfg.get('EXPERIMENT_FLAGS').bg_st_hr` and `window.top['havuokmhhs-0']?.bevasrs?.wpc` (plus a bounded top-window scan of up to 2,000 keys, capped at 3 attempts) without minting tokens.
+  - Reports deduplicated secret-free `onPoDiagnostics(...)` on change, navigation, scan ticks, and download triggers.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - `shouldInterceptRequest` passively inspects `*.googlevideo.com/videoplayback` query parameters (`pot`, `c`) and forwards to `WebViewSessionManager.recordNativePlaybackRequest` (read-only, never blocks or modifies requests).
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**:
+  - Restored longer debug output per user request while debugging (`MAX_SINGLE_LOG_LINES = 120`, `MAX_COMBINED_LOG_LINES = 25`, `MAX_LOG_HEAD_LINES = 4`, `MAX_LINE_CHARS = 240`, `MAX_EVENT_LINES = 16`, `MAX_GAP_LINES = 8`), keeping key yt-dlp extraction/subtitle/error lines in priority selection.
+  - Header now logs `ctx`, `src`, separate `playerPo`/`gvsPo` status/client/age, and `poDiag: ...`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Fixed `ytdlp2` start log to report real `poToken`, `poCtx`, `visitorData`, and `extractorArgs` presence separately.
+- **`app/src/main/java/com/youdrop/app/core/extractor/FormatSelectorBuilder.kt`**:
+  - Avoids emitting a duplicate `$videoBase+$audioBase/` fallback when `preferredAudio == audioBase`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Technical Rationale
+
+- Passive observation with strict context separation (`player` vs `gvs`) closes blind spots without risking extra network requests, cookie leaks to `googlevideo`, or hardcoded `player_client` overrides.
+- Read-only `bg_st_hr` and `bevasrs.wpc` diagnostics tell us directly from the next device debug report whether `m.youtube.com` supports active `WebPoClient` minting (Option A/B) before adding minting complexity.
+- Non-subtitle time savings identified for follow-up (not changed blindly): `tv_samsung` triggers `[jsc:quickjs]` (44s–110s) and `m3u8` fetches (18s–59s) while `visionos` is JS-less; Stage 2 webpage stalls (76s) occurred without a real PO Token; unlocking native `VISIONOS`/FastDirect bypasses Python/QuickJS entirely.
+
+### 4. Verification
+
+- JS syntax check (`bun -` `new Function(...)` on `INJECTION_SCRIPT`): `JS syntax OK, length=88977`.
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 7m 50s` (73 actionable tasks: 16 executed, 57 up-to-date; only pre-existing `YouTubeBrowserScreen.kt:487` `databaseEnabled` deprecation warning). `lintVitalRelease`, R8 minification, and release APK packaging all passed.
+- Userscript cross-check (`1DM_YouTube_v4.6.1_Exclusion+Picker+Card-Buttons+Video-Page-Button.user.js`): confirmed `SubtitleTracks.pickEnglish` matches `pickSubtitle` 1:1 (single English manual-first then auto track, `fmt=vtt`). Noted two minor follow-ups for device testing: `SubtitleFetcher` sends WebView cookies + `Accept-Language`, and yt-dlp fallback `en,en-US,en-GB,en-orig` can be narrowed to the single resolved `subtitleLanguage` if multiple English variants appear.
+- On-device verification (OPPO CPH1859, Android 9): pending user install + fresh **Copy debug** report.
+
+### 5. Supervisor Review Checklist
+
+- [x] `player` and `gvs` PO Tokens separated and emitted with accurate `.player` / `.gvs` contexts.
+- [x] All `adaptiveFormats` + `formats` and live `videoplayback` (`fetch`, `XHR`, `performance`, `shouldInterceptRequest`) observed read-only.
+- [x] Read-only `bg_st_hr` and `bevasrs.wpc` availability probe emits secret-free `poDiag:`.
+- [x] Longer debug caps restored while debugging; `ytdlp2` `poToken=` logging fixed.
+- [x] No hardcoded `player_client` overrides, no cookies to `googlevideo`, no GitHub release publish, `image_resizer.html` untouched.
+- [x] JS syntax check + Gradle build/lint/release verified; committing/pushing to `origin/v2`.

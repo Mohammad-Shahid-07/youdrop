@@ -1,0 +1,474 @@
+package com.youdrop.app.core.worker
+
+import android.content.Context
+import com.youdrop.app.core.database.AppDatabase
+import com.youdrop.app.core.database.DownloadTaskEntity
+import com.youdrop.app.core.database.TaskStatus
+import com.youdrop.app.core.diagnostics.DebugEventLog
+import com.youdrop.app.core.diagnostics.DownloadDiagnostics
+import com.youdrop.app.core.engine.DownloadEngineExecutor
+import com.youdrop.app.core.storage.MediaStoreExporter
+import com.youdrop.app.core.storage.ThumbnailImageLoader
+import com.youdrop.app.core.webview.AdBlockEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import timber.log.Timber
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Shared queue execution loop used by both the immediate foreground service and the
+ * WorkManager fallback. A mutex guarantees only one loop owns the queue in this process, so
+ * the fast foreground path and WorkManager can never download the same task twice.
+ */
+object DownloadQueueProcessor {
+
+    private const val IDLE_GRACE_MS = 1_000L
+
+    private val loopMutex = Mutex()
+    private val activeJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val wakeCounter = AtomicLong(0L)
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    /** Monotonic wake sequence used by the service to avoid missing a start while exiting. */
+    val wakeSequence: Long
+        get() = wakeCounter.get()
+
+    fun wake() {
+        wakeCounter.incrementAndGet()
+    }
+
+    fun cancelJob(taskId: String) {
+        val job = activeJobs[taskId]
+        val cancelled = job?.cancel(CancellationException("Task $taskId was paused or cancelled")) ?: false
+        Timber.i("DownloadQueueProcessor: cancelJob %s found=%b cancelled=%b", taskId, job != null, cancelled)
+    }
+
+    fun cancelAllJobs() {
+        // Do NOT clear the map here: each job removes itself in its finally block after its
+        // NonCancellable status handler finishes. Clearing early let the loop launch a second job
+        // for the same task while the old cancellation handler was still writing the database.
+        val jobs = activeJobs.values.toList()
+        jobs.forEach { it.cancel(CancellationException("All tasks paused or cancelled")) }
+        Timber.i("DownloadQueueProcessor: cancelAllJobs count=%d", jobs.size)
+    }
+
+    /**
+     * Runs until the queue has no pending tasks and no active jobs, or until [isStopped] is true.
+     * [onLoopStarted] runs once the loop mutex is held (used by WorkManager to promote to
+     * foreground only when it actually owns execution).
+     */
+    suspend fun run(
+        context: Context,
+        runner: String,
+        isStopped: () -> Boolean,
+        onLoopStarted: suspend () -> Unit = {}
+    ) {
+        loopMutex.withLock {
+            isRunning = true
+            val appContext = context.applicationContext
+            val database = AppDatabase.getInstance(appContext)
+            val dao = database.downloadDao()
+            val maxConcurrency = AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)
+            var observedWake = wakeCounter.get()
+
+            DebugEventLog.record(appContext, "worker", "loop started runner=$runner maxConcurrency=$maxConcurrency")
+            Timber.i("DownloadQueueProcessor started (runner=%s, maxConcurrency=%d)", runner, maxConcurrency)
+            try {
+                onLoopStarted()
+
+                // A previous process may have been killed while tasks were marked
+                // DOWNLOADING/MERGING. Nothing is running in this fresh loop yet, so recover them
+                // before taking new work. PAUSED/PENDING rows are untouched.
+                val interruptedCount = runCatching { dao.countInterruptedTasks() }.getOrDefault(0)
+                if (interruptedCount > 0) {
+                    runCatching { dao.resetInterruptedTasks() }
+                    DebugEventLog.record(
+                        appContext,
+                        "worker",
+                        "recovered interrupted rows=$interruptedCount runner=$runner"
+                    )
+                }
+
+                coroutineScope {
+                    var idleSinceMs = -1L
+                    while (!isStopped()) {
+                        val currentWake = wakeCounter.get()
+                        if (currentWake != observedWake) {
+                            observedWake = currentWake
+                            idleSinceMs = -1L
+                        }
+                        val availableSlots = maxConcurrency - activeJobs.size
+                        if (availableSlots > 0) {
+                            val pendingTasks = dao.getNextPendingTasks(availableSlots)
+                            if (pendingTasks.isNotEmpty()) {
+                                idleSinceMs = -1L
+                                for (task in pendingTasks) {
+                                    if (activeJobs.containsKey(task.id)) continue
+                                    if (DownloadEngineExecutor.isPaused(task.id)) continue
+                                    val fresh = dao.getTaskById(task.id)
+                                    if (fresh?.status != TaskStatus.PENDING) continue
+                                    // Atomic claim: a concurrent pause/delete makes this return 0
+                                    // instead of overwriting PAUSED with DOWNLOADING.
+                                    if (dao.claimPendingTask(task.id) == 0) continue
+
+                                    val waitMs = (System.currentTimeMillis() - task.createdAt).coerceAtLeast(0L)
+                                    runCatching {
+                                        dao.appendDiagnostics(
+                                            task.id,
+                                            DownloadDiagnostics.format(
+                                                message = "picked status=DOWNLOADING runner=$runner queueGroup=${task.queueGroup} queueIndex=${task.queueIndex} waited=${waitMs}ms progress=${task.progressPercent.toInt()}% downloaded=${task.downloadedBytes}",
+                                                tag = "worker"
+                                            )
+                                        )
+                                    }
+                                    DebugEventLog.record(
+                                        appContext,
+                                        "worker",
+                                        "picked task=${task.id.take(8)} runner=$runner waited=${waitMs}ms"
+                                    )
+
+                                    // LAZY + assign-before-start closes the race where a fast job
+                                    // finished its finally block before activeJobs[task.id] was set.
+                                    lateinit var job: kotlinx.coroutines.Job
+                                    job = launch(start = CoroutineStart.LAZY) {
+                                        try {
+                                            executeSingleTask(appContext, dao, task)
+                                        } catch (e: Throwable) {
+                                            withContext(NonCancellable) {
+                                                handleJobFailure(appContext, dao, task, runner, e, isStopped)
+                                            }
+                                        } finally {
+                                            activeJobs.remove(task.id, job)
+                                        }
+                                    }
+                                    activeJobs[task.id] = job
+                                    job.start()
+                                }
+                            } else if (activeJobs.isEmpty()) {
+                                val now = System.currentTimeMillis()
+                                if (idleSinceMs < 0L) idleSinceMs = now
+                                if (now - idleSinceMs >= IDLE_GRACE_MS) {
+                                    Timber.i("DownloadQueueProcessor: Queue is empty and no active downloads; finishing.")
+                                    DebugEventLog.record(
+                                        appContext,
+                                        "worker",
+                                        "loop idle exit runner=$runner idle=${now - idleSinceMs}ms"
+                                    )
+                                    break
+                                }
+                            } else {
+                                idleSinceMs = -1L
+                            }
+                        }
+                        delay(250L)
+                    }
+
+                    if (isStopped()) {
+                        activeJobs.values.forEach { it.cancel() }
+                    }
+                }
+            } finally {
+                if (isStopped()) {
+                    activeJobs.values.forEach { it.cancel() }
+                    activeJobs.clear()
+                    withContext(NonCancellable) {
+                        try {
+                            dao.resetInterruptedTasks()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                isRunning = false
+                DebugEventLog.record(appContext, "worker", "loop finished runner=$runner")
+            }
+        }
+    }
+
+    /**
+     * Cancellation/failure handler for one task job. All status writes are scoped (`...IfRunning`)
+     * so a handler unwinding from an old run can never overwrite a concurrent pause (PAUSED) or
+     * resume (PENDING) written by the serialized control lane.
+     */
+    private suspend fun handleJobFailure(
+        appContext: Context,
+        dao: com.youdrop.app.core.database.DownloadDao,
+        task: DownloadTaskEntity,
+        runner: String,
+        e: Throwable,
+        isStopped: () -> Boolean
+    ) {
+        val pausedFlag = DownloadEngineExecutor.isPaused(task.id)
+        val current = runCatching { dao.getTaskById(task.id) }.getOrNull()
+        val statusNow = current?.status
+        val explicitPause = pausedFlag || statusNow == TaskStatus.PAUSED
+        if (explicitPause) {
+            val rows = if (statusNow == TaskStatus.DOWNLOADING ||
+                statusNow == TaskStatus.MERGING ||
+                statusNow == TaskStatus.EXPANDING
+            ) {
+                runCatching { dao.pauseTaskIfRunning(task.id) }.getOrDefault(0)
+            } else {
+                0
+            }
+            val after = runCatching { dao.getTaskById(task.id) }.getOrNull()
+            runCatching {
+                dao.appendDiagnostics(
+                    task.id,
+                    DownloadDiagnostics.format(
+                        message = "pause handler runner=$runner exception=${e.javaClass.simpleName} flag=$pausedFlag " +
+                            "dbBefore=$statusNow rows=$rows dbAfter=${after?.status} " +
+                            "progress=${after?.progressPercent?.toInt()}% downloaded=${after?.downloadedBytes}",
+                        tag = "worker"
+                    )
+                )
+            }
+            DebugEventLog.record(
+                appContext,
+                "worker",
+                "task=${task.id.take(8)} pause unwind runner=$runner flag=$pausedFlag before=$statusNow after=${after?.status} rows=$rows"
+            )
+            if (after?.status == TaskStatus.PENDING) {
+                // A serialized resume already moved the row to PENDING; wake so it is picked up.
+                wake()
+            }
+            Timber.i(
+                "DownloadQueueProcessor: Task %s preserved as PAUSED (status=%s rows=%d)",
+                task.id,
+                after?.status,
+                rows
+            )
+        } else if (isStopped() || e is CancellationException || e is InterruptedException) {
+            val rows = runCatching { dao.resetTaskToPendingIfRunning(task.id) }.getOrDefault(0)
+            val after = runCatching { dao.getTaskById(task.id) }.getOrNull()
+            runCatching {
+                dao.appendDiagnostics(
+                    task.id,
+                    DownloadDiagnostics.format(
+                        message = "loop interrupted/cancelled runner=$runner exception=${e.javaClass.simpleName} " +
+                            "stopped=${isStopped()} rows=$rows dbAfter=${after?.status}",
+                        tag = "worker"
+                    )
+                )
+            }
+            DebugEventLog.record(
+                appContext,
+                "worker",
+                "task=${task.id.take(8)} reset runner=$runner rows=$rows after=${after?.status}"
+            )
+            Timber.i("DownloadQueueProcessor: Loop stopped; reset task %s to %s", task.id, after?.status)
+        } else {
+            val failureText = e.localizedMessage ?: "Download failed"
+            runCatching {
+                dao.appendDiagnostics(
+                    task.id,
+                    DownloadDiagnostics.format(
+                        message = "failed runner=$runner: ${e.javaClass.simpleName}: ${DownloadDiagnostics.redact(failureText)}",
+                        tag = "worker"
+                    )
+                )
+            }
+            dao.markFailed(task.id, failureText)
+            DownloadNotificationManager.cancelProgressNotification(appContext, task.id)
+        }
+    }
+
+    private suspend fun executeSingleTask(
+        appContext: Context,
+        dao: com.youdrop.app.core.database.DownloadDao,
+        nextTask: DownloadTaskEntity
+    ) {
+        if (DownloadEngineExecutor.isPaused(nextTask.id) || dao.getTaskById(nextTask.id)?.status == TaskStatus.PAUSED) {
+            Timber.i("DownloadQueueProcessor: Task %s is already paused. Halting before download.", nextTask.id)
+            throw CancellationException("Task ${nextTask.id} was paused")
+        }
+
+        var lastNotifTimeMs = 0L
+        var lastDbWriteMs = 0L
+        var lastKnownTotalBytes = nextTask.totalBytes
+
+        // A slow thumbnail CDN must never delay the transfer itself: the notification simply
+        // starts without artwork when i.ytimg.com does not answer within 1.5 s.
+        val thumbBmp = withTimeoutOrNull(1_500L) {
+            ThumbnailImageLoader.loadBitmap(nextTask.thumbnailUrl, nextTask.videoId)
+        }
+
+        val downloadedFile = DownloadEngineExecutor.executeDownload(appContext, nextTask) { update ->
+            val currentTask = dao.getTaskById(nextTask.id)
+            val pausedFlag = DownloadEngineExecutor.isPaused(nextTask.id)
+            if (currentTask?.status == TaskStatus.PAUSED ||
+                currentTask?.status == TaskStatus.CANCELLED ||
+                pausedFlag
+            ) {
+                runCatching {
+                    dao.appendDiagnostics(
+                        nextTask.id,
+                        DownloadDiagnostics.format(
+                            message = "pause observed during progress update at ${update.progress.toInt()}% " +
+                                "status=${update.status} dbStatus=${currentTask?.status} flag=$pausedFlag",
+                            tag = "worker"
+                        )
+                    )
+                }
+                DownloadEngineExecutor.pauseTask(nextTask.id)
+                throw CancellationException("Task ${nextTask.id} was paused")
+            }
+
+            val currentTotal = if (update.totalBytes > 0L) {
+                lastKnownTotalBytes = update.totalBytes
+                update.totalBytes
+            } else lastKnownTotalBytes
+            val currentDownloaded = if (update.downloadedBytes > 0L) update.downloadedBytes else (currentTotal * (update.progress / 100f)).toLong()
+
+            val now = System.currentTimeMillis()
+            val isStatusChange = update.status == TaskStatus.MERGING || update.progress >= 100f
+            if (isStatusChange || (now - lastDbWriteMs >= 500L)) {
+                lastDbWriteMs = now
+                dao.updateProgress(
+                    id = nextTask.id,
+                    progress = update.progress,
+                    downloadedBytes = currentDownloaded,
+                    totalBytes = currentTotal,
+                    speed = update.speedText,
+                    eta = update.etaSeconds,
+                    status = update.status,
+                    videoBytes = update.videoBytes,
+                    audioBytes = update.audioBytes,
+                    activeConnections = update.activeConnections,
+                    segmentProgressCsv = update.segmentProgressCsv
+                )
+            }
+
+            if (now - lastNotifTimeMs >= 1000L || update.progress >= 100f || update.status == TaskStatus.MERGING) {
+                lastNotifTimeMs = now
+                val notif = DownloadNotificationManager.buildProgressNotification(
+                    context = appContext,
+                    title = nextTask.title,
+                    progressPercent = update.progress,
+                    speedText = update.speedText,
+                    etaSeconds = update.etaSeconds,
+                    status = update.status,
+                    downloadedBytes = currentDownloaded,
+                    totalBytes = currentTotal,
+                    thumbnailBitmap = thumbBmp,
+                    taskId = nextTask.id
+                )
+                runCatching {
+                    val notifManager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                    notifManager.notify(DownloadNotificationManager.getNotificationId(nextTask.id), notif)
+                }.onFailure { Timber.w(it, "Notification progress update skipped") }
+            }
+        }
+
+        val pauseAtCompletion = DownloadEngineExecutor.isPaused(nextTask.id)
+        val dbAtCompletion = runCatching { dao.getTaskById(nextTask.id)?.status }.getOrNull()
+        if (pauseAtCompletion || dbAtCompletion == TaskStatus.PAUSED) {
+            runCatching {
+                dao.appendDiagnostics(
+                    nextTask.id,
+                    DownloadDiagnostics.format(
+                        message = "pause observed before export: suppressing export flag=$pauseAtCompletion dbStatus=$dbAtCompletion",
+                        tag = "worker"
+                    )
+                )
+            }
+            Timber.i("DownloadQueueProcessor: Task %s was paused upon completion return. Suppressing export.", nextTask.id)
+            throw CancellationException("Task ${nextTask.id} was paused")
+        }
+
+        val exportResult = MediaStoreExporter.exportToPublicDownloads(
+            context = appContext,
+            sourceFile = downloadedFile,
+            title = nextTask.title,
+            isAudioOnly = nextTask.isAudioOnly,
+            fallbackExt = nextTask.outputExt,
+            targetFolder = nextTask.downloadFolder
+        )
+
+        val actualBytes = exportResult.sizeBytes.takeIf { it > 0L }
+            ?: downloadedFile.length().takeIf { downloadedFile.exists() && it > 0L }
+            ?: MediaStoreExporter.sizeBytesOf(appContext, exportResult.contentUri)
+                .takeIf { it > 0L }
+            ?: nextTask.totalBytes
+
+        // Optional sidecar subtitles: only when the user explicitly chose a .vtt file next to
+        // the media. The sidecar is validated/fetched by the engine; export failure is diagnostic
+        // only and never turns a completed media download into a failed task.
+        if (nextTask.saveSubtitleFile && !nextTask.isAudioOnly) {
+            try {
+                val workDir = MediaStoreExporter.getTaskWorkDir(appContext, nextTask.id)
+                val subtitleFile = MediaStoreExporter.findFinishedSubtitleFile(workDir)
+                if (subtitleFile != null) {
+                    val subtitleExport = MediaStoreExporter.exportToPublicDownloads(
+                        context = appContext,
+                        sourceFile = subtitleFile,
+                        title = nextTask.title,
+                        isAudioOnly = false,
+                        fallbackExt = "vtt",
+                        targetFolder = nextTask.downloadFolder
+                    )
+                    runCatching {
+                        dao.appendDiagnostics(
+                            nextTask.id,
+                            DownloadDiagnostics.format(
+                                message = "subtitle export=${DownloadDiagnostics.redact(subtitleExport.displayPath)} bytes=${subtitleExport.sizeBytes}",
+                                tag = "worker"
+                            )
+                        )
+                    }
+                } else {
+                    runCatching {
+                        dao.appendDiagnostics(
+                            nextTask.id,
+                            DownloadDiagnostics.format(
+                                message = "subtitle sidecar missing in work dir; media kept",
+                                tag = "worker"
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                runCatching {
+                    dao.appendDiagnostics(
+                        nextTask.id,
+                        DownloadDiagnostics.format(
+                            message = "subtitle export failed: ${e.javaClass.simpleName}: ${DownloadDiagnostics.redact(e.message.orEmpty())}",
+                            tag = "worker"
+                        )
+                    )
+                }
+                Timber.w(e, "Subtitle sidecar export failed for task %s", nextTask.id)
+            }
+        }
+
+        runCatching {
+            dao.appendDiagnostics(
+                nextTask.id,
+                DownloadDiagnostics.format(
+                    message = "completed export=${DownloadDiagnostics.redact(exportResult.displayPath)} bytes=$actualBytes",
+                    tag = "worker"
+                )
+            )
+        }
+        dao.markCompleted(nextTask.id, exportResult.contentUri, exportResult.displayPath, actualBytes)
+
+        if (exportResult.displayPath != downloadedFile.absolutePath) {
+            MediaStoreExporter.cleanupTaskWorkDir(appContext, nextTask.id)
+        }
+
+        DownloadNotificationManager.postCompletionNotification(appContext, nextTask.title, nextTask.isAudioOnly)
+        DownloadNotificationManager.cancelProgressNotification(appContext, nextTask.id)
+        Timber.i("Completed queue task: %s", nextTask.title)
+    }
+}

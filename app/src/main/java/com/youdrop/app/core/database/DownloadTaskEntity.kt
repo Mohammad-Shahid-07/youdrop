@@ -53,6 +53,19 @@ data class DownloadTaskEntity(
     val sponsorSegmentsJson: String? = null,
     val embedSubtitles: Boolean = false,
     val embedChapters: Boolean = false,
+    /** yt-dlp `--sub-langs` list captured when the task was queued (null defaults to exact English codes). */
+    val subtitleLanguages: String? = null,
+    /** Allow automatic captions as fallback when manual English subtitles are missing. */
+    @ColumnInfo(defaultValue = "1")
+    val writeAutoSubtitles: Boolean = true,
+    /** Save a validated WebVTT sidecar file next to the media instead of embedding subtitles. */
+    @ColumnInfo(defaultValue = "0")
+    val saveSubtitleFile: Boolean = false,
+    /** Caption timedtext URL captured at resolution time (manual English preferred, auto fallback). */
+    val subtitleUrl: String? = null,
+    val subtitleLanguage: String? = null,
+    @ColumnInfo(defaultValue = "0")
+    val subtitleIsAuto: Boolean = false,
     val downloadFolder: String? = null,
     val resolvedVideoStreamUrl: String? = null,
     val resolvedAudioStreamUrl: String? = null,
