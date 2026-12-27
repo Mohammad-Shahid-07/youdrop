@@ -3171,3 +3171,33 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - [x] Longer debug caps restored while debugging; `ytdlp2` `poToken=` logging fixed.
 - [x] No hardcoded `player_client` overrides, no cookies to `googlevideo`, no GitHub release publish, `image_resizer.html` untouched.
 - [x] JS syntax check + Gradle build/lint/release verified; committing/pushing to `origin/v2`.
+
+
+## Audit Entry - December 27, 2026: Post-Media Subtitles, FFmpeg Linker Fix (`libavdevice.so.61`) & Long-Press Mode Toast
+
+- **Date/Time**: 2026-12-27T17:00:00+05:30
+- **Scope**: Fix `SubtitleEmbedder` failing to link `libavdevice.so.61` (spotted in `debug (1).txt`), move subtitles strictly after media download & merge (never passing `--write-subs` to `yt-dlp`), add cookie-free 403/429 retry to `SubtitleFetcher`, fix card-button long-press reliability + native Android `Toast`, and record `debug (1).txt` findings (`bgStHr=yes`, `wpc=yes(scan)`).
+
+### 1. Findings from `debug (1).txt` (Build `2483ef9`, OPPO CPH1859 Android 9)
+
+- Download dropped from **9m53s (FAILED)** to **1m39s (COMPLETED)** (`396+250-20`, 360p AV1 + 77k Opus WebM, 15.5 MB).
+- `poDiag`: `bgStHr=yes wpc=yes(scan)` confirms `WebPoClient` IS present on `m.youtube.com` under a dynamic key (not `havuokmhhs-0`), so active PO Token minting is viable!
+- `SubtitleFetcher` succeeded in **`788ms`** (84,414 bytes valid English WebVTT).
+- `SubtitleEmbedder` failed with: `CANNOT LINK EXECUTABLE ".../lib/arm64/libffmpeg.so": library "libavdevice.so.61" not found`. `youtubedl-android:0.18.1` extracts `libffmpeg.zip.so` companion libs into `packages/ffmpeg/usr/lib`, which `parentFile.parentFile/lib` missed when running `nativeLibraryDir/libffmpeg.so`.
+- Remaining yt-dlp time: `45.7s` `[jsc:quickjs]`, `12.0s` `m3u8`, `7.0s` Python startup, `23.3s` actual media transfer, `1.7s` merge.
+
+### 2. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/engine/SubtitleEmbedder.kt`**: Added public `resolveFFmpegLibDirs(context, ffmpegBin)` covering `youtubedl-android/packages/{ffmpeg,python}/usr/lib` under `noBackupFilesDir` and `filesDir`, a bounded `maxDepth(6)` search for `libavdevice.so*`, `ffmpegBin`'s relative `lib` dir, and `nativeLibraryDir`.
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`** & **`DirectJvmStreamDownloader.kt`**: Reused `SubtitleEmbedder.resolveFFmpegLibDirs(...)` so native FFmpeg muxing won't hit the same `libavdevice.so.61` linker error.
+- **`app/src/main/java/com/youdrop/app/core/engine/SubtitleFetcher.kt`**: Added cookie-free retry on HTTP `403`/`429` inside `probe()` and `download()` (matching the 1DM userscript's minimal request headers).
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: Removed pre-media subtitle prefetch and set `ytDlpHandlesSubtitles = false` so `yt-dlp` never downloads subtitles before media or aborts media on subtitle HTTP 429. Added `attachSubtitlesAtEnd(result, sourceLabel)` executed strictly after native or `yt-dlp` finishes downloading and merging; any subtitle fetch/embed error is non-fatal and keeps the completed media file.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**: Added `-webkit-user-select: none`, `-webkit-touch-callout: none`, `touch-action: manipulation` on `.vg-btn`; prevented duplicate `pointerdown`/`touchstart`/`mousedown` events from resetting the 500ms hold timer; raised move cutoff to 20px; added scroll-delta guard (`>10px`); ignored premature `pointercancel` when finger hasn't moved; triggered toggle on `contextmenu` if not moved/fired.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**: Added native Android `Toast` inside `onCardModeChanged` (`Card buttons: one-tap download` / `open picker` / `off`).
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- JS syntax check (`bun -` `new Function(...)` on `INJECTION_SCRIPT`): `JS syntax OK, length=89801`.
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 7m 45s` (73 actionable tasks: 15 executed, 58 up-to-date; only pre-existing deprecation warnings).
+- Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).

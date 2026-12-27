@@ -198,12 +198,10 @@ object DownloadEngineExecutor {
             // re-minted once via InnerTube at start and then falls back to yt-dlp.
             // =================================================================
             val hasPoToken = !WebViewSessionManager.currentPoToken.isNullOrBlank()
-            // Native engines copy raw streams and cannot write/embed chapter tracks. Subtitle
-            // tasks can still use native: the validated English WebVTT is fetched up front and
-            // embedded/exported after the native merge. If that fetch fails for a normal reason
-            // we disable native and let yt-dlp own the subtitle workflow. If timedtext already
-            // answered HTTP 429, native stays available and the media is kept without subtitles
-            // (subtitle failures are diagnostic-only). Chapters always force yt-dlp.
+            // Native engines copy raw streams and cannot write/embed chapter tracks. Subtitles are
+            // always fetched and embedded AFTER media finishes downloading and merging (matching
+            // the userscript's fast timedtext path), so subtitles can never delay media startup,
+            // trigger HTTP 429 before media, or cause a media download to fail.
             val wantsSubtitles = task.embedSubtitles || task.saveSubtitleFile
             val wantsChapters = task.embedChapters
             val requiresYtDlpExtras = wantsChapters
@@ -280,55 +278,10 @@ object DownloadEngineExecutor {
                 )
             }
 
-            // Subtitle tasks: fetch + validate the English WebVTT before native engines run.
-            // Native merges cannot write subtitles on their own; the fetched file is embedded
-            // after a successful native merge (or kept for sidecar export). A fetch failure
-            // disables native so yt-dlp handles subtitles with its own fallback flags.
-            var fetchedSubtitle: SubtitleFetcher.FetchedSubtitle? = null
-            var subtitleRateLimited = false
-            if (wantsSubtitles) {
-                val mode = if (task.embedSubtitles) "embed" else "sidecar"
-                val prefetchStartedAt = System.currentTimeMillis()
-                diag(
-                    "subtitle",
-                    "prefetch start mode=$mode auto=${DownloadDiagnostics.booleanLabel(task.writeAutoSubtitles)} " +
-                        "stored=${DownloadDiagnostics.booleanLabel(!task.subtitleUrl.isNullOrBlank())}"
-                )
-                val outcome = SubtitleFetcher.fetchForTask(context, task, workDir) { line ->
-                    diag("subtitle", line)
-                }
-                val fetched = outcome.subtitle
-                subtitleRateLimited = outcome.rateLimited
-                if (fetched != null) {
-                    fetchedSubtitle = fetched
-                    diag(
-                        "subtitle",
-                        "prefetch success file=${fetched.file.name} bytes=${fetched.file.length()} " +
-                            "lang=${fetched.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(fetched.isAuto)} " +
-                            "elapsed=${System.currentTimeMillis() - prefetchStartedAt}ms"
-                    )
-                } else if (outcome.rateLimited) {
-                    diag(
-                        "subtitle",
-                        "prefetch unavailable after ${System.currentTimeMillis() - prefetchStartedAt}ms " +
-                            "(http 429); keeping native when allowed and skipping yt-dlp subtitle download " +
-                            "so media is not aborted"
-                    )
-                } else if (nativeAllowed) {
-                    nativeAllowed = false
-                    nativeSkipReason = "subtitle fetch failed; yt-dlp fallback"
-                    diag("start", "native disabled: $nativeSkipReason")
-                } else {
-                    diag("subtitle", "prefetch unavailable; yt-dlp will handle subtitles with fallback flags")
-                }
-            }
-            // If our validated WebVTT prefetch succeeded we embed/export it ourselves after the
-            // media transfer and do NOT let yt-dlp re-download subtitles (which downloads before
-            // media and aborts the whole task on a single HTTP 429). When prefetch failed because
-            // timedtext rate-limited us (429), letting yt-dlp retry all subtitle downloads would
-            // just stall preparation and fail the media transfer again; skip them in that case.
-            // For other prefetch failures yt-dlp keeps the subtitle flags as the fallback owner.
-            var letYtDlpHandleSubtitles = wantsSubtitles && fetchedSubtitle == null && !subtitleRateLimited
+            // Subtitles are intentionally deferred until AFTER media download & merge completes.
+            // Never let yt-dlp fetch subtitles before media (it stalls preparation and aborts the
+            // entire download on a single HTTP 429).
+            val letYtDlpHandleSubtitles = false
 
             fun isFresh(source: DirectStreamSource?): Boolean {
                 if (source == null) return false
@@ -668,22 +621,51 @@ object DownloadEngineExecutor {
                 }
             }
 
-            suspend fun finalizeNativeWithSubtitles(result: File): File? {
+            suspend fun attachSubtitlesAtEnd(result: File, sourceLabel: String): File {
                 if (!wantsSubtitles) return result
-                if (task.embedSubtitles) {
-                    val sub = fetchedSubtitle
-                    if (sub == null && subtitleRateLimited) {
-                        diag("subtitle", "embed skipped: timedtext http 429; keeping media without subtitle")
-                        return result
+                if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                    throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
+                }
+                val mode = if (task.embedSubtitles) "embed" else "sidecar"
+                val fetchStartedAt = System.currentTimeMillis()
+                diag(
+                    "subtitle",
+                    "post-media fetch start ($sourceLabel) mode=$mode " +
+                        "auto=${DownloadDiagnostics.booleanLabel(task.writeAutoSubtitles)} " +
+                        "stored=${DownloadDiagnostics.booleanLabel(!task.subtitleUrl.isNullOrBlank())}"
+                )
+                val outcome = try {
+                    SubtitleFetcher.fetchForTask(context, task, workDir) { line ->
+                        diag("subtitle", line)
                     }
-                    if (sub == null) {
-                        diag("subtitle", "embed skipped: no prefetched subtitle; falling back to yt-dlp")
-                        runCatching { result.delete() }
-                        return null
-                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     diag(
                         "subtitle",
-                        "embed start file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
+                        "post-media fetch exception ($sourceLabel): ${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}; keeping media"
+                    )
+                    return result
+                }
+                val sub = outcome.subtitle
+                if (sub == null) {
+                    val note = if (outcome.rateLimited) " (http 429)" else ""
+                    diag(
+                        "subtitle",
+                        "post-media unavailable ($sourceLabel) after ${System.currentTimeMillis() - fetchStartedAt}ms$note; keeping media without subtitle"
+                    )
+                    return result
+                }
+                diag(
+                    "subtitle",
+                    "post-media fetch success ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()} " +
+                        "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)} " +
+                        "elapsed=${System.currentTimeMillis() - fetchStartedAt}ms"
+                )
+                if (task.embedSubtitles) {
+                    diag(
+                        "subtitle",
+                        "embed start ($sourceLabel) file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
                             "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
                     )
                     val embed = SubtitleEmbedder.embed(
@@ -696,60 +678,16 @@ object DownloadEngineExecutor {
                     )
                     val embeddedFile = embed.file
                     if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
-                        diag("subtitle", "embed success file=${embeddedFile.name} bytes=${embeddedFile.length()}")
+                        diag("subtitle", "embed success ($sourceLabel) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
                         return embeddedFile
                     }
-                    diag("subtitle", "embed failed: ${embed.error ?: "unknown"}; falling back to yt-dlp")
-                    runCatching { result.delete() }
-                    runCatching { embeddedFile?.takeIf { it != result }?.delete() }
-                    return null
-                }
-                if (task.saveSubtitleFile) {
-                    val sub = fetchedSubtitle
-                    if (sub == null && subtitleRateLimited) {
-                        diag("subtitle", "sidecar skipped: timedtext http 429; keeping media without sidecar")
-                        return result
-                    }
-                    if (sub == null) {
-                        diag("subtitle", "sidecar skipped: no prefetched subtitle; falling back to yt-dlp")
-                        runCatching { result.delete() }
-                        return null
-                    }
-                    diag("subtitle", "sidecar ready file=${sub.file.name} bytes=${sub.file.length()}")
-                }
-                return result
-            }
-
-            suspend fun finalizeYtDlpWithPrefetchedSubtitle(result: File): File {
-                if (!wantsSubtitles) return result
-                val sub = fetchedSubtitle ?: return result
-                if (task.embedSubtitles) {
-                    diag(
-                        "subtitle",
-                        "embed start (yt-dlp) file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
-                            "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
-                    )
-                    val embed = SubtitleEmbedder.embed(
-                        context = context,
-                        mediaFile = result,
-                        subtitleFile = sub.file,
-                        fallbackExt = task.outputExt,
-                        languageCode = sub.languageCode,
-                        isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) }
-                    )
-                    val embeddedFile = embed.file
-                    if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
-                        diag("subtitle", "embed success (yt-dlp) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
-                        return embeddedFile
-                    }
-                    // Subtitle failures are diagnostic-only and must never discard a completed
-                    // media download.
-                    diag("subtitle", "embed failed (yt-dlp): ${embed.error ?: "unknown"}; keeping media without subtitle")
+                    // Subtitle failures are strictly non-fatal: keep the finished, merged media.
+                    diag("subtitle", "embed failed ($sourceLabel): ${embed.error ?: "unknown"}; keeping media without subtitle")
                     runCatching { embeddedFile?.takeIf { it != result }?.delete() }
                     return result
                 }
                 if (task.saveSubtitleFile) {
-                    diag("subtitle", "sidecar ready (yt-dlp) file=${sub.file.name} bytes=${sub.file.length()}")
+                    diag("subtitle", "sidecar ready ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()}")
                 }
                 return result
             }
@@ -805,23 +743,15 @@ object DownloadEngineExecutor {
                 val result = attempt()
                 if (result != null) {
                     val elapsed = System.currentTimeMillis() - started
-                    val finalized = finalizeNativeWithSubtitles(result)
-                    if (finalized != null) {
-                        Timber.i(
-                            "DownloadEngine: %s engine produced %s in %d ms",
-                            engineName,
-                            finalized.name,
-                            elapsed
-                        )
-                        diag("native", "success engine=$engineName file=${finalized.name} bytes=${finalized.length()} elapsed=${elapsed}ms")
-                        return@withContext finalized
-                    }
-                    if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
-                        throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
-                    }
-                    diag("native", "engine=$engineName output rejected after subtitle handling; switching to yt-dlp")
-                    cleanLegacyArtifacts(workDir)
-                    break
+                    val finalized = attachSubtitlesAtEnd(result, engineName)
+                    Timber.i(
+                        "DownloadEngine: %s engine produced %s in %d ms",
+                        engineName,
+                        finalized.name,
+                        elapsed
+                    )
+                    diag("native", "success engine=$engineName file=${finalized.name} bytes=${finalized.length()} elapsed=${elapsed}ms")
+                    return@withContext finalized
                 }
                 val elapsed = System.currentTimeMillis() - started
                 Timber.w(
@@ -850,58 +780,20 @@ object DownloadEngineExecutor {
                 userAgent: String?,
                 extractorArgs: String?,
                 formatSelector: String
-            ): File {
-                val handlesSubtitles = letYtDlpHandleSubtitles
-                return try {
-                    runDownloadSession(
-                        context = context,
-                        workDir = workDir,
-                        task = task,
-                        stageTag = stageTag,
-                        concurrency = concurrency,
-                        useCookies = useCookies,
-                        userAgent = userAgent,
-                        extractorArgs = extractorArgs,
-                        formatSelector = formatSelector,
-                        runGeneration = runGeneration,
-                        ytDlpHandlesSubtitles = handlesSubtitles,
-                        onProgress = onProgress
-                    )
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException || isPaused(task.id) ||
-                        !isRunStillActive(task.id, runGeneration)
-                    ) {
-                        throw e
-                    }
-                    if (handlesSubtitles && isSubtitleFailure(e)) {
-                        // yt-dlp treats a subtitle download failure (e.g. timedtext 429) as fatal
-                        // and aborts before the media transfer. Subtitle failures must stay
-                        // diagnostic-only: remember they are broken and retry media-only.
-                        letYtDlpHandleSubtitles = false
-                        diag(
-                            stageTag,
-                            "subtitle failure non-fatal: ${e.javaClass.simpleName}: " +
-                                "${DownloadDiagnostics.redact(e.message.orEmpty().take(160))}; retrying media-only"
-                        )
-                        runDownloadSession(
-                            context = context,
-                            workDir = workDir,
-                            task = task,
-                            stageTag = stageTag,
-                            concurrency = concurrency,
-                            useCookies = useCookies,
-                            userAgent = userAgent,
-                            extractorArgs = extractorArgs,
-                            formatSelector = formatSelector,
-                            runGeneration = runGeneration,
-                            ytDlpHandlesSubtitles = false,
-                            onProgress = onProgress
-                        )
-                    } else {
-                        throw e
-                    }
-                }
-            }
+            ): File = runDownloadSession(
+                context = context,
+                workDir = workDir,
+                task = task,
+                stageTag = stageTag,
+                concurrency = concurrency,
+                useCookies = useCookies,
+                userAgent = userAgent,
+                extractorArgs = extractorArgs,
+                formatSelector = formatSelector,
+                runGeneration = runGeneration,
+                ytDlpHandlesSubtitles = false,
+                onProgress = onProgress
+            )
 
             // A task paused inside Stage 2 must not re-run Stage 1: its partial format files
             // belong to Stage 2's selector, and Stage 1 would download a different set first.
@@ -918,12 +810,10 @@ object DownloadEngineExecutor {
                     diag(
                         "ytdlp1",
                         "start public defaults concurrency=$downloadConcurrency selector=${task.formatSelector} " +
-                            "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)} " +
-                            "ytDlpSubs=${DownloadDiagnostics.booleanLabel(letYtDlpHandleSubtitles)} " +
-                            "prefetchedSub=${DownloadDiagnostics.booleanLabel(fetchedSubtitle != null)} " +
-                            "chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
+                            "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)}(post-media) " +
+                            "ytDlpSubs=no chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
                     )
-                    val file = finalizeYtDlpWithPrefetchedSubtitle(
+                    val file = attachSubtitlesAtEnd(
                         runYtDlpStage(
                             stageTag = "ytdlp1",
                             concurrency = downloadConcurrency,
@@ -931,7 +821,8 @@ object DownloadEngineExecutor {
                             userAgent = null,
                             extractorArgs = null,
                             formatSelector = task.formatSelector
-                        )
+                        ),
+                        "yt-dlp"
                     )
                     val now = System.currentTimeMillis()
                     diag(
@@ -999,13 +890,11 @@ object DownloadEngineExecutor {
                     "visitorData=${DownloadDiagnostics.booleanLabel(hasStage2VisitorData)} " +
                     "extractorArgs=${DownloadDiagnostics.booleanLabel(!authExtractorArgs.isNullOrBlank())} " +
                     "selector=$safeFormat " +
-                    "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)} " +
-                    "ytDlpSubs=${DownloadDiagnostics.booleanLabel(letYtDlpHandleSubtitles)} " +
-                    "prefetchedSub=${DownloadDiagnostics.booleanLabel(fetchedSubtitle != null)} " +
-                    "chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
+                    "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)}(post-media) " +
+                    "ytDlpSubs=no chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
             )
             val fallbackFile = try {
-                finalizeYtDlpWithPrefetchedSubtitle(
+                attachSubtitlesAtEnd(
                     runYtDlpStage(
                         stageTag = "ytdlp2",
                         concurrency = downloadConcurrency,
@@ -1013,7 +902,8 @@ object DownloadEngineExecutor {
                         userAgent = NetworkConstants.activeUserAgent,
                         extractorArgs = authExtractorArgs,
                         formatSelector = safeFormat
-                    )
+                    ),
+                    "yt-dlp2"
                 )
             } catch (e: Exception) {
                 val now = System.currentTimeMillis()

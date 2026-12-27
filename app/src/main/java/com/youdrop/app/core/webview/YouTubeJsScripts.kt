@@ -1393,6 +1393,9 @@ object YouTubeJsScripts {
             '    color: #0f0f0f;' +
             '    cursor: pointer;' +
             '    user-select: none;' +
+            '    -webkit-user-select: none;' +
+            '    -webkit-touch-callout: none;' +
+            '    touch-action: manipulation;' +
             '    -webkit-tap-highlight-color: transparent;' +
             '    transition: background-color 0.15s ease, transform 0.12s ease;' +
             '}' +
@@ -1505,43 +1508,59 @@ object YouTubeJsScripts {
         // Exposed so the native ack (sheet opened) can stop the spinner deterministically.
         btn.__vgSetLoading = setBtnLoading;
 
-        // Long press (550 ms) toggles quick <-> panel mode without triggering a download.
-        var pressTimer = null, pressFired = false, pressStartX = 0, pressStartY = 0;
+        // Long press (500 ms) toggles quick <-> panel mode without triggering a download.
+        var pressTimer = null, pressFired = false, pressStartX = 0, pressStartY = 0, pressScrollY = 0, pressMoved = false;
         function cancelPressTimer() {
             if (pressTimer) {
                 clearTimeout(pressTimer);
                 pressTimer = null;
             }
         }
+        function triggerLongPressToggle() {
+            cancelPressTimer();
+            if (pressFired || pressMoved || vgCardMode === 'off') return;
+            if (Math.abs((window.scrollY || 0) - pressScrollY) > 10) return;
+            pressFired = true;
+            try { if (btn.__vgSetLoading) btn.__vgSetLoading(false); } catch (err) {}
+            if (window.__youdropActiveTriggerBtn === btn) window.__youdropActiveTriggerBtn = null;
+            vgSetCardMode(vgCardMode === 'quick' ? 'panel' : 'quick', true);
+        }
         function onPressDown(e) {
             if (vgCardMode === 'off') return;
+            // Ignore duplicate pointerdown/touchstart/mousedown events for the same hold so the
+            // timer is not repeatedly pushed back on Android WebView.
+            if (pressTimer) return;
             pressFired = false;
+            pressMoved = false;
+            pressScrollY = window.scrollY || 0;
             var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
             pressStartX = pt.clientX || 0;
             pressStartY = pt.clientY || 0;
-            cancelPressTimer();
-            pressTimer = setTimeout(function() {
-                pressTimer = null;
-                pressFired = true;
-                try { if (btn.__vgSetLoading) btn.__vgSetLoading(false); } catch (err) {}
-                if (window.__youdropActiveTriggerBtn === btn) window.__youdropActiveTriggerBtn = null;
-                vgSetCardMode(vgCardMode === 'quick' ? 'panel' : 'quick', true);
-            }, 550);
+            pressTimer = setTimeout(triggerLongPressToggle, 500);
         }
         function onPressMove(e) {
             if (!pressTimer) return;
             var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
             var cx = pt.clientX || 0, cy = pt.clientY || 0;
-            if (Math.abs(cx - pressStartX) > 10 || Math.abs(cy - pressStartY) > 10) cancelPressTimer();
+            if (Math.abs(cx - pressStartX) > 20 || Math.abs(cy - pressStartY) > 20) {
+                pressMoved = true;
+                cancelPressTimer();
+            }
         }
         btn.addEventListener('pointerdown', onPressDown, true);
         btn.addEventListener('touchstart', onPressDown, { capture: true, passive: true });
         btn.addEventListener('mousedown', onPressDown, true);
-        btn.addEventListener('contextmenu', function(e) { e.preventDefault(); e.stopPropagation(); }, true);
+        btn.addEventListener('contextmenu', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!pressMoved) triggerLongPressToggle();
+        }, true);
         window.addEventListener('pointermove', onPressMove, true);
         window.addEventListener('touchmove', onPressMove, { capture: true, passive: true });
         window.addEventListener('pointerup', cancelPressTimer, true);
-        window.addEventListener('pointercancel', cancelPressTimer, true);
+        window.addEventListener('pointercancel', function() {
+            if (pressMoved) cancelPressTimer();
+        }, true);
         window.addEventListener('mouseup', cancelPressTimer, true);
         window.addEventListener('touchend', cancelPressTimer, true);
 

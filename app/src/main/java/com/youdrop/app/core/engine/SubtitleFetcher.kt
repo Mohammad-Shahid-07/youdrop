@@ -228,7 +228,17 @@ object SubtitleFetcher {
 
     /** Script `subtitleOk`: GET Range bytes=0-1023, require status 200/206, WEBVTT prefix and >30 bytes. */
     private fun probe(url: String, videoId: String?): HttpOutcome {
-        val request = baseRequest(url, videoId)
+        val first = probeOnce(url, videoId, includeCookies = true)
+        if (!first.ok && (first.code == 403 || first.code == 429)) {
+            val noCookie = probeOnce(url, videoId, includeCookies = false)
+            if (noCookie.ok) return noCookie
+            return HttpOutcome(false, noCookie.code.takeIf { it != 0 } ?: first.code, noCookie.bytes, "${noCookie.note}/nocookie")
+        }
+        return first
+    }
+
+    private fun probeOnce(url: String, videoId: String?, includeCookies: Boolean): HttpOutcome {
+        val request = baseRequest(url, videoId, includeCookies)
             .header("Range", "bytes=0-1023")
             .build()
         probeClient.newCall(request).execute().use { response ->
@@ -248,7 +258,17 @@ object SubtitleFetcher {
     }
 
     private fun download(url: String, videoId: String?, outputFile: File): HttpOutcome {
-        val request = baseRequest(url, videoId).build()
+        val first = downloadOnce(url, videoId, outputFile, includeCookies = true)
+        if (!first.ok && (first.code == 403 || first.code == 429)) {
+            val noCookie = downloadOnce(url, videoId, outputFile, includeCookies = false)
+            if (noCookie.ok) return noCookie
+            return HttpOutcome(false, noCookie.code.takeIf { it != 0 } ?: first.code, noCookie.bytes, "${noCookie.note}/nocookie")
+        }
+        return first
+    }
+
+    private fun downloadOnce(url: String, videoId: String?, outputFile: File, includeCookies: Boolean): HttpOutcome {
+        val request = baseRequest(url, videoId, includeCookies).build()
         httpClient.newCall(request).execute().use { response ->
             val code = response.code
             if (code != 200 && code != 206) {
@@ -281,13 +301,15 @@ object SubtitleFetcher {
         }
     }
 
-    private fun baseRequest(url: String, videoId: String?): Request.Builder {
+    private fun baseRequest(url: String, videoId: String?, includeCookies: Boolean): Request.Builder {
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", NetworkConstants.activeUserAgent)
             .header("Referer", refererFor(videoId))
             .header("Accept-Language", "en-US,en;q=0.9")
-        cookieHeader()?.let { builder.header("Cookie", it) }
+        if (includeCookies) {
+            cookieHeader()?.let { builder.header("Cookie", it) }
+        }
         return builder
     }
 

@@ -161,14 +161,44 @@ object SubtitleEmbedder {
             ?: candidates.firstOrNull { it.exists() }
     }
 
-    private fun startFFmpegProcess(context: Context, cmd: List<String>, workingDir: File?): Process {
+    /**
+     * Resolves all runtime library directories required to execute `libffmpeg.so` directly
+     * (in `youtubedl-android:0.18.1`, `libffmpeg.so` links against `libavdevice.so.61` and
+     * companion `.so` files unpacked from `libffmpeg.zip.so` into `packages/ffmpeg/usr/lib`).
+     */
+    fun resolveFFmpegLibDirs(context: Context, ffmpegBin: File): List<String> {
         val nativeDir = context.applicationInfo.nativeLibraryDir
-        val ffmpegLibDir = File(cmd.first()).parentFile?.parentFile?.let { File(it, "lib") }
-            ?.takeIf { it.isDirectory }?.absolutePath
-        val ldPaths = listOfNotNull(
-            ffmpegLibDir?.takeIf { it != nativeDir },
-            nativeDir
-        )
+        val candidates = linkedSetOf<String>()
+        fun addIfDir(dir: File?) {
+            if (dir != null && dir.isDirectory) candidates.add(dir.absolutePath)
+        }
+        addIfDir(ffmpegBin.parentFile?.parentFile?.let { File(it, "lib") })
+        addIfDir(File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib"))
+        addIfDir(File(context.filesDir, "youtubedl-android/packages/ffmpeg/usr/lib"))
+        addIfDir(File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib"))
+        addIfDir(File(context.filesDir, "youtubedl-android/packages/python/usr/lib"))
+        // Fallback: locate libavdevice.so* if youtubedl-android unpacked under a nested layout.
+        if (candidates.none { path ->
+                File(path).list()?.any { it.startsWith("libavdevice.so") } == true
+            }
+        ) {
+            listOf(
+                File(context.noBackupFilesDir, "youtubedl-android"),
+                File(context.filesDir, "youtubedl-android")
+            ).filter { it.isDirectory }.forEach { root ->
+                runCatching {
+                    root.walkTopDown().maxDepth(6).firstOrNull { f ->
+                        f.isFile && f.name.startsWith("libavdevice.so")
+                    }?.parentFile
+                }.getOrNull()?.let { addIfDir(it) }
+            }
+        }
+        if (nativeDir.isNotBlank()) candidates.add(nativeDir)
+        return candidates.toList()
+    }
+
+    private fun startFFmpegProcess(context: Context, cmd: List<String>, workingDir: File?): Process {
+        val ldPaths = resolveFFmpegLibDirs(context, File(cmd.first()))
         return ProcessBuilder(cmd).apply {
             workingDir?.let { directory(it) }
             val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }

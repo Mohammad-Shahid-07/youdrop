@@ -888,7 +888,8 @@ object FastDirectDownloader {
             }
             val process = ProcessBuilder(command).apply {
                 val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }
-                environment()["LD_LIBRARY_PATH"] = listOfNotNull(nativeDir, existing)
+                val ldPaths = SubtitleEmbedder.resolveFFmpegLibDirs(com.youdrop.app.App.instance, ffmpegBin)
+                environment()["LD_LIBRARY_PATH"] = (ldPaths + listOfNotNull(existing))
                     .distinct()
                     .joinToString(File.pathSeparator)
                 redirectErrorStream(true)

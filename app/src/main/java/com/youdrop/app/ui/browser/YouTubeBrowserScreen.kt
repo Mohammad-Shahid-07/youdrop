@@ -557,6 +557,12 @@ fun YouTubeBrowserScreen(
                                     else -> DownloadDefaults.CARD_ACTION_QUICK
                                 }
                                 DownloadDefaults.setCardActionMode(context, persisted)
+                                val label = when (persisted) {
+                                    DownloadDefaults.CARD_ACTION_PANEL -> "Card buttons: open picker"
+                                    DownloadDefaults.CARD_ACTION_OFF -> "Card buttons: off"
+                                    else -> "Card buttons: one-tap download"
+                                }
+                                android.widget.Toast.makeText(context, label, android.widget.Toast.LENGTH_SHORT).show()
                             }
                         )
                         addJavascriptInterface(jsBridge, "YouDropBridge")

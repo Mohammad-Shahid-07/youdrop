@@ -660,13 +660,7 @@ object DirectJvmStreamDownloader {
         cmd: List<String>,
         workingDir: File?
     ): Process {
-        val nativeDir = context.applicationInfo.nativeLibraryDir
-        val ffmpegLibDir = File(cmd.first()).parentFile?.parentFile?.let { File(it, "lib") }
-            ?.takeIf { it.isDirectory }?.absolutePath
-        val ldPaths = listOfNotNull(
-            ffmpegLibDir?.takeIf { it != nativeDir },
-            nativeDir
-        )
+        val ldPaths = SubtitleEmbedder.resolveFFmpegLibDirs(context, File(cmd.first()))
         return ProcessBuilder(cmd).apply {
             workingDir?.let { directory(it) }
             val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }
