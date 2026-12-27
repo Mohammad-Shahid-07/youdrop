@@ -244,6 +244,21 @@ object DownloadEngineExecutor {
                 )
             }
 
+            // Non-WebPO YouTube clients (VISIONOS/IOS/ANDROID/ANDROID_VR) stop with HTTP 403 past
+            // ~30.9% of both video and audio without tv_samsung's JS-solved challenge (debug (8).txt),
+            // and MWEB returns ciphered formats only. Go straight to yt-dlp for those so we never
+            // burn ~11s before starting yt-dlp; keep native engines for non-YouTube / WebPO URLs.
+            val candidateUrl = directVideoSource?.url ?: directAudioSource?.url
+            val candidateClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
+            val candidateIsWebPo = candidateUrl != null &&
+                com.youdrop.app.core.extractor.InnerTubeFastClient
+                    .profileForStreamUrl(candidateUrl, candidateClient)
+                    .supportsWebCookies
+            if (isYouTube && nativeAllowed && !candidateIsWebPo) {
+                nativeAllowed = false
+                nativeSkipReason = "client=${candidateClient ?: "none"} hits 403 past ~31%; skipping to yt-dlp"
+            }
+
             // Read the resume marker: a yt-dlp resume never uses native stream URLs.
             val resumeEngine = readActiveEngine(workDir) ?: inferResumeEngine(workDir)
             val resumeWithYtDlp = resumeEngine == RESUME_ENGINE_YTDLP_FAST ||
@@ -484,16 +499,22 @@ object DownloadEngineExecutor {
                         var fastResult = runFast()
                         var failure = fastResult.exceptionOrNull()
                         if (failure != null && isDeadStreamFailure(failure)) {
-                            val probeTarget = (if (task.isAudioOnly) directAudioSource?.url else directVideoSource?.url)
-                                ?: directAudioSource?.url ?: directVideoSource?.url
                             val probeClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
-                            if (!probeTarget.isNullOrBlank()) {
-                                val probeResult = runCatching {
-                                    FastDirectDownloader.probeRejectedStream(probeTarget, probeClient)
-                                }.getOrNull()
-                                if (!probeResult.isNullOrBlank()) {
-                                    diag("fast", "403-probe client=${probeClient ?: "-"} $probeResult")
+                            val probeParts = mutableListOf<String>()
+                            if (!task.isAudioOnly) {
+                                directVideoSource?.url?.let { vUrl ->
+                                    runCatching { FastDirectDownloader.probeRejectedStream(vUrl, probeClient, "vid") }
+                                        .getOrNull()?.let { probeParts += it }
                                 }
+                            }
+                            if (task.isAudioOnly || !task.isDirectMuxed) {
+                                directAudioSource?.url?.let { aUrl ->
+                                    runCatching { FastDirectDownloader.probeRejectedStream(aUrl, probeClient, "aud") }
+                                        .getOrNull()?.let { probeParts += it }
+                                }
+                            }
+                            if (probeParts.isNotEmpty()) {
+                                diag("fast", "403-probe client=${probeClient ?: "-"} ${probeParts.joinToString(" ")}")
                             }
                         }
                         val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
@@ -825,7 +846,8 @@ object DownloadEngineExecutor {
                 useCookies: Boolean,
                 userAgent: String?,
                 extractorArgs: String?,
-                formatSelector: String
+                formatSelector: String,
+                httpChunkSize: String? = null
             ): File = runDownloadSession(
                 context = context,
                 workDir = workDir,
@@ -836,6 +858,7 @@ object DownloadEngineExecutor {
                 userAgent = userAgent,
                 extractorArgs = extractorArgs,
                 formatSelector = formatSelector,
+                httpChunkSize = httpChunkSize,
                 runGeneration = runGeneration,
                 ytDlpHandlesSubtitles = false,
                 onProgress = onProgress
@@ -847,15 +870,16 @@ object DownloadEngineExecutor {
                 val stage1StartedAt = System.currentTimeMillis()
                 try {
                     Timber.i(
-                        "DownloadEngine [Stage 1]: yt-dlp defaults (%s, -N %d) for task %s",
+                        "DownloadEngine [Stage 1]: yt-dlp defaults (%s, skip=hls=%b, -N %d) for task %s",
                         engineMode.name,
+                        isYouTube,
                         downloadConcurrency,
                         task.id
                     )
                     markActiveEngine(workDir, RESUME_ENGINE_YTDLP_FAST)
                     diag(
                         "ytdlp1",
-                        "start public defaults concurrency=$downloadConcurrency selector=${task.formatSelector} " +
+                        "start public defaults${if (isYouTube) " skip=hls" else ""} concurrency=$downloadConcurrency selector=${task.formatSelector} " +
                             "subs=${DownloadDiagnostics.booleanLabel(wantsSubtitles)}(post-media) " +
                             "ytDlpSubs=no chapters=${DownloadDiagnostics.booleanLabel(wantsChapters)}"
                     )
@@ -865,7 +889,7 @@ object DownloadEngineExecutor {
                             concurrency = downloadConcurrency,
                             useCookies = false,
                             userAgent = null,
-                            extractorArgs = null,
+                            extractorArgs = if (isYouTube) "youtube:skip=hls" else null,
                             formatSelector = task.formatSelector
                         ),
                         "yt-dlp"
@@ -1001,6 +1025,7 @@ object DownloadEngineExecutor {
         userAgent: String?,
         extractorArgs: String?,
         formatSelector: String,
+        httpChunkSize: String? = null,
         runGeneration: Long,
         ytDlpHandlesSubtitles: Boolean,
         onProgress: suspend (ProgressUpdate) -> Unit
@@ -1015,13 +1040,18 @@ object DownloadEngineExecutor {
         val streamCacheFile = CachedStreamResumer.cacheFile(workDir).apply {
             if (exists()) delete()
         }
+        val ytdlpCacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
+        prunePreprocessedPlayerCache(ytdlpCacheDir, maxFiles = 2)
+        val playerCachePluginDir = ensurePlayerCachePlugin(context, ytdlpCacheDir)
         val request = YoutubeDLRequest(cleanUrl).apply {
             addOption("--no-playlist")
             // Output template & line formatting
             addOption("-o", "${workDir.absolutePath}/%(title).120B.%(ext)s")
             addOption("--restrict-filenames")
-            val ytdlpCacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
             addOption("--cache-dir", ytdlpCacheDir.absolutePath)
+            if (playerCachePluginDir != null) {
+                addOption("--plugin-dirs", playerCachePluginDir.absolutePath)
+            }
             addOption("--no-mtime")
             addOption("--newline")
             addOption("--no-update")
@@ -1064,6 +1094,10 @@ object DownloadEngineExecutor {
             // Extractor Args (only passed if explicitly specified)
             if (!extractorArgs.isNullOrBlank()) {
                 addOption("--extractor-args", extractorArgs)
+            }
+            // Optional bounded HTTP chunk size (used by ytdlp0 visionos to stay <= 1 MiB)
+            if (!httpChunkSize.isNullOrBlank()) {
+                addOption("--http-chunk-size", httpChunkSize)
             }
 
             // Downloader & Concurrency (Aria2c turbo or native concurrent fragments).
@@ -1440,18 +1474,33 @@ object DownloadEngineExecutor {
             val significantProgress = (unifiedProgress - lastDispatchedPercent) >= 0.5f || unifiedProgress >= 98f
             val timeElapsed = (now - lastDispatchTimeMs) >= 250L || isFirstDownloadDispatch
 
+            // Preserve saved resume progress while yt-dlp is still connecting/preparing so the UI
+            // never flashes back to 0% before actual resumed bytes start flowing.
+            val preserveSavedProgress = !transferStarted &&
+                currentStatus != TaskStatus.MERGING &&
+                task.progressPercent > 0f
+            val reportedDownloadedBytes = if (preserveSavedProgress && task.downloadedBytes > unifiedDownloadedBytes) {
+                task.downloadedBytes
+            } else unifiedDownloadedBytes
+            val reportedTotalBytes = if (preserveSavedProgress && task.totalBytes > unifiedTotalBytes) {
+                task.totalBytes
+            } else unifiedTotalBytes
+            val reportedProgress = if (preserveSavedProgress && task.progressPercent > unifiedProgress) {
+                task.progressPercent
+            } else unifiedProgress
+
             if (significantProgress || timeElapsed || statusChanged || stageText.startsWith("yt-dlp:")) {
                 lastDispatchedPercent = unifiedProgress
                 lastDispatchTimeMs = now
 
                 val update = ProgressUpdate(
-                    progress = unifiedProgress,
+                    progress = reportedProgress,
                     speedText = effectiveSpeedText,
                     etaSeconds = etaInSeconds,
                     status = currentStatus,
-                    downloadedBytes = unifiedDownloadedBytes,
-                    totalBytes = unifiedTotalBytes,
-                    videoBytes = if (streamIndex <= 1) unifiedDownloadedBytes else completedStreamsBytes,
+                    downloadedBytes = reportedDownloadedBytes,
+                    totalBytes = reportedTotalBytes,
+                    videoBytes = if (streamIndex <= 1) reportedDownloadedBytes else completedStreamsBytes,
                     audioBytes = if (streamIndex > 1) currentStreamDownloaded else 0L,
                     activeConnections = concurrency,
                     segmentProgressCsv = ""
@@ -1479,6 +1528,8 @@ object DownloadEngineExecutor {
                 )
             }
             throw e
+        } finally {
+            logStageDiag("playerCache ${playerCacheSummary(ytdlpCacheDir)}")
         }
 
         if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
@@ -1850,5 +1901,75 @@ object DownloadEngineExecutor {
         }
 
         return lines.takeLast(2).joinToString(" | ")
+    }
+
+    /**
+     * Writes a tiny yt-dlp `--plugin-dirs` plugin that flips yt-dlp's own built-in
+     * `EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE` flag to `True` (upstream left it `False`
+     * solely because it lacks cache rotation, which [prunePreprocessedPlayerCache] handles).
+     */
+    private fun ensurePlayerCachePlugin(context: Context, ytdlpCacheDir: File): File? {
+        return runCatching {
+            val root = File(context.filesDir, "ytdlp_plugins")
+            // Clean up old layout (yt_dlp/plugins.py iterdir() requires one named subfolder level).
+            runCatching { File(root, "yt_dlp_plugins").deleteRecursively() }
+            val pluginDir = File(root, "youdrop_cache/yt_dlp_plugins/extractor").apply { mkdirs() }
+            val marker = File(ytdlpCacheDir, "player_cache_plugin.txt")
+            val escapedMarker = marker.absolutePath.replace("\\", "\\\\").replace("'", "\\'")
+            val script = """
+                import os
+                try:
+                    from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+                    EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+                    _status = 'enabled'
+                except Exception as _exc:
+                    _status = f'err:{type(_exc).__name__}:{_exc}'
+                try:
+                    _marker = '$escapedMarker'
+                    os.makedirs(os.path.dirname(_marker), exist_ok=True)
+                    with open(_marker, 'w', encoding='utf-8') as _f:
+                        _f.write(_status)
+                except Exception:
+                    pass
+            """.trimIndent() + "\n"
+            val pluginFile = File(pluginDir, "youdrop_player_cache.py")
+            if (!pluginFile.isFile || pluginFile.readText() != script) {
+                pluginFile.writeText(script)
+            }
+            root
+        }.getOrElse { e ->
+            Timber.w(e, "Could not prepare yt-dlp preprocessed player cache plugin")
+            null
+        }
+    }
+
+    /** Caps yt-dlp's `challenge-solver/player*.json` preprocessed player cache to [maxFiles]. */
+    private fun prunePreprocessedPlayerCache(ytdlpCacheDir: File, maxFiles: Int) {
+        runCatching {
+            val solverDir = File(ytdlpCacheDir, "challenge-solver")
+            if (!solverDir.isDirectory) return
+            val cached = solverDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("player") && it.name.endsWith(".json") }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            cached.drop(maxFiles.coerceAtLeast(1)).forEach { old ->
+                runCatching { old.delete() }
+            }
+        }
+    }
+
+    private fun playerCacheSummary(ytdlpCacheDir: File): String {
+        val status = runCatching {
+            File(ytdlpCacheDir, "player_cache_plugin.txt").takeIf { it.isFile }?.readText()?.trim()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "missing"
+        val solverDir = File(ytdlpCacheDir, "challenge-solver")
+        val files = runCatching {
+            if (!solverDir.isDirectory) emptyList()
+            else solverDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("player") && it.name.endsWith(".json") }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+        val bytes = files.sumOf { it.length() }
+        return "plugin=$status files=${files.size} bytes=$bytes"
     }
 }

@@ -39,6 +39,9 @@ object FastDirectDownloader {
     /** Spacing between segment start-ups so 8 sockets never open in the same millisecond. */
     private const val SEGMENT_START_STAGGER_MS = 110L
 
+    /** Safe bounded Range chunk size for non-WebPO YouTube clients (debug (7).txt: <= 1 MiB returned 206). */
+    private const val YOUTUBE_SAFE_CHUNK_BYTES = 512L * 1024L
+
     /**
      * Thrown when the CDN rejects the signature outright; retrying cannot help. The executor
      * catches this to re-mint the URL once before falling back to yt-dlp.
@@ -396,8 +399,15 @@ object FastDirectDownloader {
             }
         }
 
-        // Unknown length (no clen=, no Content-Length, no saved state): stream sequentially with
-        // open-ended Range resume so a paused partial part file is appended instead of overwritten.
+        // Unknown length OR non-WebPO YouTube client (VISIONOS/IOS/ANDROID/ANDROID_VR):
+        // debug (7).txt proved VISIONOS accepts every bounded Range up to 1 MiB (v64k..v1m=206)
+        // while plain GET, 2 MB chunks, and full-file requests (6.29 MiB) all return HTTP 403.
+        // Use sequential 512 KB bounded Range chunks (zero parallel sockets, byte-exact resume),
+        // and fall back to open-ended Range only when Content-Length is genuinely unknown.
+        val isNonWebPoYouTube = url.contains("googlevideo.com", ignoreCase = true) &&
+            !InnerTubeFastClient.profileForStreamUrl(url, source?.clientKey).supportsWebCookies
+        val hasSavedSegmentState = stateFile.isFile &&
+            (SegmentResumeState.readSavedTotalBytes(stateFile) ?: 0L) > 0L
         if (effectiveTotal <= 0L) {
             activeConns.incrementAndGet()
             try {
@@ -406,6 +416,30 @@ object FastDirectDownloader {
                     url = url,
                     source = source,
                     targetFile = targetFile,
+                    knownTotalBytes = 0L,
+                    onResumedBytes = onResumedBytes,
+                    onSegmentProgress = onSegmentProgress,
+                    onDiag = onDiag,
+                    onBytesRead = onBytesRead
+                )
+                onSegmentProgress(0, 1f)
+            } finally {
+                activeConns.decrementAndGet()
+            }
+            return@coroutineScope
+        }
+        if (isNonWebPoYouTube && !hasSavedSegmentState) {
+            activeConns.incrementAndGet()
+            try {
+                downloadFixedChunksResumable(
+                    taskId = taskId,
+                    url = url,
+                    source = source,
+                    targetFile = targetFile,
+                    knownTotalBytes = effectiveTotal,
+                    chunkSizeBytes = YOUTUBE_SAFE_CHUNK_BYTES,
+                    onResumedBytes = onResumedBytes,
+                    onSegmentProgress = onSegmentProgress,
                     onDiag = onDiag,
                     onBytesRead = onBytesRead
                 )
@@ -502,6 +536,129 @@ object FastDirectDownloader {
     }
 
     /**
+     * Sequential bounded-Range downloader for non-WebPO YouTube clients (`VISIONOS`/`IOS`/etc.).
+     * debug (7).txt proved VISIONOS accepts bounded Ranges up to 1 MiB while rejecting larger
+     * ranges and plain GET with HTTP 403. Uses 1 socket per stream (512 KB slices) with byte-exact
+     * resume via `.identity` and logs the exact failing byte range on any 403/410.
+     */
+    private suspend fun downloadFixedChunksResumable(
+        taskId: String?,
+        url: String,
+        source: DirectStreamSource?,
+        targetFile: File,
+        knownTotalBytes: Long,
+        chunkSizeBytes: Long,
+        onResumedBytes: (Long) -> Unit = {},
+        onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
+        onDiag: suspend (String) -> Unit,
+        onBytesRead: (Long) -> Unit
+    ) {
+        val identityFile = File(targetFile.parentFile, targetFile.name + ".identity")
+        val currentIdentity = SegmentResumeState.streamIdentity(url, knownTotalBytes, source?.formatId)
+        var offset = if (targetFile.exists()) targetFile.length() else 0L
+        if (offset > knownTotalBytes) {
+            onDiag("${targetFile.name}: partial bytes=$offset exceeds total=$knownTotalBytes; restarting from byte 0")
+            runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(0L) } }
+            offset = 0L
+        }
+        if (offset > 0L) {
+            val savedIdentity = runCatching { if (identityFile.isFile) identityFile.readText().trim() else null }.getOrNull()
+            if (savedIdentity != currentIdentity) {
+                onDiag(
+                    "${targetFile.name}: partial bytes=$offset has no matching identity " +
+                        "(state=${savedIdentity ?: "none"} current=$currentIdentity); restarting from byte 0"
+                )
+                runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(0L) } }
+                offset = 0L
+            } else {
+                onDiag("${targetFile.name}: 512K-chunk resuming at byte $offset/$knownTotalBytes")
+                onSegmentProgress(0, (offset.toFloat() / knownTotalBytes.toFloat()).coerceIn(0f, 1f))
+                onResumedBytes(offset)
+            }
+        } else {
+            onDiag("${targetFile.name}: 512K-chunk fresh start 0/$knownTotalBytes bytes")
+        }
+        runCatching {
+            targetFile.parentFile?.mkdirs()
+            identityFile.writeText(currentIdentity)
+        }
+        if (offset >= knownTotalBytes) {
+            onDiag("${targetFile.name}: already complete ($offset/$knownTotalBytes bytes)")
+            onSegmentProgress(0, 1f)
+            return
+        }
+
+        var attempt = 0
+        RandomAccessFile(targetFile, "rw").use { raf ->
+            while (offset < knownTotalBytes) {
+                coroutineContext.ensureActive()
+                if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
+                    throw kotlinx.coroutines.CancellationException("Task $taskId was paused")
+                }
+                val chunkStart = offset
+                val chunkEnd = minOf(chunkStart + chunkSizeBytes - 1L, knownTotalBytes - 1L)
+                val req = createStreamRequestBuilder(url, source)
+                    .addHeader("Range", "bytes=$chunkStart-$chunkEnd")
+                    .build()
+                try {
+                    streamHttpClient.newCall(req).execute().use { response ->
+                        if (response.code == 403 || response.code == 410) {
+                            onDiag("${targetFile.name}: chunk HTTP ${response.code} at bytes=$chunkStart-$chunkEnd/$knownTotalBytes")
+                            throw StreamUrlDeadException("Stream URL rejected (HTTP ${response.code}) at $chunkStart-$chunkEnd")
+                        }
+                        if (response.code != 206) {
+                            error("Expected HTTP 206 for range $chunkStart-$chunkEnd, got HTTP ${response.code}")
+                        }
+                        val rangeStart = response.header("Content-Range")
+                            ?.substringAfter("bytes ", "")
+                            ?.substringBefore("-")
+                            ?.trim()
+                            ?.toLongOrNull()
+                        if (rangeStart != null && rangeStart != chunkStart) {
+                            error("Mismatched Content-Range start=$rangeStart expected=$chunkStart")
+                        }
+                        val body = response.body ?: error("Empty chunk body")
+                        raf.seek(chunkStart)
+                        val buffer = ByteArray(64 * 1024)
+                        val input = body.byteStream()
+                        var chunkRead = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            coroutineContext.ensureActive()
+                            if (taskId != null && DownloadEngineExecutor.isPaused(taskId)) {
+                                throw kotlinx.coroutines.CancellationException("Task $taskId was paused")
+                            }
+                            raf.write(buffer, 0, read)
+                            chunkRead += read
+                            offset = chunkStart + chunkRead
+                            onSegmentProgress(0, (offset.toFloat() / knownTotalBytes.toFloat()).coerceIn(0f, 1f))
+                            onBytesRead(read.toLong())
+                        }
+                        val expected = chunkEnd - chunkStart + 1L
+                        if (chunkRead != expected) {
+                            error("Short chunk read at $chunkStart-$chunkEnd: expected=$expected got=$chunkRead")
+                        }
+                    }
+                    attempt = 0
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: StreamUrlDeadException) {
+                    throw e
+                } catch (e: Exception) {
+                    attempt++
+                    if (attempt >= MAX_RANGE_ATTEMPTS) throw e
+                    onDiag(
+                        "${targetFile.name}: chunk $chunkStart-$chunkEnd failed (${e.javaClass.simpleName}: ${e.message}); " +
+                            "retrying ${attempt + 1}/$MAX_RANGE_ATTEMPTS at byte $offset"
+                    )
+                    delay(250L * attempt)
+                }
+            }
+        }
+    }
+
+    /**
      * Sequential fallback for streams whose length cannot be probed. Partial bytes are appended
      * with an open-ended `Range: bytes=<n>-` request (verified with 206 + Content-Range) instead
      * of overwriting the `.part` from byte 0. If the server ignores Range (200), the partial is
@@ -512,26 +669,34 @@ object FastDirectDownloader {
         url: String,
         source: DirectStreamSource?,
         targetFile: File,
+        knownTotalBytes: Long = 0L,
+        onResumedBytes: (Long) -> Unit = {},
+        onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
         onDiag: suspend (String) -> Unit,
         onBytesRead: (Long) -> Unit
     ) {
         val identityFile = File(targetFile.parentFile, targetFile.name + ".identity")
-        val currentIdentity = SegmentResumeState.streamIdentity(url, 0L, source?.formatId)
+        val currentIdentity = SegmentResumeState.streamIdentity(url, knownTotalBytes.coerceAtLeast(0L), source?.formatId)
         var existing = if (targetFile.exists()) targetFile.length() else 0L
         if (existing > 0L) {
             val savedIdentity = runCatching { if (identityFile.isFile) identityFile.readText().trim() else null }.getOrNull()
             if (savedIdentity != currentIdentity) {
                 onDiag(
-                    "${targetFile.name}: unknown-length partial bytes=$existing has no matching identity " +
+                    "${targetFile.name}: partial bytes=$existing has no matching identity " +
                         "(state=${savedIdentity ?: "none"} current=$currentIdentity); restarting from byte 0"
                 )
                 runCatching { RandomAccessFile(targetFile, "rw").use { it.setLength(0L) } }
                 existing = 0L
             } else {
-                onDiag("${targetFile.name}: unknown stream length; trying open-ended Range resume from byte $existing")
+                onDiag("${targetFile.name}: plain GET resuming at byte $existing/$knownTotalBytes")
+                if (knownTotalBytes > 0L) {
+                    onSegmentProgress(0, (existing.toFloat() / knownTotalBytes.toFloat()).coerceIn(0f, 1f))
+                }
+                onResumedBytes(existing)
             }
         } else {
-            onDiag("${targetFile.name}: unknown stream length; starting from byte 0")
+            val label = if (knownTotalBytes > 0L) "plain GET fresh start 0/$knownTotalBytes bytes" else "unknown stream length; starting from byte 0"
+            onDiag("${targetFile.name}: $label")
         }
         runCatching {
             targetFile.parentFile?.mkdirs()
@@ -539,9 +704,15 @@ object FastDirectDownloader {
         }
 
         var attempt = 0
+        var streamedSoFar = existing
         while (true) {
             attempt++
             val startByte = if (targetFile.exists()) targetFile.length() else 0L
+            if (knownTotalBytes > 0L && startByte >= knownTotalBytes && attempt == 1) {
+                onDiag("${targetFile.name}: already complete ($startByte/$knownTotalBytes bytes)")
+                onSegmentProgress(0, 1f)
+                return
+            }
             val reqBuilder = createStreamRequestBuilder(url, source)
             if (startByte > 0L) reqBuilder.addHeader("Range", "bytes=$startByte-")
             try {
@@ -580,9 +751,11 @@ object FastDirectDownloader {
                     RandomAccessFile(targetFile, "rw").use { raf ->
                         if (append) {
                             raf.seek(startByte)
+                            streamedSoFar = startByte
                         } else {
                             raf.setLength(0L)
                             raf.seek(0L)
+                            streamedSoFar = 0L
                         }
                         val buffer = ByteArray(64 * 1024)
                         val input = body.byteStream()
@@ -594,6 +767,10 @@ object FastDirectDownloader {
                                 throw kotlinx.coroutines.CancellationException("Task $taskId was paused")
                             }
                             raf.write(buffer, 0, read)
+                            streamedSoFar += read
+                            if (knownTotalBytes > 0L) {
+                                onSegmentProgress(0, (streamedSoFar.toFloat() / knownTotalBytes.toFloat()).coerceIn(0f, 1f))
+                            }
                             onBytesRead(read.toLong())
                         }
                     }
@@ -747,33 +924,79 @@ object FastDirectDownloader {
     }
 
     /**
-     * Quick read-only 1 KB probe matrix run only after an HTTP 403/410 on a direct stream URL so
-     * diagnostics show immediately whether removing headers, adding `pot=`, or switching to the
-     * `range=` query param unlocks the stream. Never logs raw URLs or tokens.
+     * Quick parallel read-only probe matrix run only after an HTTP 403/410 on a direct stream URL
+     * so diagnostics pinpoint the exact range-size, `range=`, `pot=`, or header rule in ~1–2s.
+     * Closes each response immediately without draining the body and never logs raw URLs/tokens.
      */
-    fun probeRejectedStream(url: String, clientKey: String?): String {
+    suspend fun probeRejectedStream(
+        url: String,
+        clientKey: String?,
+        label: String = "vid"
+    ): String = coroutineScope {
         val ua = InnerTubeFastClient.profileForStreamUrl(url, clientKey).userAgent
         val gvsPot = com.youdrop.app.core.webview.WebViewSessionManager.getGvsPoToken()
-        fun check(label: String, targetUrl: String, headers: Map<String, String>): String {
-            return runCatching {
-                val req = Request.Builder().url(targetUrl).apply {
-                    headers.forEach { (k, v) -> addHeader(k, v) }
-                }.build()
-                probeHttpClient.newCall(req).execute().use { res -> "$label=${res.code}" }
-            }.getOrElse { e -> "$label=err:${e.javaClass.simpleName}" }
+        val clen = Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val fullEnd = if (clen > 1L) clen - 1L else 1023L
+        fun hasKey(k: String): String =
+            if (Regex("[?&]$k=").containsMatchIn(url)) "y" else "n"
+        // Use ':' instead of '=' so DownloadDiagnostics.redact never masks presence flags.
+        val flags = if (label == "vid") {
+            "hasN:${hasKey("n")} hasLsig:${hasKey("lsig")} hasSig:${hasKey("sig")} hasPot:${hasKey("pot")} clen=$clen"
+        } else {
+            "clen=$clen"
         }
-        val results = mutableListOf<String>()
-        results += check("ua+Range", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-1023"))
-        if (!gvsPot.isNullOrBlank()) {
-            val potUrl = com.youdrop.app.core.webview.WebViewSessionManager.appendPotToStreamUrl(url, gvsPot)
-            results += check("ua+pot+Range", potUrl, mapOf("User-Agent" to ua, "Range" to "bytes=0-1023"))
+        fun withParam(target: String, key: String, value: String): String {
+            val sep = if (target.contains('?')) '&' else '?'
+            return "$target$sep$key=$value"
         }
-        val rangeParamUrl = runCatching {
-            val sep = if (url.contains('?')) '&' else '?'
-            "${url}${sep}range=0-1023"
-        }.getOrDefault(url)
-        results += check("noHdr+rangeQ", rangeParamUrl, emptyMap())
-        return results.joinToString(" ")
+        val potUrl = if (!gvsPot.isNullOrBlank()) {
+            com.youdrop.app.core.webview.WebViewSessionManager.appendPotToStreamUrl(url, gvsPot)
+        } else null
+        val qFullUrl = withParam(url, "range", "0-$fullEnd")
+
+        val specs = mutableListOf<Triple<String, String, Map<String, String>>>()
+        if (label == "vid") {
+            specs += Triple("v64k", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-${minOf(65535L, fullEnd)}"))
+            specs += Triple("v512k", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-${minOf(524287L, fullEnd)}"))
+            specs += Triple("v1m", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-${minOf(1048575L, fullEnd)}"))
+            if (fullEnd > 1049599L) {
+                specs += Triple("vAt1m", url, mapOf("User-Agent" to ua, "Range" to "bytes=1048576-1049599"))
+            }
+            if (fullEnd > 2098175L) {
+                specs += Triple("vAt2m", url, mapOf("User-Agent" to ua, "Range" to "bytes=2097152-2098175"))
+            }
+            if (fullEnd > 2048L) {
+                specs += Triple("vTail", url, mapOf("User-Agent" to ua, "Range" to "bytes=${fullEnd - 1023L}-$fullEnd"))
+            }
+            specs += Triple("vFull", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-$fullEnd"))
+            if (potUrl != null) {
+                specs += Triple("vFullPot", potUrl, mapOf("User-Agent" to ua, "Range" to "bytes=0-$fullEnd"))
+            }
+            specs += Triple("vQFull", qFullUrl, emptyMap())
+        } else {
+            specs += Triple("a64k", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-${minOf(65535L, fullEnd)}"))
+            if (fullEnd > 1049599L) {
+                specs += Triple("aAt1m", url, mapOf("User-Agent" to ua, "Range" to "bytes=1048576-1049599"))
+            }
+            if (fullEnd > 2048L) {
+                specs += Triple("aTail", url, mapOf("User-Agent" to ua, "Range" to "bytes=${fullEnd - 1023L}-$fullEnd"))
+            }
+            specs += Triple("aFull", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-$fullEnd"))
+            specs += Triple("aQFull", qFullUrl, emptyMap())
+        }
+
+        val results = specs.map { (probeLabel, targetUrl, headers) ->
+            async(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder().url(targetUrl).apply {
+                        headers.forEach { (k, v) -> addHeader(k, v) }
+                    }.build()
+                    probeHttpClient.newCall(req).execute().use { res -> "$probeLabel=${res.code}" }
+                }.getOrElse { e -> "$probeLabel=err:${e.javaClass.simpleName}" }
+            }
+        }.awaitAll()
+
+        "$flags ${results.joinToString(" ")}"
     }
 
     private fun fetchContentLength(url: String, source: DirectStreamSource? = null): Long {

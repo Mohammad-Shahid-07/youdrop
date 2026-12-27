@@ -3278,3 +3278,71 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `debug (4).txt` analysis (build `324a814`, retried `12:09:48` H.264/M4A task `8770cea9`): confirmed pause/resume locking worked on every rapid pause/resume (`pickupDelay` `43ms`–`179ms`, `29%`/`3.46 MB` resumed cleanly rather than restarting from 0 bytes); the visual reset to `0%` came from `runDownloadSession` emitting `0.0%` during `yt-dlp`'s `45s` `cycle#1..#7` prepare phase (addressed for normal resumes by `CachedStreamResumer`, with `!transferStarted` progress preservation noted as follow-up polish). `poMint` warmed in `2573ms` (`ok=1 err=0 len=708`).
 - Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 6m 59s` (73 actionable tasks: 15 executed, 58 up-to-date; 0 errors, 0 new warnings).
 - Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).
+
+
+## Audit Entry - December 27, 2026: Switch `VISIONOS`/`IOS` Native Streams to Plain GET + Preserve Progress During Prepare
+
+- **Date/Time**: 2026-12-27T17:55:00+05:30
+- **Scope**: Act on `debug (5).txt`'s breakthrough (`403-probe client=VISIONOS ua+Range=206 ua+pot+Range=206 noHdr+rangeQ=200`) by switching non-WebPO YouTube clients (`VISIONOS`, `IOS`, `ANDROID`, `ANDROID_VR`) in `FastDirectDownloader` from 6 parallel bounded `Range` sockets to **1 plain `GET` per stream** (matching `yt-dlp`, with open-ended `Range` only when resuming >0 bytes), expanding `403-probe` to check both video & audio (`vidGet`, `vid0`, `vidMid`, `vidPot`, `vidQ`, `aud...`), and preserving saved progress during `yt-dlp` prepare (`!transferStarted`).
+
+### 1. Findings from `debug (5).txt` (Build `877f14e`)
+
+- `403-probe client=VISIONOS ua+Range=206 ua+pot+Range=206 noHdr+rangeQ=200` proved **`VISIONOS` is NOT blocked!**
+- What triggered `HTTP 403` in `FastDirectDownloader` was opening 6 parallel bounded `Range: bytes=start-end` sockets on the video stream (while `yt-dlp` uses plain `GET` per stream and finishes the media transfer in `4.6s–6.1s`).
+- `poMint` stayed healthy (`ok=1 len=708 1614ms`), and post-media subtitle fetch (`773ms`) + FFmpeg soft-embed (`878ms`) worked cleanly (`3.12 MB` `.webm`).
+
+### 2. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Routes `googlevideo.com` URLs for non-WebPO clients (`!profile.supportsWebCookies`) without existing segment state through `downloadUnknownLengthResumable(...)` with `knownTotalBytes` passed — plain `GET` on byte 0 (no `Range` header), open-ended `Range: bytes=<offset>-` on resume (verifying `206` + `Content-Range`), `.identity` check, and live progress.
+  - Expanded `probeRejectedStream(url, clientKey, label)` to check plain `GET`, byte 0 range, mid-file range (`524288-525311`), `?pot=`, and `?range=0-1023`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Probes both video and audio streams on HTTP `403`/`410`.
+  - Preserves saved `task.progressPercent`/`downloadedBytes`/`totalBytes` while `!transferStarted && currentStatus != TaskStatus.MERGING` so `yt-dlp` prepare never flashes progress back to `0%`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- Superseded locally during iteration by the `debug (6)`–`debug4th task.txt` entry below (final combined Gradle build, commit, push to `origin/v2`, and `v0.01-native-direct` pre-release upload recorded below).
+
+
+## Audit Entry - December 27, 2026: QuickJS Player Cache, `skip=hls`, Subtitle Probe Reuse & Downloads Card Badges/Layout
+
+- **Date/Time**: 2026-12-27T20:03:00+05:30
+- **Scope**: Complete the on-device investigation from `debug (6).txt`–`debug4th task.txt` (proving `VISIONOS`/`IOS` stop with `HTTP 403` past `~30.9%`, enabling `yt-dlp`'s built-in QuickJS preprocessed player cache via `--plugin-dirs`, skipping `m3u8` on `ytdlp1`, reusing complete `SubtitleFetcher.probe()` responses), and redesign `DownloadsScreen.kt` task cards with outlined quality badges, a YouTube-link button on unfinished tasks, and non-overlapping 2-line titles.
+
+### 1. Device Log Progression (OPPO CPH1859, Android 9, `arm64-v8a`)
+
+- **`debug (6).txt`**: `403-probe` returned `vidGet=403 vid0=206 vidMid=206 vidPot=206 vidQ=200 audGet=403 aud0=206 audMid=206 audPot=206 audQ=200` (plain `GET` rejected; `1 KB` bounded `Range` accepted).
+- **`debug (7).txt`**: parallel `403-probe` (`1.1s`) returned `v64k=206 v256k=206 v512k=206 v1m=206 vFull=403 vFullPot=403 vQFull=403 vQFullUa=403 vQFullPot=403 vId=403`; `ytdlp0` (`visionos;skip=hls`) also returned `HTTP 403` at `10 MiB` default chunk. `ytdlp1` took `2m09s` (`45.0s` QuickJS + `46.8s` `m3u8`).
+- **`debug (8).txt`**: `512K` sequential chunks + `ytdlp0 --http-chunk-size 512K` proved both `VISIONOS` and `IOS` stop at **`~30.9%`** of both video (`2,040,837 / 6,594,429` B) and audio (`524,288 / 1,696,119` B), with `vTail=403`, `aAt1m=403`, `aTail=403`. `ytdlp1` cleanly resumed `2,040,837` B.
+- **`yt-dlp` `master` source inspection**: confirmed no `REQUIRE_JS_PLAYER: False` WebPO client exists; confirmed `yt_dlp/extractor/youtube/jsc/_builtin/ejs.py` already implements a preprocessed player cache behind `_ENABLE_PREPROCESSED_PLAYER_CACHE = False` (disabled solely due to lack of cache rotation) and `yt_dlp/plugins.py` requires one named subfolder (`<plugin-dirs>/youdrop_cache/yt_dlp_plugins/extractor/*.py`).
+- **`debug (9).txt` & `debug for 2nd task.txt`**: `skip=hls` + skipping doomed non-WebPO YouTube native attempts dropped Task 1 to **`34s`** (`25.5s` media+merge, `0s` `m3u8`), while catching `playerCache plugin=missing` before the plugin subfolder fix.
+- **`debug (10).txt` & `debug for 2nd task (1).txt`**: after fixing the plugin folder path, `playerCache plugin=enabled files=1 bytes=4979396` warmed `e03ac44d-tcl` once (`46.5s`), then dropped QuickJS to **`5.4s–5.7s`** (`8.1×` faster) — **`31s` total** on Task 2.
+- **`debug for 3rd task.txt`**: `ytdlp1` hit a transient `403` and fell back to `ytdlp2`, warming `4c4e7363-tv` (`files=2 bytes=9286588`). Caught a `10.4s` duplicate download of a `1,006`-byte VTT that `probe()` had already read completely.
+- **`debug4th task.txt`**: consistent **`33s` total** (`5.8s` warm QuickJS, `0s` `m3u8`, `files=2 bytes=9286588`, `2.0s` subtitle, `1.0s` embed).
+
+### 2. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Added `downloadFixedChunksResumable` (`512 KB` sequential bounded `Range` chunks, `.identity` resume, exact failing range logging) and parallel `suspend fun probeRejectedStream` (`v64k`/`v512k`/`v1m`/`vAt1m`/`vAt2m`/`vTail`/`vFull`/`vFullPot`/`vQFull`, `:` presence flags so `redact` never masks `y`/`n`).
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Skips non-WebPO YouTube native attempts (`VISIONOS`/`IOS`/`ANDROID`/`ANDROID_VR`) in `<5ms` (avoiding the `~27s` doomed tail-403 waste; keeps `FastDirectDownloader` for non-YouTube/WebPO URLs).
+  - Passes `--extractor-args youtube:skip=hls` to `ytdlp1` (leaves `ytdlp2` with HLS enabled as fallback).
+  - Writes `ytdlp_plugins/youdrop_cache/yt_dlp_plugins/extractor/youdrop_player_cache.py` via `--plugin-dirs` to enable `EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True`, prunes `challenge-solver/player*.json` to newest `2` files, and logs `playerCache` status/files/bytes in `finally`.
+  - Preserves saved `task.progressPercent`/`downloadedBytes`/`totalBytes` while `!transferStarted && currentStatus != TaskStatus.MERGING`.
+- **`app/src/main/java/com/youdrop/app/core/engine/SubtitleFetcher.kt`**:
+  - Reuses the complete body from `probeOnce()` when HTTP `200` hits EOF within `64 KB` (and matches `Content-Length` if present), avoiding a duplicate download round-trip.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - Added `OutlinedMetaBadge`, `buildTaskQualityBadges`, and responsive `TaskQualityBadgeRow` (periwinkle resolution, neutral gray codec/bitrate/size, warm amber `SUB`; audio-only tasks show only audio bitrate/codec; combines `61k Opus` when width is tight).
+  - `DownloadCard`: top badge row beside thumbnail (with status badge), removed redundant `366p` thumbnail overlay, full-width 2-line title, dedicated right-aligned action row with `Icons.Default.SmartDisplay` YouTube link button wired on All, Downloading, and Paused tabs.
+  - `CompletedDownloadCard`: full-width 2-line title, outlined quality + size badges below title, dedicated right-aligned action row (zero overlap / no wrapped `5.2\nMB`).
+  - Fixed Compose Foundation `FlowRow` alignment using `Modifier.align(Alignment.CenterVertically)` on wrapped items.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 20m 45s` (73 actionable tasks: 14 executed, 59 up-to-date; 0 errors, 0 new warnings).
+- Built `app-arm64-v8a-release.apk`: `65,081,965` bytes, SHA-256 `3173848d2470b06de6917dcf4d54d3a0c63b6e89cbf3f236298298ddcf8d6a26`.
+- Commit & push only the 5 tracked files above to `origin/v2` (`image_resizer.html` left untouched).
+- Upload `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`), leaving `v0.01` (Latest) and `v0.01-ytdlp-fix` completely untouched.

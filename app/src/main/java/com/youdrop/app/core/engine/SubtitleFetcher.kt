@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit
 object SubtitleFetcher {
 
     private const val SUBTITLE_WORK_FILE_NAME = "youdrop-subtitles.vtt"
+    private const val PROBE_REUSE_MAX_BYTES = 64 * 1024
     private val englishRegex = Regex("^en(?:-|$)", RegexOption.IGNORE_CASE)
 
     // Subtitle prefetch runs before any media engine. Keep its worst-case wall time bounded so a
@@ -75,7 +76,8 @@ object SubtitleFetcher {
         val ok: Boolean,
         val code: Int,
         val bytes: Int,
-        val note: String
+        val note: String,
+        val completeBody: ByteArray? = null
     )
 
     private fun isRateLimitText(value: String?): Boolean {
@@ -150,6 +152,18 @@ object SubtitleFetcher {
                         "vtt=${if (probe.ok) "yes" else "no"} note=${probe.note}"
                 )
                 if (!probe.ok) return null
+
+                // Reuse the full body when probe() already received the entire HTTP 200 response
+                // (avoids a second round-trip that stalled 10.4s in task 3).
+                val reused = probe.completeBody
+                if (reused != null) {
+                    val saved = writeSubtitleBytes(reused, outputFile)
+                    if (saved) {
+                        await@ emit("$attemptLabel download reused-from-probe bytes=${reused.size} vtt=yes note=ok")
+                        await@ emit("$attemptLabel success file=${outputFile.name} lang=${lang ?: "-"} auto=${if (auto) "yes" else "no"}")
+                        return FetchedSubtitle(file = outputFile, languageCode = lang, isAuto = auto)
+                    }
+                }
 
                 if (remainingMs() <= 500L) {
                     await@ emit("$attemptLabel download skipped: prefetch budget exhausted")
@@ -246,16 +260,48 @@ object SubtitleFetcher {
             if (code != 200 && code != 206) {
                 return HttpOutcome(false, code, 0, "http-$code")
             }
-            val body = response.peekBody(2048).bytes()
-            val ok = body.size > 30 && SubtitleTracks.looksLikeWebVtt(body)
+            val bodyStream = response.body?.byteStream() ?: return HttpOutcome(false, code, 0, "empty-body")
+            val buffer = ByteArray(8 * 1024)
+            val collected = java.io.ByteArrayOutputStream()
+            var hitEof = false
+            while (collected.size() <= PROBE_REUSE_MAX_BYTES) {
+                val read = bodyStream.read(buffer)
+                if (read == -1) {
+                    hitEof = true
+                    break
+                }
+                val remaining = (PROBE_REUSE_MAX_BYTES + 1) - collected.size()
+                collected.write(buffer, 0, minOf(read, remaining))
+            }
+            val bytes = collected.toByteArray()
+            val ok = bytes.size > 30 && SubtitleTracks.looksLikeWebVtt(bytes)
+            val contentLength = response.header("Content-Length")?.toLongOrNull() ?: -1L
+            val complete = ok &&
+                code == 200 &&
+                hitEof &&
+                bytes.size <= PROBE_REUSE_MAX_BYTES &&
+                (contentLength <= 0L || contentLength == bytes.size.toLong())
             return HttpOutcome(
                 ok = ok,
                 code = code,
-                bytes = body.size,
-                note = if (ok) "ok" else "not-webvtt"
+                bytes = bytes.size,
+                note = if (ok) "ok" else "not-webvtt",
+                completeBody = if (complete) bytes else null
             )
         }
     }
+
+    private fun writeSubtitleBytes(bytes: ByteArray, outputFile: File): Boolean = runCatching {
+        val tmp = File(outputFile.parentFile, outputFile.name + ".part")
+        runCatching { tmp.delete() }
+        FileOutputStream(tmp).use { it.write(bytes) }
+        if (outputFile.exists()) outputFile.delete()
+        if (!tmp.renameTo(outputFile)) {
+            tmp.copyTo(outputFile, overwrite = true)
+            runCatching { tmp.delete() }
+        }
+        outputFile.isFile && outputFile.length() == bytes.size.toLong()
+    }.getOrDefault(false)
 
     private fun download(url: String, videoId: String?, outputFile: File): HttpOutcome {
         val first = downloadOnce(url, videoId, outputFile, includeCookies = true)

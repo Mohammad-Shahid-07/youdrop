@@ -15,7 +15,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -374,6 +377,7 @@ fun DownloadsScreen(
                                             queueRepository.resumeTask(task.id)
                                         }
                                     },
+                                    onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
@@ -410,6 +414,7 @@ fun DownloadsScreen(
                                             queueRepository.resumeTask(task.id)
                                         }
                                     },
+                                    onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
@@ -452,6 +457,7 @@ fun DownloadsScreen(
                                     task = task,
                                     onPause = { },
                                     onResume = { queueRepository.resumeTask(task.id) },
+                                    onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
@@ -548,11 +554,189 @@ fun IdmMultiConnectionProgressBar(
     }
 }
 
+private enum class BadgeTone { RESOLUTION, NEUTRAL, SUBTITLE }
+
+private data class TaskBadgeItem(
+    val text: String,
+    val tone: BadgeTone = BadgeTone.NEUTRAL
+)
+
+private fun normalizeVideoCodecLabel(raw: String?): String? {
+    val value = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    return when {
+        value.startsWith("av01") || value == "av1" -> "AV1"
+        value.startsWith("vp09") || value.startsWith("vp9") -> "VP9"
+        value.startsWith("vp08") || value.startsWith("vp8") -> "VP8"
+        value.startsWith("avc") || value.contains("h264") || value.contains("h.264") -> "H.264"
+        value.startsWith("hev") || value.startsWith("hvc") || value.contains("hevc") || value.contains("h265") || value.contains("h.265") -> "H.265"
+        value == "auto" -> null
+        else -> value.uppercase()
+    }
+}
+
+private fun normalizeAudioCodecLabel(raw: String?): String? {
+    val value = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+    return when {
+        value.startsWith("opus") || value == "webm" -> "Opus"
+        value.startsWith("vorbis") -> "Vorbis"
+        value.startsWith("mp4a") || value == "aac" -> "AAC"
+        value == "m4a" -> "M4A"
+        value == "mp3" -> "MP3"
+        value == "flac" -> "FLAC"
+        value == "wav" -> "WAV"
+        value.startsWith("ec-3") || value == "ec3" || value == "eac3" -> "EAC3"
+        value.startsWith("ac-3") || value == "ac3" -> "AC3"
+        value == "alac" -> "ALAC"
+        value == "auto" -> null
+        else -> value.uppercase()
+    }
+}
+
+private fun buildTaskQualityBadges(
+    task: DownloadTaskEntity,
+    compactAudio: Boolean,
+    includeSize: Boolean = false
+): List<TaskBadgeItem> {
+    val items = mutableListOf<TaskBadgeItem>()
+    val selector = task.formatSelector
+
+    val audioBitrate = task.mergeAudioBitrateKbps?.takeIf { it > 0 }?.let { "${it}k" }
+    val audioCodec = normalizeAudioCodecLabel(task.directAudioCodec)
+        ?: if (task.isAudioOnly) normalizeAudioCodecLabel(task.outputExt) else null
+        ?: normalizeAudioCodecLabel(task.mergeAudioExtension)
+        ?: when {
+            selector.contains("[ext=webm]", ignoreCase = true) || selector.contains("opus", ignoreCase = true) -> "Opus"
+            selector.contains("[ext=m4a]", ignoreCase = true) || selector.contains("mp4a", ignoreCase = true) -> "AAC"
+            else -> null
+        }
+
+    if (task.isAudioOnly) {
+        if (compactAudio && audioBitrate != null && audioCodec != null) {
+            items += TaskBadgeItem("$audioBitrate $audioCodec")
+        } else {
+            audioBitrate?.let { items += TaskBadgeItem(it) }
+            audioCodec?.let { items += TaskBadgeItem(it) }
+        }
+        if (items.isEmpty() && task.outputExt.isNotBlank()) {
+            items += TaskBadgeItem(task.outputExt.uppercase())
+        }
+    } else {
+        task.targetHeight?.takeIf { it > 0 }?.let {
+            items += TaskBadgeItem("${it}p", BadgeTone.RESOLUTION)
+        }
+        val videoCodec = normalizeVideoCodecLabel(task.directVideoCodec)
+            ?: normalizeVideoCodecLabel(task.videoCodecPreference)
+            ?: when {
+                selector.contains("vcodec^=av01", ignoreCase = true) -> "AV1"
+                selector.contains("vcodec^=vp9", ignoreCase = true) || selector.contains("vcodec^=vp09", ignoreCase = true) -> "VP9"
+                selector.contains("vcodec^=avc", ignoreCase = true) -> "H.264"
+                selector.contains("vcodec^=hev", ignoreCase = true) || selector.contains("vcodec^=hvc", ignoreCase = true) -> "H.265"
+                else -> null
+            }
+        videoCodec?.let { items += TaskBadgeItem(it) }
+
+        if (compactAudio && audioBitrate != null && audioCodec != null) {
+            items += TaskBadgeItem("$audioBitrate $audioCodec")
+        } else {
+            audioBitrate?.let { items += TaskBadgeItem(it) }
+            audioCodec?.let { items += TaskBadgeItem(it) }
+        }
+        if (task.embedSubtitles || task.saveSubtitleFile) {
+            items += TaskBadgeItem("SUB", BadgeTone.SUBTITLE)
+        }
+    }
+
+    if (includeSize && task.totalBytes > 0L) {
+        formatBytes(task.totalBytes).takeIf { it.isNotBlank() }?.let {
+            items += TaskBadgeItem(it)
+        }
+    }
+    return items
+}
+
+@Composable
+private fun OutlinedMetaBadge(item: TaskBadgeItem) {
+    val (bg, border, textColor) = when (item.tone) {
+        BadgeTone.RESOLUTION -> Triple(
+            Color(0xFF131626),
+            Color(0xFF4A558F),
+            Color(0xFFB7C4FF)
+        )
+        BadgeTone.SUBTITLE -> Triple(
+            Color(0xFF1D170C),
+            Color(0xFFD08F28),
+            Color(0xFFF3C64E)
+        )
+        BadgeTone.NEUTRAL -> Triple(
+            Color(0xFF14161D),
+            Color(0xFF4E5361),
+            Color(0xFFD4D8E1)
+        )
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(5.dp),
+        border = BorderStroke(1.dp, border)
+    ) {
+        Text(
+            text = item.text,
+            color = textColor,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TaskQualityBadgeRow(
+    task: DownloadTaskEntity,
+    statusBadge: (@Composable () -> Unit)? = null,
+    includeSize: Boolean = false
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val separateBadges = remember(task, includeSize) {
+            buildTaskQualityBadges(task, compactAudio = false, includeSize = includeSize)
+        }
+        val estimatedWidthDp = remember(separateBadges, statusBadge != null) {
+            val statusWidth = if (statusBadge != null) 56f else 0f
+            val badgesWidth = separateBadges.sumOf { (it.text.length * 6.2 + 12.0 + 4.0) }.toFloat()
+            statusWidth + badgesWidth
+        }
+        val badges = remember(task, includeSize, estimatedWidthDp, maxWidth) {
+            if (estimatedWidthDp > maxWidth.value && !task.isAudioOnly) {
+                buildTaskQualityBadges(task, compactAudio = true, includeSize = includeSize)
+            } else {
+                separateBadges
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            if (statusBadge != null) {
+                Box(modifier = Modifier.align(Alignment.CenterVertically)) {
+                    statusBadge()
+                }
+            }
+            badges.forEach { badge ->
+                Box(modifier = Modifier.align(Alignment.CenterVertically)) {
+                    OutlinedMetaBadge(badge)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun DownloadCard(
     task: DownloadTaskEntity,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onOpenYouTube: () -> Unit,
     onCancel: () -> Unit,
     onCopyDebug: () -> Unit = {}
 ) {
@@ -645,12 +829,12 @@ fun DownloadCard(
         border = BorderStroke(1.dp, theme.dividerColor),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
-                // Video thumbnail with format badge
+                // Video thumbnail (redundant resolution overlay removed in favor of badge row)
                 Box(modifier = Modifier.size(width = 68.dp, height = 46.dp)) {
                     AsyncThumbnailImage(
                         url = task.thumbnailUrl,
@@ -659,20 +843,6 @@ fun DownloadCard(
                             .fillMaxSize()
                             .clip(RoundedCornerShape(8.dp))
                     )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(2.dp)
-                            .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    ) {
-                        Text(
-                            text = if (task.isAudioOnly) task.outputExt.uppercase() else "${task.targetHeight ?: 720}p",
-                            color = accent.color,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
                 }
 
                 Spacer(modifier = Modifier.width(10.dp))
@@ -685,78 +855,48 @@ fun DownloadCard(
                         TaskStatus.FAILED -> theme.errorRed
                         else -> theme.textSecondary
                     }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = when (task.status) {
-                                TaskStatus.DOWNLOADING -> if (isConnecting) "CONNECTING" else "DOWNLOADING"
-                                TaskStatus.MERGING -> "MERGING"
-                                TaskStatus.PAUSED -> "PAUSED"
-                                TaskStatus.EXPANDING -> "EXPANDING"
-                                TaskStatus.FAILED -> "FAILED"
-                                else -> "QUEUED"
-                            },
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = statusColor,
-                            modifier = Modifier
-                                .background(statusColor.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
+                    val statusLabel = when (task.status) {
+                        TaskStatus.DOWNLOADING -> if (isConnecting) "CONNECTING" else "DOWNLOADING"
+                        TaskStatus.MERGING -> "MERGING"
+                        TaskStatus.PAUSED -> "PAUSED"
+                        TaskStatus.EXPANDING -> "EXPANDING"
+                        TaskStatus.FAILED -> "FAILED"
+                        else -> "QUEUED"
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    TaskQualityBadgeRow(
+                        task = task,
+                        statusBadge = {
+                            Text(
+                                text = statusLabel,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = statusColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .background(statusColor.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(5.dp))
 
                     Text(
                         text = task.title,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 13.sp,
-                        maxLines = 1,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        color = theme.textPrimary
+                        color = theme.textPrimary,
+                        modifier = Modifier.fillMaxWidth()
                     )
-                }
-
-                Spacer(modifier = Modifier.width(6.dp))
-
-                // Action Buttons
-                if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.MERGING) {
-                    IconButton(onClick = onPause, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.Pause, contentDescription = "Pause", tint = accent.color, modifier = Modifier.size(18.dp))
-                    }
-                } else if (task.status == TaskStatus.PAUSED || task.status == TaskStatus.FAILED) {
-                    IconButton(onClick = onResume, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            if (task.status == TaskStatus.FAILED) Icons.Default.Refresh else Icons.Default.PlayArrow,
-                            contentDescription = "Resume",
-                            tint = accent.color,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
-                }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Copy debug", fontSize = 12.sp) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyDebug()
-                            }
-                        )
-                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             // IDM-Style Multi-Connection Turbo Progress Bar (Zero stop dot artifact)
             IdmMultiConnectionProgressBar(
@@ -781,16 +921,71 @@ fun DownloadCard(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = theme.textSecondary,
-                    maxLines = 1,
+                    maxLines = if (task.status == TaskStatus.FAILED) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 if (!isConnecting && task.etaSeconds > 0) {
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "ETA ${formatEta(task.etaSeconds)}",
                         fontSize = 11.sp,
-                        color = theme.textSecondary
+                        color = theme.textSecondary,
+                        maxLines = 1,
+                        softWrap = false
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Dedicated right-aligned action row so icons never crowd the title or status text
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.MERGING) {
+                    IconButton(onClick = onPause, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Pause, contentDescription = "Pause", tint = accent.color, modifier = Modifier.size(18.dp))
+                    }
+                } else if (task.status == TaskStatus.PAUSED || task.status == TaskStatus.FAILED) {
+                    IconButton(onClick = onResume, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            if (task.status == TaskStatus.FAILED) Icons.Default.Refresh else Icons.Default.PlayArrow,
+                            contentDescription = "Resume",
+                            tint = accent.color,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onOpenYouTube, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        Icons.Default.SmartDisplay,
+                        contentDescription = "Open on YouTube",
+                        tint = accent.color,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
+                }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Copy debug", fontSize = 12.sp) },
+                            onClick = {
+                                menuExpanded = false
+                                onCopyDebug()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -817,94 +1012,94 @@ fun CompletedDownloadCard(
             .fillMaxWidth()
             .clickable { onOpen() }
     ) {
-        Row(
-            modifier = Modifier
-                .padding(14.dp)
-                .fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(modifier = Modifier.size(width = 68.dp, height = 46.dp)) {
-                AsyncThumbnailImage(
-                    url = task.thumbnailUrl,
-                    videoId = task.videoId,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(8.dp))
-                )
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(2.dp)
-                        .background(theme.successGreen, RoundedCornerShape(4.dp))
-                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top
+            ) {
+                Box(modifier = Modifier.size(width = 68.dp, height = 46.dp)) {
+                    AsyncThumbnailImage(
+                        url = task.thumbnailUrl,
+                        videoId = task.videoId,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(2.dp)
+                            .background(theme.successGreen, RoundedCornerShape(4.dp))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Completed",
+                            tint = Color.White,
+                            modifier = Modifier.size(10.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = task.title,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = theme.textPrimary,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(5.dp))
+                    TaskQualityBadgeRow(
+                        task = task,
+                        includeSize = true
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            // Dedicated right-aligned action row so icons never crowd the title or badges
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onOpen, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.FileOpen, contentDescription = "Open", tint = accent.color, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onOpenYouTube, modifier = Modifier.size(30.dp)) {
                     Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = "Completed",
-                        tint = Color.White,
-                        modifier = Modifier.size(10.dp)
+                        Icons.Default.SmartDisplay,
+                        contentDescription = "Open on YouTube",
+                        tint = accent.color,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = task.title,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = theme.textPrimary
-                )
-                val metaParts = listOfNotNull(
-                    task.outputExt.takeIf { it.isNotBlank() }?.uppercase(),
-                    formatBytes(task.totalBytes).takeIf { it.isNotBlank() }
-                )
-                Text(
-                    text = metaParts.joinToString(" • "),
-                    fontSize = 11.sp,
-                    color = theme.textSecondary
-                )
-            }
-
-            // Open Action
-            IconButton(onClick = onOpen, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.FileOpen, contentDescription = "Open", tint = accent.color, modifier = Modifier.size(18.dp))
-            }
-
-            // Open on YouTube (in-app browser)
-            IconButton(onClick = onOpenYouTube, modifier = Modifier.size(34.dp)) {
-                Icon(
-                    Icons.Default.SmartDisplay,
-                    contentDescription = "Open on YouTube",
-                    tint = accent.color,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-
-            // Delete Action
-            IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
-            }
-
-            // More Options
-            Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
                 }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Copy debug", fontSize = 12.sp) },
-                        onClick = {
-                            menuExpanded = false
-                            onCopyDebug()
-                        }
-                    )
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Copy debug", fontSize = 12.sp) },
+                            onClick = {
+                                menuExpanded = false
+                                onCopyDebug()
+                            }
+                        )
+                    }
                 }
             }
         }
