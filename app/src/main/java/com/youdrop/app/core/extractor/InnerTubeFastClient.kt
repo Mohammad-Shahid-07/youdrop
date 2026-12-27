@@ -59,10 +59,12 @@ object InnerTubeFastClient {
         val elapsedMs: Long,
         val hasDirectVideo: Boolean = false,
         val hasDirectAudio: Boolean = false,
+        val hasPoToken: Boolean = false,
         val success: Boolean = false
     ) {
         fun toLogLine(): String = DownloadDiagnostics.format(
             "client=$clientKey http=${httpCode ?: "-"} playability=${playabilityStatus ?: "-"} " +
+                "po=${DownloadDiagnostics.booleanLabel(hasPoToken)} " +
                 "video=${DownloadDiagnostics.booleanLabel(hasDirectVideo)} " +
                 "audio=${DownloadDiagnostics.booleanLabel(hasDirectAudio)} " +
                 "time=${elapsedMs}ms result=$reason",
@@ -155,8 +157,8 @@ object InnerTubeFastClient {
         androidSdkVersion = 34
     )
 
-    /** 1DM order: VISIONOS is the only client that still returns plain links reliably. */
-    private val clientStrategies = listOf(visionOsProfile, iosProfile, androidProfile, androidVrProfile)
+    /** VISIONOS first (1DM contract), then MWEB (true WebPO client), then mobile fallbacks. */
+    private val clientStrategies = listOf(visionOsProfile, mwebProfile, iosProfile, androidProfile, androidVrProfile)
 
     private fun captureTokensFromInnerTubeJson(json: JSONObject, clientKey: String) {
         com.youdrop.app.core.webview.WebViewSessionManager.captureTokensFromPlayerJson(
@@ -206,18 +208,25 @@ object InnerTubeFastClient {
      * Fetches a player response and returns a per-client diagnostic trail even when every client
      * fails, so the caller can persist exactly why native extraction was abandoned.
      */
-    suspend fun fetchPlayerResponseDetailed(videoId: String): PlayerFetchOutcome = withContext(Dispatchers.IO) {
+    suspend fun fetchPlayerResponseDetailed(
+        videoId: String,
+        skipClients: Set<String> = emptySet()
+    ): PlayerFetchOutcome = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
-        val poToken = WebViewSessionManager.currentPoToken
+        val poToken = WebViewSessionManager.getPlayerPoTokenFor(videoId)
+            ?: WebViewSessionManager.currentPoToken
+        val hasPo = !poToken.isNullOrBlank()
         val visitorData = WebViewSessionManager.currentVisitorData
         val webCookies = try {
             CookieManager.getInstance().getCookie("https://www.youtube.com")
         } catch (_: Exception) {
             null
         }
+        val normalizedSkip = skipClients.map { it.trim().uppercase() }.toSet()
         val attempts = mutableListOf<String>()
 
         for (config in clientStrategies) {
+            if (config.key in normalizedSkip) continue
             val attemptStart = System.currentTimeMillis()
             try {
                 val payload = buildRequestPayload(videoId, config, poToken, visitorData)
@@ -235,7 +244,7 @@ object InnerTubeFastClient {
                 config.origin?.let { requestBuilder.header("Origin", it) }
                 config.referer?.let { requestBuilder.header("Referer", it) }
 
-                // Only the session-aware VISIONOS request may carry WebView cookies.
+                // Session-aware clients (VISIONOS / MWEB) may carry WebView cookies.
                 if (config.supportsWebCookies && !webCookies.isNullOrBlank()) {
                     requestBuilder.header("Cookie", webCookies)
                 }
@@ -248,7 +257,8 @@ object InnerTubeFastClient {
                             httpCode = response.code,
                             playabilityStatus = null,
                             reason = "http-error",
-                            elapsedMs = elapsed
+                            elapsedMs = elapsed,
+                            hasPoToken = hasPo
                         )
                         attempts += attempt.toLogLine()
                         Timber.d("InnerTubeFastClient [%s]: HTTP %d in %d ms", config.key, response.code, elapsed)
@@ -261,7 +271,8 @@ object InnerTubeFastClient {
                             httpCode = response.code,
                             playabilityStatus = null,
                             reason = "empty-body",
-                            elapsedMs = elapsed
+                            elapsedMs = elapsed,
+                            hasPoToken = hasPo
                         ).toLogLine()
                         return@use
                     }
@@ -278,7 +289,8 @@ object InnerTubeFastClient {
                                 ?: "playability-not-ok",
                             elapsedMs = elapsed,
                             hasDirectVideo = formatInfo.first,
-                            hasDirectAudio = formatInfo.second
+                            hasDirectAudio = formatInfo.second,
+                            hasPoToken = hasPo
                         ).toLogLine()
                         Timber.d("InnerTubeFastClient [%s]: Playability status = %s in %d ms", config.key, status, elapsed)
                         return@use
@@ -293,6 +305,7 @@ object InnerTubeFastClient {
                             elapsedMs = elapsed,
                             hasDirectVideo = true,
                             hasDirectAudio = true,
+                            hasPoToken = hasPo,
                             success = true
                         ).toLogLine()
                         captureTokensFromInnerTubeJson(json, config.key)
@@ -321,7 +334,8 @@ object InnerTubeFastClient {
                         },
                         elapsedMs = elapsed,
                         hasDirectVideo = formatInfo.first,
-                        hasDirectAudio = formatInfo.second
+                        hasDirectAudio = formatInfo.second,
+                        hasPoToken = hasPo
                     ).toLogLine()
                     Timber.d(
                         "InnerTubeFastClient [%s]: Formats lack eligible direct googlevideo URLs (video=%b audio=%b), trying next client...",
@@ -337,7 +351,8 @@ object InnerTubeFastClient {
                     httpCode = null,
                     playabilityStatus = null,
                     reason = "exception:${e.javaClass.simpleName}",
-                    elapsedMs = elapsed
+                    elapsedMs = elapsed,
+                    hasPoToken = hasPo
                 ).toLogLine()
                 Timber.d(e, "InnerTubeFastClient [%s]: Request failed for %s", config.key, videoId)
             }
@@ -363,7 +378,8 @@ object InnerTubeFastClient {
         videoId: String,
         maxTotalMs: Long = 8_000L
     ): List<SubtitleTrackOption> = withContext(Dispatchers.IO) {
-        val poToken = WebViewSessionManager.currentPoToken
+        val poToken = WebViewSessionManager.getPlayerPoTokenFor(videoId)
+            ?: WebViewSessionManager.currentPoToken
         val visitorData = WebViewSessionManager.currentVisitorData
         val webCookies = try {
             CookieManager.getInstance().getCookie("https://www.youtube.com")

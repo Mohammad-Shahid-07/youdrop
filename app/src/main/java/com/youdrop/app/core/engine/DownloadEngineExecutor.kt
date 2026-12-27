@@ -197,7 +197,9 @@ object DownloadEngineExecutor {
             // requested codec/audio pair. Anything else (missing/expired URLs, wrong pair) is
             // re-minted once via InnerTube at start and then falls back to yt-dlp.
             // =================================================================
-            val hasPoToken = !WebViewSessionManager.currentPoToken.isNullOrBlank()
+            val videoId = task.videoId?.takeIf { it.length == 11 }
+                ?: DualEngineMetadataResolver.extractVideoId(cleanUrl)
+            val hasPoToken = WebViewSessionManager.hasAnyPoTokenFor(videoId)
             // Native engines copy raw streams and cannot write/embed chapter tracks. Subtitles are
             // always fetched and embedded AFTER media finishes downloading and merging (matching
             // the userscript's fast timedtext path), so subtitles can never delay media startup,
@@ -211,8 +213,6 @@ object DownloadEngineExecutor {
                 isYouTube && !hasPoToken -> "no PO token"
                 else -> "native unavailable"
             }
-            val videoId = task.videoId?.takeIf { it.length == 11 }
-                ?: DualEngineMetadataResolver.extractVideoId(cleanUrl)
             val requestedVideoCodec = task.videoCodecPreference
                 ?.takeIf { it.isNotBlank() && !it.equals("Auto", ignoreCase = true) }
             val requestedAudioContainer = when (task.mergeAudioExtension?.lowercase()) {
@@ -346,7 +346,7 @@ object DownloadEngineExecutor {
             }
 
             var refreshAttempted = false
-            suspend fun tryRefresh(reason: String): Boolean {
+            suspend fun tryRefresh(reason: String, skipClients: Set<String> = emptySet()): Boolean {
                 if (!isYouTube || !nativeAllowed || videoId == null) {
                     val why = when {
                         !isYouTube -> "not YouTube"
@@ -361,7 +361,8 @@ object DownloadEngineExecutor {
                     return false
                 }
                 refreshAttempted = true
-                diag("refresh", "attempt ($reason) video=$videoId")
+                val skipNote = if (skipClients.isNotEmpty()) " skip=${skipClients.joinToString(",")}" else ""
+                diag("refresh", "attempt ($reason) video=$videoId$skipNote")
                 val refreshed = try {
                     DirectStreamRefresher.refresh(
                         videoId = videoId,
@@ -373,7 +374,8 @@ object DownloadEngineExecutor {
                         preferredAudioContainer = requestedAudioContainer,
                         preferredAudioBitrateKbps = task.mergeAudioBitrateKbps,
                         preferredOutputContainer = outputExtLower,
-                        preferredAudioTrackId = task.mergeAudioTrackId
+                        preferredAudioTrackId = task.mergeAudioTrackId,
+                        skipClients = skipClients
                     )
                 } catch (e: Exception) {
                     diag("refresh", "failed: ${e.javaClass.simpleName}: ${e.message}")
@@ -410,6 +412,10 @@ object DownloadEngineExecutor {
                     append("mode=${engineMode.name}")
                     append(" youtube=$isYouTube")
                     append(" poToken=${DownloadDiagnostics.booleanLabel(hasPoToken)}")
+                    append(" poCtx=${WebViewSessionManager.currentPoTokenContext ?: "-"}")
+                    append(" poSrc=${WebViewSessionManager.currentPoTokenSource ?: "-"}")
+                    append(" playerPo=${DownloadDiagnostics.booleanLabel(!WebViewSessionManager.getPlayerPoTokenFor(videoId).isNullOrBlank())}")
+                    append(" gvsPo=${DownloadDiagnostics.booleanLabel(!WebViewSessionManager.getGvsPoToken().isNullOrBlank())}")
                     append(" client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}")
                     append(" target=${if (task.isAudioOnly) "audio/$outputExtLower" else "${targetHeight}p/$outputExtLower"}")
                     append(" video=${DirectStreamRefresher.describe(directVideoSource)}")
@@ -477,7 +483,9 @@ object DownloadEngineExecutor {
 
                         var fastResult = runFast()
                         var failure = fastResult.exceptionOrNull()
-                        if (failure != null && isDeadStreamFailure(failure) && tryRefresh("403/410 during fast download")) {
+                        val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
+                        val skipOn403 = failedClient?.takeIf { it.equals("VISIONOS", ignoreCase = true) }?.let { setOf(it) }.orEmpty()
+                        if (failure != null && isDeadStreamFailure(failure) && tryRefresh("403/410 during fast download", skipOn403)) {
                             val retryReason = exactMatchReason()
                             if (retryReason == null) {
                                 diag("fast", "retrying with refreshed URL(s) client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}")
@@ -571,7 +579,9 @@ object DownloadEngineExecutor {
                         } catch (e: InterruptedException) {
                             throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
                         } catch (e: Exception) {
-                            if (isDeadStreamFailure(e) && tryRefresh("403/410 during jvm")) {
+                            val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
+                            val skipOn403 = failedClient?.takeIf { it.equals("VISIONOS", ignoreCase = true) }?.let { setOf(it) }.orEmpty()
+                            if (isDeadStreamFailure(e) && tryRefresh("403/410 during jvm", skipOn403)) {
                                 val retryReason = exactMatchReason()
                                 if (retryReason == null) {
                                     diag(
@@ -860,7 +870,7 @@ object DownloadEngineExecutor {
             // (never a mismatched hardcoded client) + a safe format selector.
             // =================================================================
             cleanSandboxForRetry(workDir)
-            val authExtractorArgs = if (isYouTube) WebViewSessionManager.getExtractorArgs() else null
+            val authExtractorArgs = if (isYouTube) WebViewSessionManager.getExtractorArgs(videoId) else null
             val safeFormat = if (task.isAudioOnly) {
                 FormatSelectorBuilder.buildAudioSelector(task.outputExt)
             } else {
@@ -879,8 +889,8 @@ object DownloadEngineExecutor {
             )
             markActiveEngine(workDir, RESUME_ENGINE_YTDLP_AUTH)
             val stage2StartedAt = System.currentTimeMillis()
-            val hasStage2PoToken = !WebViewSessionManager.currentPlayerPoToken.isNullOrBlank() ||
-                !WebViewSessionManager.currentGvsPoToken.isNullOrBlank()
+            val hasStage2PoToken = !WebViewSessionManager.getPlayerPoTokenFor(videoId).isNullOrBlank() ||
+                !WebViewSessionManager.getGvsPoToken().isNullOrBlank()
             val hasStage2VisitorData = !WebViewSessionManager.currentVisitorData.isNullOrBlank()
             diag(
                 "ytdlp2",

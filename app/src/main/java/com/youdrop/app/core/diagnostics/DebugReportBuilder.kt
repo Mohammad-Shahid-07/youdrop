@@ -101,6 +101,7 @@ object DebugReportBuilder {
                     "visitorData=${DownloadDiagnostics.booleanLabel(!WebViewSessionManager.currentVisitorData.isNullOrBlank())}"
             )
             appendLine("poDiag: ${WebViewSessionManager.formatDiagnosticsSummary()}")
+            appendLine("poMint: ${WebViewSessionManager.formatMintSummary()}")
             if (events.isNotEmpty()) {
                 appendLine("events (last ${events.size}):")
                 events.forEach { line ->

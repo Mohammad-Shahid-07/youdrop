@@ -421,6 +421,9 @@ fun YouTubeBrowserScreen(
                                         }
                                     }
 
+                                    if (!isPlaylist && vid && window.__youdropMintPoTokens) {
+                                        window.__youdropMintPoTokens(vid);
+                                    }
                                     if (!isPlaylist && window.__youdropFetchDirectPlayerJson && vid) {
                                         window.__youdropFetchDirectPlayerJson(vid).then(function(res) {
                                             deliver(res ? JSON.stringify(res) : '');

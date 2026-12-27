@@ -171,6 +171,12 @@ object YouTubeJsScripts {
     var lastSentPlaybackPot = '';
     var lastSentPoDiagKey = '';
     var poWpcScanAttempts = 0;
+    var cachedWpcFn = null;
+    var wpcClientPromise = null;
+    var wpcMintOps = 0;
+    var mintedPoCache = {};
+    var inFlightPoMints = {};
+    var lastGvsMintAttemptMs = 0;
     var poDiag = {
         playerReqs: 0,
         playerReqKinds: {},
@@ -266,23 +272,25 @@ object YouTubeJsScripts {
                 }
             }
         } catch (e) {}
-        if (poDiag.hasWpc) return;
+        if (poDiag.hasWpc && typeof cachedWpcFn === 'function') return;
         try {
             var topWin = window.top || window;
             var direct = topWin['havuokmhhs-0'];
             if (direct && direct.bevasrs && typeof direct.bevasrs.wpc === 'function') {
+                cachedWpcFn = direct.bevasrs.wpc;
                 poDiag.hasWpc = true;
                 poDiag.wpcPath = 'direct';
                 return;
             }
-            if (poWpcScanAttempts < 3) {
+            if (poWpcScanAttempts < 5) {
                 poWpcScanAttempts++;
                 var keys = Object.getOwnPropertyNames(topWin);
-                var limit = keys.length > 2000 ? 2000 : keys.length;
+                var limit = keys.length > 2500 ? 2500 : keys.length;
                 for (var i = 0; i < limit; i++) {
                     try {
                         var v = topWin[keys[i]];
                         if (v && typeof v === 'object' && v.bevasrs && typeof v.bevasrs.wpc === 'function') {
+                            cachedWpcFn = v.bevasrs.wpc;
                             poDiag.hasWpc = true;
                             poDiag.wpcPath = 'scan';
                             return;
@@ -292,6 +300,127 @@ object YouTubeJsScripts {
             }
         } catch (e) {}
     }
+
+    function readVisitorDataFromPage() {
+        try {
+            var cfg = window.ytcfg;
+            var visitor = '';
+            if (cfg) {
+                if (typeof cfg.get === 'function') visitor = cfg.get('VISITOR_DATA') || '';
+                if (!visitor && cfg.data_ && cfg.data_.VISITOR_DATA) visitor = cfg.data_.VISITOR_DATA;
+            }
+            if (!visitor) {
+                var meta = document.querySelector('meta[name="visitor-data"], meta[itemprop="visitorData"]');
+                if (meta && meta.content) visitor = meta.content;
+            }
+            return visitor ? String(visitor) : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function poSleep(ms) {
+        return new Promise(function(resolve) { setTimeout(resolve, ms); });
+    }
+
+    async function mintWebPoToken(binding, contextLabel) {
+        if (!binding || typeof binding !== 'string') return '';
+        var cacheKey = contextLabel + ':' + binding;
+        var cached = mintedPoCache[cacheKey];
+        if (cached && cached.token && (Date.now() - cached.at) < 4 * 3600 * 1000) {
+            return cached.token;
+        }
+        if (inFlightPoMints[cacheKey]) return inFlightPoMints[cacheKey];
+
+        var promise = (async function() {
+            var started = Date.now();
+            var lastErr = '';
+            try {
+                probeWebPoClientReadOnly();
+                for (var waitTry = 0; waitTry < 4 && typeof cachedWpcFn !== 'function'; waitTry++) {
+                    await poSleep(600);
+                    probeWebPoClientReadOnly();
+                }
+                if (typeof cachedWpcFn !== 'function') {
+                    lastErr = 'wpc-unavailable';
+                    if (window.YouDropBridge && window.YouDropBridge.onPoTokenMinted) {
+                        window.YouDropBridge.onPoTokenMinted(contextLabel, binding, '', Date.now() - started, lastErr);
+                    }
+                    return '';
+                }
+                // Reset WebPoClient before the documented ~100-operation cap.
+                if (wpcMintOps >= 90) {
+                    wpcClientPromise = null;
+                    wpcMintOps = 0;
+                }
+                for (var attempt = 0; attempt < 8; attempt++) {
+                    try {
+                        if (!wpcClientPromise) {
+                            wpcClientPromise = Promise.resolve(cachedWpcFn());
+                        }
+                        var client = await wpcClientPromise;
+                        if (!client || typeof client.mws !== 'function') {
+                            wpcClientPromise = null;
+                            throw new Error('wpc-missing-mws');
+                        }
+                        var token = await client.mws({ c: binding, mc: false, me: false });
+                        wpcMintOps++;
+                        if (typeof token === 'string' && token.length > 0) {
+                            mintedPoCache[cacheKey] = { token: token, at: Date.now() };
+                            if (contextLabel === 'player') lastCapturedPoToken = token;
+                            if (window.YouDropBridge && window.YouDropBridge.onPoTokenMinted) {
+                                window.YouDropBridge.onPoTokenMinted(contextLabel, binding, token, Date.now() - started, '');
+                            }
+                            return token;
+                        }
+                        lastErr = 'empty-token';
+                    } catch (err) {
+                        var msg = String(err && err.message ? err.message : err);
+                        lastErr = msg;
+                        if (msg.indexOf('SDF:notready') !== -1 && attempt < 7) {
+                            await poSleep(800);
+                            continue;
+                        }
+                        wpcClientPromise = null;
+                        break;
+                    }
+                }
+                if (window.YouDropBridge && window.YouDropBridge.onPoTokenMinted) {
+                    window.YouDropBridge.onPoTokenMinted(contextLabel, binding, '', Date.now() - started, lastErr.slice(0, 80));
+                }
+                return '';
+            } catch (outer) {
+                if (window.YouDropBridge && window.YouDropBridge.onPoTokenMinted) {
+                    window.YouDropBridge.onPoTokenMinted(contextLabel, binding, '', Date.now() - started, String(outer).slice(0, 80));
+                }
+                return '';
+            } finally {
+                delete inFlightPoMints[cacheKey];
+            }
+        })();
+
+        inFlightPoMints[cacheKey] = promise;
+        return promise;
+    }
+
+    function ensurePoTokensMinted(videoId) {
+        try {
+            var visitor = readVisitorDataFromPage();
+            if (visitor) {
+                var gvsKey = 'gvs:' + visitor;
+                var hasCachedGvs = mintedPoCache[gvsKey] && (Date.now() - mintedPoCache[gvsKey].at) < 4 * 3600 * 1000;
+                if (!hasCachedGvs && !inFlightPoMints[gvsKey]) {
+                    lastGvsMintAttemptMs = Date.now();
+                    mintWebPoToken(visitor, 'gvs').catch(function() {});
+                }
+            }
+            var cleanVid = (videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId)) ? videoId : '';
+            if (cleanVid) {
+                mintWebPoToken(cleanVid, 'player').catch(function() {});
+            }
+        } catch (e) {}
+    }
+    window.__youdropMintPoTokens = ensurePoTokensMinted;
 
     function reportPoDiagnostics(force) {
         try {
@@ -1247,6 +1376,7 @@ object YouTubeJsScripts {
         } catch (e) {}
         vgCardBusy[vid] = true;
         vgPaintVid(vid);
+        ensurePoTokensMinted(vid);
         reportPoDiagnostics(true);
         try {
             window.YouDropBridge.onQuickDownloadClicked(url, 'VIDEO', title, json, dur, '');
@@ -1737,6 +1867,7 @@ object YouTubeJsScripts {
             }
 
             function sendTrigger(jsonStr) {
+                ensurePoTokensMinted(targetVid || '');
                 reportPoDiagnostics(true);
                 if (window.YouDropBridge && window.YouDropBridge.onDownloadClicked) {
                     window.YouDropBridge.onDownloadClicked(cleanUrl, itemType, title, jsonStr || '', durationSec, playlistItemsJson);
@@ -1888,6 +2019,7 @@ object YouTubeJsScripts {
         }
         checkInitialPlayerResponse();
         var curVid = getCurrentVideoId();
+        ensurePoTokensMinted(curVid);
         if (curVid && window.__youdropFetchDirectPlayerJson) {
             window.__youdropFetchDirectPlayerJson(curVid).then(function(res) {
                 if (res && window.YouDropBridge && window.YouDropBridge.onPlayerResponse) {
@@ -1912,6 +2044,13 @@ object YouTubeJsScripts {
         vgSyncButtonThemes();
         vgUpdateQuickFab();
         reportPoDiagnostics(false);
+        // Retry warming the session GVS token at most once every 15s until available.
+        if (poDiag.hasWpc && (Date.now() - lastGvsMintAttemptMs) > 15000) {
+            var visNow = readVisitorDataFromPage();
+            if (visNow && !mintedPoCache['gvs:' + visNow] && !inFlightPoMints['gvs:' + visNow]) {
+                ensurePoTokensMinted(getCurrentVideoId());
+            }
+        }
         if (window.__youdropReportPageChrome) window.__youdropReportPageChrome();
     }, 1000);
 
@@ -1976,6 +2115,7 @@ object YouTubeJsScripts {
     emitYtcfgVisitorData();
     checkInitialPlayerResponse();
     reportPoDiagnostics(true);
+    ensurePoTokensMinted(getCurrentVideoId());
     vgReportPageChrome();
 })();
     """.trimIndent()

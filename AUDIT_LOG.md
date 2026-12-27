@@ -3201,3 +3201,42 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - JS syntax check (`bun -` `new Function(...)` on `INJECTION_SCRIPT`): `JS syntax OK, length=89801`.
 - Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 7m 45s` (73 actionable tasks: 15 executed, 58 up-to-date; only pre-existing deprecation warnings).
 - Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).
+
+
+## Audit Entry - December 27, 2026: Phase A (Path 1) — Active WebPoClient Minting, Per-Video Token Store & MWEB WebPO Failover
+
+- **Date/Time**: 2026-12-27T17:20:00+05:30
+- **Scope**: Leverage the confirmed `bgStHr=yes wpc=yes(scan)` finding from `debug (1).txt` to actively mint `WebPoClient` (`bevasrs.wpc`) PO Tokens in the WebView (`gvs` bound to `visitorData`, `player` bound to `videoId`), test `VISIONOS` with minted tokens first, and immediately fail over to `MWEB` (a genuine WebPO client with `&pot=<gvsToken>`) if `VISIONOS` returns HTTP 403/410.
+
+### 1. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/webview/WebViewSessionManager.kt`**:
+  - Added per-video LRU cache (`mintedPlayerTokens`, max 32 videos, 6h TTL) and `recordMintedToken(context, binding, token, elapsedMs, error)` attributing `wpc_mint` tokens to `mweb`.
+  - Added `getPlayerPoTokenFor(videoId)`, `getPlayerPoClientFor(videoId)`, `getGvsPoToken()`, `hasAnyPoTokenFor(videoId)`, `appendPotToStreamUrl(url, gvsToken)`, and `formatMintSummary()`.
+  - Updated `getExtractorArgs(videoId)` to emit per-video `po_token=<client>.player+<tok>` + `po_token=<client>.gvs+<tok>` + `visitor_data=<visitor>`.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsBridge.kt`**:
+  - Added `@JavascriptInterface fun onPoTokenMinted(context, binding, token, elapsedMs, error)` (never logs raw tokens).
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**:
+  - Caches dynamically discovered `bevasrs.wpc` (`direct` `havuokmhhs-0` or bounded top-window scan up to 2,500 keys / 5 attempts).
+  - Implemented `mintWebPoToken(binding, contextLabel)` with `SDF:notready` retries (8× at 800ms), client reset before 90 ops (avoids ~100-op cap), in-flight dedupe, and 4h in-page cache.
+  - Added `ensurePoTokensMinted(videoId)` (`window.__youdropMintPoTokens`) warming `gvs` (`visitorData`) on load (15s retry backoff) and `player` (`videoId`) on navigation, download trigger, and quick download.
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**:
+  - Added `mwebProfile` right behind `visionOsProfile`, `skipClients` parameter on `fetchPlayerResponseDetailed`, per-video `getPlayerPoTokenFor(videoId)` lookup, and `po=yes/no` on every `ClientAttempt` log line.
+- **`app/src/main/java/com/youdrop/app/core/extractor/DirectStreamRefresher.kt`**:
+  - Added `skipClients` forwarding and automatically appends `&pot=<gvsToken>` to `MWEB`/`WEB` stream URLs via `WebViewSessionManager.appendPotToStreamUrl`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Uses `hasAnyPoTokenFor(videoId)` and `getExtractorArgs(videoId)`.
+  - Logs `poCtx`, `poSrc`, `playerPo`, `gvsPo` in `[start]`.
+  - On HTTP `403`/`410` from `VISIONOS`, skips `VISIONOS` in `tryRefresh` so `MWEB` WebPO (with `&pot=<gvsToken>`) is tested in the same run before falling back to `yt-dlp`.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - Triggers non-blocking `window.__youdropMintPoTokens(vid)` on watch-page FAB tap.
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**:
+  - Adds secret-free `poMint: ok=... err=... cachedVideos=... last=[...]` line under `poDiag:`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 2. Verification
+
+- `e534ba6` device check (`debug (2).txt`, video `8oxekrSRzWc`): dropped from **9m53s (FAILED)** to **1m16s (COMPLETED)** (`pickupDelay=79ms`, `397+250` AV1+Opus WebM); post-media subtitle fetch succeeded in `893ms` (`en-US`, 3,499 bytes WebVTT); FFmpeg soft-embed succeeded in `991ms` (`libavdevice.so.61` fixed). `poDiag` confirmed `bgStHr=yes wpc=yes(scan)` again.
+- JS syntax check (`bun -` `new Function(...)` on `INJECTION_SCRIPT`): `JS syntax OK, length=96192`.
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 7m 56s` (73 actionable tasks: 15 executed, 58 up-to-date; only pre-existing deprecation warnings).
+- Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).

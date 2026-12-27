@@ -6,6 +6,7 @@ import android.webkit.CookieManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import timber.log.Timber
 import java.io.File
@@ -91,8 +92,30 @@ object WebViewSessionManager {
         val wpcPath: String = "none"
     )
 
+    private const val MAX_MINTED_PLAYER_TOKENS = 32
+    private const val MINTED_TOKEN_MAX_AGE_MS = 6L * 3600L * 1000L
+
+    private data class MintedTokenEntry(
+        val token: String,
+        val client: String,
+        val capturedAtMs: Long
+    )
+
     private val diagLock = Any()
     private val nativePlaybackClientSet = LinkedHashSet<String>()
+    private val mintedPlayerTokens = object : LinkedHashMap<String, MintedTokenEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MintedTokenEntry>?): Boolean =
+            size > MAX_MINTED_PLAYER_TOKENS
+    }
+
+    @Volatile
+    private var poMintOkCount: Int = 0
+
+    @Volatile
+    private var poMintErrCount: Int = 0
+
+    @Volatile
+    private var poMintLastSummary: String = "none"
 
     @Volatile
     private var appContext: Context? = null
@@ -269,6 +292,120 @@ object WebViewSessionManager {
 
     fun gvsPoTokenAgeSeconds(): Long =
         ageSeconds(currentGvsPoTokenCapturedAt, !currentGvsPoToken.isNullOrBlank())
+
+    /**
+     * Records a token actively minted via the page's WebPoClient (`bevasrs.wpc`).
+     * `gvs` tokens are bound to `visitorData` (session-scoped); `player` tokens are bound to
+     * the 11-char `videoId` (cached per video). Both belong to the `mweb` WebPO platform.
+     */
+    fun recordMintedToken(
+        context: String?,
+        binding: String?,
+        token: String?,
+        elapsedMs: Long,
+        error: String?
+    ) {
+        val cleanCtx = if (context?.trim()?.lowercase(Locale.US) == "gvs") "gvs" else "player"
+        val cleanBinding = binding?.trim().orEmpty()
+        val isVideoBinding = cleanCtx == "player" && cleanBinding.matches(Regex("[A-Za-z0-9_-]{11}"))
+        val bindingLabel = when {
+            isVideoBinding -> "vid=$cleanBinding"
+            cleanCtx == "gvs" -> "visitor"
+            else -> "session"
+        }
+        val safeElapsed = elapsedMs.coerceAtLeast(0L)
+        val cleanToken = token?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+
+        if (cleanToken == null) {
+            val safeErr = error
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                ?.take(80)
+                ?.takeIf { it.isNotBlank() }
+                ?: "empty"
+            synchronized(diagLock) {
+                poMintErrCount++
+                poMintLastSummary = "err ctx=$cleanCtx $bindingLabel ${safeElapsed}ms reason=$safeErr"
+            }
+            Timber.w("WebViewSessionManager: PO mint failed (%s)", poMintLastSummary)
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (isVideoBinding) {
+            synchronized(diagLock) {
+                mintedPlayerTokens[cleanBinding] = MintedTokenEntry(cleanToken, "mweb", now)
+            }
+        }
+        synchronized(diagLock) {
+            poMintOkCount++
+            poMintLastSummary = "ok ctx=$cleanCtx $bindingLabel ${safeElapsed}ms len=${cleanToken.length}"
+        }
+        updateSessionTokensInternal(
+            poToken = cleanToken,
+            visitorData = null,
+            clientName = "mweb",
+            context = cleanCtx,
+            source = "wpc_mint"
+        )
+    }
+
+    /** Returns a per-video minted player token when available and fresh, else the latest player token. */
+    fun getPlayerPoTokenFor(videoId: String?): String? {
+        val now = System.currentTimeMillis()
+        if (!videoId.isNullOrBlank()) {
+            val entry = synchronized(diagLock) { mintedPlayerTokens[videoId] }
+            if (entry != null && (now - entry.capturedAtMs) <= MINTED_TOKEN_MAX_AGE_MS) {
+                return entry.token
+            }
+        }
+        return currentPlayerPoToken?.takeIf { it.isNotBlank() }
+    }
+
+    /** Returns the client key associated with [getPlayerPoTokenFor]. */
+    fun getPlayerPoClientFor(videoId: String?): String? {
+        val now = System.currentTimeMillis()
+        if (!videoId.isNullOrBlank()) {
+            val entry = synchronized(diagLock) { mintedPlayerTokens[videoId] }
+            if (entry != null && (now - entry.capturedAtMs) <= MINTED_TOKEN_MAX_AGE_MS) {
+                return entry.client
+            }
+        }
+        return currentPlayerPoTokenClient
+    }
+
+    /** Returns the session GVS PO Token if present and fresh. */
+    fun getGvsPoToken(): String? {
+        val token = currentGvsPoToken?.takeIf { it.isNotBlank() } ?: return null
+        val capturedAt = currentGvsPoTokenCapturedAt
+        if (capturedAt > 0L && (System.currentTimeMillis() - capturedAt) > MINTED_TOKEN_MAX_AGE_MS) {
+            return null
+        }
+        return token
+    }
+
+    fun hasAnyPoTokenFor(videoId: String?): Boolean =
+        !getPlayerPoTokenFor(videoId).isNullOrBlank() ||
+            !getGvsPoToken().isNullOrBlank() ||
+            !currentPoToken.isNullOrBlank()
+
+    /**
+     * Appends `&pot=<gvsToken>` onto a direct `googlevideo.com` URL if it does not already carry
+     * one. Never touches non-googlevideo URLs or blank tokens.
+     */
+    fun appendPotToStreamUrl(url: String, gvsToken: String?): String {
+        val cleanToken = gvsToken?.trim()?.takeIf { it.isNotBlank() } ?: return url
+        val parsed = url.toHttpUrlOrNull() ?: return url
+        val host = parsed.host.lowercase(Locale.ROOT)
+        if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return url
+        if (!parsed.queryParameter("pot").isNullOrBlank()) return url
+        return parsed.newBuilder().setQueryParameter("pot", cleanToken).build().toString()
+    }
+
+    fun formatMintSummary(): String {
+        val cachedCount = synchronized(diagLock) { mintedPlayerTokens.size }
+        return "ok=$poMintOkCount err=$poMintErrCount cachedVideos=$cachedCount last=[$poMintLastSummary]"
+    }
 
     fun updateSessionTokens(poToken: String?, visitorData: String?, clientName: String? = null) {
         updateSessionTokensInternal(
@@ -545,10 +682,10 @@ object WebViewSessionManager {
         Timber.d("WebViewSessionManager: Cached watch page metadata for videoId=%s", videoId)
     }
 
-    fun getExtractorArgs(): String? {
-        val playerPo = currentPlayerPoToken
-        val playerClient = currentPlayerPoTokenClient
-        val gvsPo = currentGvsPoToken
+    fun getExtractorArgs(videoId: String? = null): String? {
+        val playerPo = getPlayerPoTokenFor(videoId)
+        val playerClient = getPlayerPoClientFor(videoId)
+        val gvsPo = getGvsPoToken()
         val gvsClient = currentGvsPoTokenClient
         val visitor = currentVisitorData
 
@@ -556,11 +693,11 @@ object WebViewSessionManager {
 
         val parts = mutableListOf<String>()
         if (!playerPo.isNullOrBlank() && !playerClient.isNullOrBlank()) {
-            // Tokens captured from serviceIntegrityDimensions.poToken are PLAYER-context tokens.
+            // Tokens from serviceIntegrityDimensions or WebPoClient videoId binding are PLAYER tokens.
             parts.add("po_token=$playerClient.player+$playerPo")
         }
         if (!gvsPo.isNullOrBlank() && !gvsClient.isNullOrBlank()) {
-            // Tokens captured from videoplayback/stream URL pot= are GVS-context tokens.
+            // Tokens from videoplayback pot= or WebPoClient visitorData binding are GVS tokens.
             parts.add("po_token=$gvsClient.gvs+$gvsPo")
         }
         if (!visitor.isNullOrBlank()) {

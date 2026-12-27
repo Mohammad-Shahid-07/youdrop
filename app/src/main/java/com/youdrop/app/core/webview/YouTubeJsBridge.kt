@@ -72,6 +72,21 @@ class YouTubeJsBridge(
     }
 
     /**
+     * Token actively minted in-page via YouTube's WebPoClient (`bevasrs.wpc`).
+     * Never logs the raw token value.
+     */
+    @JavascriptInterface
+    fun onPoTokenMinted(context: String?, binding: String?, token: String?, elapsedMs: Long, error: String?) {
+        Timber.d(
+            "YouTubeJsBridge: onPoTokenMinted (ctx=%s, ok=%b, elapsed=%dms)",
+            context ?: "?",
+            !token.isNullOrBlank(),
+            elapsedMs
+        )
+        WebViewSessionManager.recordMintedToken(context, binding, token, elapsedMs, error)
+    }
+
+    /**
      * Secret-free diagnostic snapshot of passive PO Token observation and read-only WebPoClient
      * availability on the current YouTube page.
      */

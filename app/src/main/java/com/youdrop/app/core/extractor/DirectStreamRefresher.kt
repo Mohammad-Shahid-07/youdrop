@@ -1,6 +1,7 @@
 package com.youdrop.app.core.extractor
 
 import com.youdrop.app.core.diagnostics.DownloadDiagnostics
+import com.youdrop.app.core.webview.WebViewSessionManager
 import org.json.JSONObject
 import timber.log.Timber
 import kotlin.math.abs
@@ -48,9 +49,10 @@ object DirectStreamRefresher {
         preferredAudioContainer: String?,
         preferredAudioBitrateKbps: Int?,
         preferredOutputContainer: String? = null,
-        preferredAudioTrackId: String? = null
+        preferredAudioTrackId: String? = null,
+        skipClients: Set<String> = emptySet()
     ): RefreshedStreams {
-        val outcome = InnerTubeFastClient.fetchPlayerResponseDetailed(videoId)
+        val outcome = InnerTubeFastClient.fetchPlayerResponseDetailed(videoId, skipClients)
         val root = outcome.json
         val attempts = outcome.attempts
         if (root == null) {
@@ -75,6 +77,12 @@ object DirectStreamRefresher {
         }
 
         val clientKey = outcome.clientKey ?: "VISIONOS"
+        val isWebPoClient = clientKey.equals("MWEB", ignoreCase = true) || clientKey.equals("WEB", ignoreCase = true)
+        val gvsPo = if (isWebPoClient) WebViewSessionManager.getGvsPoToken() else null
+        fun decorateUrl(rawUrl: String): String =
+            if (isWebPoClient && !gvsPo.isNullOrBlank()) {
+                WebViewSessionManager.appendPotToStreamUrl(rawUrl, gvsPo)
+            } else rawUrl
         val requestedCodec = normalizeCodecFamily(preferredVideoCodec)
         val requestedContainer = preferredAudioContainer?.lowercase()?.takeIf { it == "mp4" || it == "webm" }
 
@@ -134,7 +142,7 @@ object DirectStreamRefresher {
 
         val video = videoFormat?.let {
             DirectStreamSource(
-                url = it.url,
+                url = decorateUrl(it.url),
                 clientKey = clientKey,
                 formatId = it.itag,
                 container = it.container,
@@ -143,7 +151,7 @@ object DirectStreamRefresher {
         }
         val audio = audioFormat?.let {
             DirectStreamSource(
-                url = it.url,
+                url = decorateUrl(it.url),
                 clientKey = clientKey,
                 formatId = it.itag,
                 container = it.container,
@@ -154,6 +162,9 @@ object DirectStreamRefresher {
         val note = buildString {
             append("client=")
             append(clientKey)
+            if (isWebPoClient) {
+                append(" pot=${DownloadDiagnostics.booleanLabel(!gvsPo.isNullOrBlank())}")
+            }
             append(" video=")
             append(video?.let { "${it.formatId ?: "-"}/${it.container}/${it.codec ?: "-"}" } ?: "none")
             append(" audio=")
