@@ -483,6 +483,19 @@ object DownloadEngineExecutor {
 
                         var fastResult = runFast()
                         var failure = fastResult.exceptionOrNull()
+                        if (failure != null && isDeadStreamFailure(failure)) {
+                            val probeTarget = (if (task.isAudioOnly) directAudioSource?.url else directVideoSource?.url)
+                                ?: directAudioSource?.url ?: directVideoSource?.url
+                            val probeClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
+                            if (!probeTarget.isNullOrBlank()) {
+                                val probeResult = runCatching {
+                                    FastDirectDownloader.probeRejectedStream(probeTarget, probeClient)
+                                }.getOrNull()
+                                if (!probeResult.isNullOrBlank()) {
+                                    diag("fast", "403-probe client=${probeClient ?: "-"} $probeResult")
+                                }
+                            }
+                        }
                         val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
                         val skipOn403 = failedClient?.takeIf { it.equals("VISIONOS", ignoreCase = true) }?.let { setOf(it) }.orEmpty()
                         if (failure != null && isDeadStreamFailure(failure) && tryRefresh("403/410 during fast download", skipOn403)) {
@@ -745,6 +758,29 @@ object DownloadEngineExecutor {
                 )
             }
 
+            // Fast-resume a paused yt-dlp download directly from its saved before_dl URLs when
+            // they are still valid (avoids Python startup, webpage configs, QuickJS, and m3u8).
+            if (resumeWithYtDlp && !requiresYtDlpExtras && !task.cutSponsor && nativeAudioCompatible) {
+                val resumeStartedAt = System.currentTimeMillis()
+                val resumed = CachedStreamResumer.tryResume(
+                    context = context,
+                    task = task,
+                    workDir = workDir,
+                    isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
+                    onDiag = { line -> diag("resume", line) },
+                    onProgress = onProgress
+                )
+                if (resumed != null) {
+                    val finalized = attachSubtitlesAtEnd(resumed, "cached-resume")
+                    diag(
+                        "resume",
+                        "instant resume success file=${finalized.name} bytes=${finalized.length()} " +
+                            "elapsed=${System.currentTimeMillis() - resumeStartedAt}ms"
+                    )
+                    return@withContext finalized
+                }
+            }
+
             for ((engineName, attempt) in nativeAttempts) {
                 if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
                     throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
@@ -976,6 +1012,9 @@ object DownloadEngineExecutor {
         val outputPathFile = File(workDir, ".youdrop-final-path.txt").apply {
             if (exists()) delete()
         }
+        val streamCacheFile = CachedStreamResumer.cacheFile(workDir).apply {
+            if (exists()) delete()
+        }
         val request = YoutubeDLRequest(cleanUrl).apply {
             addOption("--no-playlist")
             // Output template & line formatting
@@ -990,7 +1029,14 @@ object DownloadEngineExecutor {
             addOption("--fragment-retries", "3")
             addOption("--socket-timeout", "15")
             // --print-to-file does not imply --quiet/--simulate (unlike --print), so the normal
-            // progress stream stays intact.
+            // progress stream stays intact. Save deciphered URLs at before_dl: for instant resume.
+            addCommands(
+                listOf(
+                    "--print-to-file",
+                    CachedStreamResumer.YTDLP_PRINT_TEMPLATE,
+                    streamCacheFile.absolutePath
+                )
+            )
             addCommands(
                 listOf(
                     "--print-to-file",
@@ -1453,6 +1499,7 @@ object DownloadEngineExecutor {
             ?: MediaStoreExporter.findFinishedMediaFile(workDir)
             ?: throw IllegalStateException("Download finished but no output media file was found in ${workDir.absolutePath}")
 
+        CachedStreamResumer.clearCache(workDir)
         Timber.i("Download task %s produced media file: %s (%d bytes)", task.id, finalFile.name, finalFile.length())
         return finalFile
     }
@@ -1472,7 +1519,12 @@ object DownloadEngineExecutor {
             )
             workDir.listFiles()?.forEach { file ->
                 val name = file.name.lowercase()
-                if (name == "concat.txt" || legacyPrefixes.any { name.startsWith(it) }) {
+                if (name == "concat.txt" ||
+                    name.contains("_temp_v.") ||
+                    name.contains("_temp_a.") ||
+                    name.endsWith(".vgstate") ||
+                    legacyPrefixes.any { name.startsWith(it) }
+                ) {
                     file.deleteRecursively()
                 }
             }

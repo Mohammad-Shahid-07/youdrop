@@ -98,14 +98,15 @@ object InnerTubeFastClient {
     private val mwebProfile = ClientProfile(
         key = "MWEB",
         clientName = "MWEB",
-        clientVersion = "2.20241018.01.00",
-        userAgent = NetworkConstants.activeUserAgent,
+        clientVersion = "2.20260708.05.00",
+        userAgent = "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)",
         clientNumberHeader = "2",
         supportsWebCookies = true,
         origin = "https://m.youtube.com",
         referer = "https://m.youtube.com/"
     )
 
+    // Matches yt-dlp's `_base.py` visionos config: JS-less, no cookies, no WebPO token.
     private val visionOsProfile = ClientProfile(
         key = "VISIONOS",
         clientName = "VISIONOS",
@@ -116,9 +117,7 @@ object InnerTubeFastClient {
         deviceModel = "RealityDevice17,1",
         osName = "visionOS",
         osVersion = "26.5.23O471",
-        supportsWebCookies = true,
-        origin = "https://www.youtube.com",
-        referer = "https://www.youtube.com/"
+        supportsWebCookies = false
     )
 
     private val iosProfile = ClientProfile(
@@ -189,6 +188,11 @@ object InnerTubeFastClient {
 
     fun streamHeaders(url: String?, clientKey: String?, visitorData: String? = null): Map<String, String> {
         val profile = profileForStreamUrl(url, clientKey)
+        // Non-WebPO clients (VISIONOS / IOS / ANDROID / ANDROID_VR) match yt-dlp by sending only
+        // the client User-Agent to googlevideo; extra browser headers can trigger HTTP 403.
+        if (!profile.supportsWebCookies) {
+            return linkedMapOf("User-Agent" to profile.userAgent)
+        }
         val headers = linkedMapOf(
             "User-Agent" to profile.userAgent,
             "X-YouTube-Client-Name" to profile.clientNumberHeader,
@@ -215,7 +219,6 @@ object InnerTubeFastClient {
         val startTime = System.currentTimeMillis()
         val poToken = WebViewSessionManager.getPlayerPoTokenFor(videoId)
             ?: WebViewSessionManager.currentPoToken
-        val hasPo = !poToken.isNullOrBlank()
         val visitorData = WebViewSessionManager.currentVisitorData
         val webCookies = try {
             CookieManager.getInstance().getCookie("https://www.youtube.com")
@@ -228,8 +231,11 @@ object InnerTubeFastClient {
         for (config in clientStrategies) {
             if (config.key in normalizedSkip) continue
             val attemptStart = System.currentTimeMillis()
+            val sendPoForClient = config.key == "MWEB" || config.key == "WEB"
+            val effectivePo = if (sendPoForClient) poToken else null
+            val clientHasPo = !effectivePo.isNullOrBlank()
             try {
-                val payload = buildRequestPayload(videoId, config, poToken, visitorData)
+                val payload = buildRequestPayload(videoId, config, effectivePo, visitorData)
                 val requestBuilder = Request.Builder()
                     .url(INNERTUBE_PLAYER_URL)
                     .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -238,13 +244,13 @@ object InnerTubeFastClient {
                     .header("X-YouTube-Client-Name", config.clientNumberHeader)
                     .header("X-YouTube-Client-Version", config.clientVersion)
 
-                if (!visitorData.isNullOrBlank()) {
+                if (config.supportsWebCookies && !visitorData.isNullOrBlank()) {
                     requestBuilder.header("X-Goog-Visitor-Id", visitorData)
                 }
                 config.origin?.let { requestBuilder.header("Origin", it) }
                 config.referer?.let { requestBuilder.header("Referer", it) }
 
-                // Session-aware clients (VISIONOS / MWEB) may carry WebView cookies.
+                // Only WebPO session-aware clients (MWEB / WEB) carry WebView cookies.
                 if (config.supportsWebCookies && !webCookies.isNullOrBlank()) {
                     requestBuilder.header("Cookie", webCookies)
                 }
@@ -258,7 +264,7 @@ object InnerTubeFastClient {
                             playabilityStatus = null,
                             reason = "http-error",
                             elapsedMs = elapsed,
-                            hasPoToken = hasPo
+                            hasPoToken = clientHasPo
                         )
                         attempts += attempt.toLogLine()
                         Timber.d("InnerTubeFastClient [%s]: HTTP %d in %d ms", config.key, response.code, elapsed)
@@ -272,7 +278,7 @@ object InnerTubeFastClient {
                             playabilityStatus = null,
                             reason = "empty-body",
                             elapsedMs = elapsed,
-                            hasPoToken = hasPo
+                            hasPoToken = clientHasPo
                         ).toLogLine()
                         return@use
                     }
@@ -290,7 +296,7 @@ object InnerTubeFastClient {
                             elapsedMs = elapsed,
                             hasDirectVideo = formatInfo.first,
                             hasDirectAudio = formatInfo.second,
-                            hasPoToken = hasPo
+                            hasPoToken = clientHasPo
                         ).toLogLine()
                         Timber.d("InnerTubeFastClient [%s]: Playability status = %s in %d ms", config.key, status, elapsed)
                         return@use
@@ -305,7 +311,7 @@ object InnerTubeFastClient {
                             elapsedMs = elapsed,
                             hasDirectVideo = true,
                             hasDirectAudio = true,
-                            hasPoToken = hasPo,
+                            hasPoToken = clientHasPo,
                             success = true
                         ).toLogLine()
                         captureTokensFromInnerTubeJson(json, config.key)
@@ -335,7 +341,7 @@ object InnerTubeFastClient {
                         elapsedMs = elapsed,
                         hasDirectVideo = formatInfo.first,
                         hasDirectAudio = formatInfo.second,
-                        hasPoToken = hasPo
+                        hasPoToken = clientHasPo
                     ).toLogLine()
                     Timber.d(
                         "InnerTubeFastClient [%s]: Formats lack eligible direct googlevideo URLs (video=%b audio=%b), trying next client...",
@@ -352,7 +358,7 @@ object InnerTubeFastClient {
                     playabilityStatus = null,
                     reason = "exception:${e.javaClass.simpleName}",
                     elapsedMs = elapsed,
-                    hasPoToken = hasPo
+                    hasPoToken = clientHasPo
                 ).toLogLine()
                 Timber.d(e, "InnerTubeFastClient [%s]: Request failed for %s", config.key, videoId)
             }

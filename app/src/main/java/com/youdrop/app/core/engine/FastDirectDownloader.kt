@@ -746,6 +746,36 @@ object FastDirectDownloader {
         }
     }
 
+    /**
+     * Quick read-only 1 KB probe matrix run only after an HTTP 403/410 on a direct stream URL so
+     * diagnostics show immediately whether removing headers, adding `pot=`, or switching to the
+     * `range=` query param unlocks the stream. Never logs raw URLs or tokens.
+     */
+    fun probeRejectedStream(url: String, clientKey: String?): String {
+        val ua = InnerTubeFastClient.profileForStreamUrl(url, clientKey).userAgent
+        val gvsPot = com.youdrop.app.core.webview.WebViewSessionManager.getGvsPoToken()
+        fun check(label: String, targetUrl: String, headers: Map<String, String>): String {
+            return runCatching {
+                val req = Request.Builder().url(targetUrl).apply {
+                    headers.forEach { (k, v) -> addHeader(k, v) }
+                }.build()
+                probeHttpClient.newCall(req).execute().use { res -> "$label=${res.code}" }
+            }.getOrElse { e -> "$label=err:${e.javaClass.simpleName}" }
+        }
+        val results = mutableListOf<String>()
+        results += check("ua+Range", url, mapOf("User-Agent" to ua, "Range" to "bytes=0-1023"))
+        if (!gvsPot.isNullOrBlank()) {
+            val potUrl = com.youdrop.app.core.webview.WebViewSessionManager.appendPotToStreamUrl(url, gvsPot)
+            results += check("ua+pot+Range", potUrl, mapOf("User-Agent" to ua, "Range" to "bytes=0-1023"))
+        }
+        val rangeParamUrl = runCatching {
+            val sep = if (url.contains('?')) '&' else '?'
+            "${url}${sep}range=0-1023"
+        }.getOrDefault(url)
+        results += check("noHdr+rangeQ", rangeParamUrl, emptyMap())
+        return results.joinToString(" ")
+    }
+
     private fun fetchContentLength(url: String, source: DirectStreamSource? = null): Long {
         // 1. Check if 'clen=' parameter is already in the googlevideo.com URL (0ms network cost)
         Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {

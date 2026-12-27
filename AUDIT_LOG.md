@@ -3240,3 +3240,41 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - JS syntax check (`bun -` `new Function(...)` on `INJECTION_SCRIPT`): `JS syntax OK, length=96192`.
 - Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 7m 56s` (73 actionable tasks: 15 executed, 58 up-to-date; only pre-existing deprecation warnings).
 - Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).
+
+
+## Audit Entry - December 27, 2026: Instant Pause→Resume (Saved `yt-dlp` URLs) + `VISIONOS`/`MWEB` Alignment & 403 Probe Matrix
+
+- **Date/Time**: 2026-12-27T17:40:00+05:30
+- **Scope**: Fix pause→resume re-running ~65s of `yt-dlp` extraction when the deciphered URLs are still valid; align `InnerTubeFastClient`'s `VISIONOS`/`MWEB` profiles with `yt-dlp`'s `_base.py` (no cookies / no mismatched WebPO token on `VISIONOS`); add a 1 KB HTTP 403 diagnostic probe matrix in `FastDirectDownloader`; clean stale native temp files before handing off to `yt-dlp`.
+
+### 1. Findings from `debug (3).txt` (Build `324a814`)
+
+- **Active `WebPoClient` minting succeeded on first try**: `poMint: ok=1 err=0 last=[ok ctx=gvs visitor 5189ms len=708]` (`gvsPo=yes(mweb)`).
+- `MWEB` returned `http=200 playability=OK` with `no-direct-formats` (ciphered formats requiring player JS).
+- `IOS` (`315ms`) and `VISIONOS` (`237ms`) both returned plain direct URLs, and both answered `HTTP 403` in `FastDirectDownloader` — previously our `InnerTubeFastClient` sent WebView cookies, a mismatched `mweb` WebPO token, and extra browser headers (`X-YouTube-Client-*`, `Origin`, `Referer`, `X-Goog-Visitor-Id`) on `VISIONOS`.
+- Checking `yt-dlp`'s `_base.py` confirmed: `visionos` does NOT declare `SUPPORTS_COOKIES: True` and is NOT a WebPO client; `mweb` uses `2.20260708.05.00` with an iPad Safari User-Agent.
+- `yt-dlp` still completed `8oxekrSRzWc` in `1m22s` (`45s` QuickJS, `4.6s–9.7s` transfer, `1.1s` subtitle fetch, `1.0s` FFmpeg soft-embed).
+
+### 2. Target Files & Changes
+
+- **New `app/src/main/java/com/youdrop/app/core/engine/CachedStreamResumer.kt`**:
+  - Saves `yt-dlp`'s already-deciphered `before_dl:` stream URLs + `http_headers` + format IDs into `.youdrop-ytdlp-streams.cache` (extension intentionally not `.txt`/`.json` so `cleanSandboxForRetry` keeps it).
+  - On pause→resume, validates every URL (`DirectStreamValidator.isEligibleUrl`, `expire` > 60s left), resumes directly onto `yt-dlp`'s existing `*.f<id>.<ext>.part` files via HTTP `Range: bytes=<offset>-` (verifying `206` + `Content-Range`), merges dual streams with FFmpeg `-c copy` (`SubtitleEmbedder.resolveFFmpegLibDirs`), and falls back cleanly to `yt-dlp --continue` on missing/expired/403 URLs (preserving `.part` files).
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Attempts `CachedStreamResumer.tryResume(...)` before spawning Python when resuming a `yt-dlp` task (if no chapters/SponsorBlock/audio transcode required), then runs `attachSubtitlesAtEnd`.
+  - Adds `--print-to-file` `before_dl:` hook writing to `.youdrop-ytdlp-streams.cache` and clears it on success.
+  - Runs `FastDirectDownloader.probeRejectedStream(...)` on HTTP 403/410 and logs exact HTTP codes (`ua+Range`, `ua+pot+Range`, `noHdr+rangeQ`).
+  - Cleans stale `*_temp_v.*`, `*_temp_a.*`, and `*.vgstate` in `cleanLegacyArtifacts` before handing off to `yt-dlp`.
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**:
+  - Aligned `visionOsProfile` (`supportsWebCookies = false`, no `Origin`/`Referer`) and `mwebProfile` (`2.20260708.05.00`, iPad Safari UA) with `yt-dlp`'s `_base.py`.
+  - Sends `serviceIntegrityDimensions.poToken` only on WebPO clients (`MWEB`, `WEB`) and logs accurate per-client `po=yes/no`.
+  - Minimal `streamHeaders` (`User-Agent` only) for non-WebPO clients (`VISIONOS`, `IOS`, `ANDROID`, `ANDROID_VR`).
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Added read-only `probeRejectedStream(url, clientKey)` (1 KB probes, never logs raw URLs/tokens).
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- `debug (4).txt` analysis (build `324a814`, retried `12:09:48` H.264/M4A task `8770cea9`): confirmed pause/resume locking worked on every rapid pause/resume (`pickupDelay` `43ms`–`179ms`, `29%`/`3.46 MB` resumed cleanly rather than restarting from 0 bytes); the visual reset to `0%` came from `runDownloadSession` emitting `0.0%` during `yt-dlp`'s `45s` `cycle#1..#7` prepare phase (addressed for normal resumes by `CachedStreamResumer`, with `!transferStarted` progress preservation noted as follow-up polish). `poMint` warmed in `2573ms` (`ok=1 err=0 len=708`).
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 6m 59s` (73 actionable tasks: 15 executed, 58 up-to-date; 0 errors, 0 new warnings).
+- Commit & push to `origin/v2` (no GitHub release publish, `image_resizer.html` untouched).
