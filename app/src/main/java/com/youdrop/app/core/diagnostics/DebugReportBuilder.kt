@@ -151,6 +151,7 @@ object DebugReportBuilder {
         val ytdlpSuccessAt = entries.lastOrNull { entry ->
             entry.line.contains("] [ytdlp1] success") || entry.line.contains("] [ytdlp2] success")
         }?.timestampMs
+        val taskMode = extractTaskMode(rawLogLines)
         val totalMs = (task.updatedAt - task.createdAt).coerceAtLeast(0L)
         val cycleCount = entries.count { it.line.contains("cycle#") }
         val gaps = entries.zipWithNext().mapNotNull { (first, second) ->
@@ -164,6 +165,7 @@ object DebugReportBuilder {
             appendLine("-- task ${task.id} --")
             appendLine(
                 "status=${task.status.name} progress=${task.progressPercent.toInt()}% " +
+                    "mode=${taskMode ?: "unknown"} " +
                     "type=${if (task.isAudioOnly) "audio" else "video"} ext=${task.outputExt} " +
                     "target=${task.targetHeight?.let { "${it}p" } ?: "-"} " +
                     "directMuxed=${DownloadDiagnostics.booleanLabel(task.isDirectMuxed)} " +
@@ -275,9 +277,23 @@ object DebugReportBuilder {
             "downloading 1 format",
             "writing video subtitles",
             "destination:",
-            "[merger]"
+            "[merger]",
+            "playercache",
+            "player download",
+            "session end",
+            "re-extraction",
+            "final streams",
+            "outcome="
         )
         return markers.any { line.contains(it, ignoreCase = true) }
+    }
+
+    private val taskModeRegex = Regex("""\bmode=([A-Za-z0-9_-]+)""")
+
+    /** Reads the actual mode recorded when this task started, not the current global setting. */
+    private fun extractTaskMode(rawLogLines: List<String>): String? {
+        val startLine = rawLogLines.firstOrNull { it.contains("] [start]") } ?: return null
+        return taskModeRegex.find(startLine)?.groupValues?.getOrNull(1)
     }
 
     private data class LogEntry(val timestampMs: Long, val line: String)

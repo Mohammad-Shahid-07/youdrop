@@ -1083,7 +1083,10 @@ object DownloadEngineExecutor {
         }
         val sub = outcome.subtitle
         if (sub == null) {
-            val note = if (outcome.rateLimited) " (http 429)" else ""
+            val note = buildString {
+                append(" outcome=${outcome.result}")
+                if (outcome.rateLimited) append(" (http 429)")
+            }
             onDiag(
                 "post-media unavailable ($sourceLabel) after ${System.currentTimeMillis() - fetchStartedAt}ms$note; keeping media without subtitle"
             )
@@ -1192,6 +1195,7 @@ object DownloadEngineExecutor {
         val ytdlpCacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
         prunePreprocessedPlayerCache(ytdlpCacheDir, maxFiles = 2)
         val playerCachePluginDir = ensurePlayerCachePlugin(context, ytdlpCacheDir)
+        val playerCacheBefore = playerCacheSummary(ytdlpCacheDir)
         val request = YoutubeDLRequest(cleanUrl).apply {
             addOption("--no-playlist")
             // Output template & line formatting
@@ -1316,16 +1320,11 @@ object DownloadEngineExecutor {
         var lastDispatchedPercent = -1f
         var lastDispatchTimeMs = 0L
 
-        var streamIndex = 0
-        var completedStreamsBytes = 0L
-        var currentStreamTotalBytes = 0L
-        var lastRawStreamPercent = 0f
-        var transferStarted = false
-        // yt-dlp prints "Downloading 1 format(s): 137+140"; the '+' count tells us whether the
-        // running total still needs an audio reserve.
-        var expectedStreamCount = 1
-        val expectedCombinedTotal = task.totalBytes.takeIf { it > 0L } ?: 0L
-        val expectedAudioBytes = task.audioBytes.takeIf { it > 0L } ?: 0L
+        val progressTracker = YtDlpProgressTracker(
+            isAudioOnly = task.isAudioOnly,
+            expectedCombinedTotalBytes = task.totalBytes.takeIf { it > 0L } ?: 0L,
+            expectedAudioBytes = task.audioBytes.takeIf { it > 0L } ?: 0L
+        )
 
         val sessionStartMs = System.currentTimeMillis()
         var firstOutputLogged = false
@@ -1334,12 +1333,14 @@ object DownloadEngineExecutor {
         var lastUiChangeAtMs = sessionStartMs
         var cycleCount = 0
         var retryCount = 0
+        var extractionCount = 0
+        var reExtractionCount = 0
+        var playerDownloadCount = 0
+        var lastObservedSpeed = ""
+        var lastSpeedBeforeReExtraction = "-"
         var keyLineCount = 0
         var lastKeyLine = ""
         val tailKeyLines = ArrayDeque<String>()
-        // yt-dlp prints subtitle [download] lines before (or around) the media transfer. They must
-        // never be reported as media bytes/progress or as the "first transfer".
-        var subtitleWritePhase = false
 
         fun compactYtLine(raw: String, maxChars: Int = 180): String {
             val compact = raw.replace(Regex("\\s+"), " ").trim()
@@ -1354,6 +1355,8 @@ object DownloadEngineExecutor {
                 }
             }
         }
+
+        logStageDiag("playerCache before $playerCacheBefore")
 
         val existingPartialFiles = runCatching {
             workDir.listFiles()?.filter {
@@ -1382,7 +1385,7 @@ object DownloadEngineExecutor {
                 line.contains("Extracting URL", ignoreCase = true) ||
                 line.contains("Downloading m3u8", ignoreCase = true) ||
                 line.contains("Downloading MPD", ignoreCase = true) ||
-                formatListRegex.containsMatchIn(line) ||
+                YtDlpProgressTracker.isFormatListLine(line) ||
                 line.contains("[info]", ignoreCase = true) ||
                 line.contains("Destination:", ignoreCase = true) ||
                 line.contains("Retrying", ignoreCase = true) ||
@@ -1414,13 +1417,30 @@ object DownloadEngineExecutor {
             val now = System.currentTimeMillis()
             val elapsedSessionMs = (now - sessionStartMs).coerceAtLeast(0L)
             val summarizedLine = compactYtLine(cleanLine)
-            if (cleanLine.contains("Writing video subtitles to:", ignoreCase = true) ||
-                cleanLine.contains("Writing video automatic captions to:", ignoreCase = true)
-            ) {
-                subtitleWritePhase = true
+            var sample = progressTracker.onLine(cleanLine, progress)
+
+            val lineSpeed = extractSpeed(cleanLine)
+            if (cleanLine.contains("Extracting URL", ignoreCase = true)) {
+                extractionCount++
+                if (extractionCount > 1) {
+                    reExtractionCount++
+                    lastSpeedBeforeReExtraction = lastObservedSpeed.ifBlank { "unknown" }
+                    if (reExtractionCount <= 20) {
+                        logStageDiag(
+                            "re-extraction#$reExtractionCount +${elapsedSessionMs}ms " +
+                                "lastSpeed=$lastSpeedBeforeReExtraction downloaded=${sample.unifiedDownloadedBytes}"
+                        )
+                    }
+                }
             }
-            if (cleanLine.contains("[download] Destination:")) {
-                subtitleWritePhase = false
+            if (lineSpeed.isNotBlank()) lastObservedSpeed = lineSpeed
+            if (cleanLine.contains("Downloading player", ignoreCase = true)) {
+                playerDownloadCount++
+                if (playerDownloadCount == 1) {
+                    logStageDiag(
+                        "player download indicator +${elapsedSessionMs}ms: $summarizedLine"
+                    )
+                }
             }
 
             if (cleanLine.isNotBlank()) {
@@ -1436,10 +1456,7 @@ object DownloadEngineExecutor {
                     resumeLineLogged = true
                     logStageDiag("resume line +${elapsedSessionMs}ms: $summarizedLine")
                 }
-                val lineLooksLikeRetry = cleanLine.contains("Retrying", ignoreCase = true) ||
-                    cleanLine.contains("Will retry", ignoreCase = true) ||
-                    cleanLine.contains("Got error", ignoreCase = true)
-                if (lineLooksLikeRetry) {
+                if (sample.isRetryLine) {
                     retryCount++
                     if (retryCount <= 20) {
                         logStageDiag("retry#$retryCount +${elapsedSessionMs}ms: $summarizedLine")
@@ -1457,42 +1474,20 @@ object DownloadEngineExecutor {
                 }
             }
 
-            var stageText = extractSpeed(cleanLine)
-
-            formatListRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.let { formats ->
-                expectedStreamCount = formats.count { it == '+' } + 1
-            }
-
-            if (cleanLine.contains("[download] Destination:")) {
-                if (streamIndex > 0 && currentStreamTotalBytes > 0L) {
-                    completedStreamsBytes += currentStreamTotalBytes
-                    currentStreamTotalBytes = 0L
-                    lastRawStreamPercent = 0f
-                }
-                streamIndex++
-            }
-
-            val subtitleDownloadLine = subtitleWritePhase && cleanLine.contains("[download]")
-            val hasDownloadActivity = !subtitleWritePhase &&
+            var stageText = lineSpeed
+            val subtitleDownloadLine = sample.subtitlePhase && cleanLine.contains("[download]")
+            val hasDownloadActivity = !sample.subtitlePhase &&
                 cleanLine.contains("[download]") && (cleanLine.contains("%") || cleanLine.contains("/s"))
-            val linePercent = if (subtitleWritePhase) {
-                -1f
-            } else {
-                percentRegex.find(cleanLine)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -1f
-            }
-            val isRetryLine = cleanLine.contains("Retrying", ignoreCase = true) ||
-                cleanLine.contains("Will retry", ignoreCase = true) ||
-                cleanLine.contains("Got error", ignoreCase = true)
             if (hasDownloadActivity) {
                 if (stageText.isBlank()) {
                     stageText = when {
-                        linePercent > 0f || transferStarted -> "Downloading..."
+                        sample.linePercent > 0f || sample.transferStarted -> "Downloading..."
                         else -> "Starting transfer..."
                     }
                 }
             } else if (subtitleDownloadLine) {
                 stageText = "Preparing subtitles..."
-            } else if (isRetryLine) {
+            } else if (sample.isRetryLine) {
                 stageText = "Retrying..."
             } else if (cleanLine.contains("Downloading webpage") ||
                 cleanLine.contains("Downloading android player API JSON") ||
@@ -1514,65 +1509,21 @@ object DownloadEngineExecutor {
                 stageText = "Merging audio and video..."
             }
 
-            val hookProgress = if (subtitleWritePhase) 0f else progress
-            val rawP = if (hookProgress > 0f) hookProgress else linePercent
-            if (rawP > 0f) transferStarted = true
-
-            val totalMatch = totalBytesRegex.find(cleanLine)
-            val parsedLineTotal = if (totalMatch != null) {
-                parseSizeToBytes(totalMatch.groupValues[1], totalMatch.groupValues[2])
-            } else 0L
-
-            if (rawP in 0.1f..40f && lastRawStreamPercent >= 90f && currentStreamTotalBytes > 0L) {
-                completedStreamsBytes += currentStreamTotalBytes
-                currentStreamTotalBytes = 0L
-                streamIndex = streamIndex.coerceAtLeast(1) + 1
-            } else if (parsedLineTotal > 0L && currentStreamTotalBytes > 0L && parsedLineTotal < (currentStreamTotalBytes * 4L) / 10L && completedStreamsBytes == 0L) {
-                completedStreamsBytes += currentStreamTotalBytes
-                currentStreamTotalBytes = parsedLineTotal
-                streamIndex = streamIndex.coerceAtLeast(1) + 1
+            if (currentStatus == TaskStatus.MERGING) {
+                sample = progressTracker.completeForMerge()
             }
 
-            if (rawP > 0f) lastRawStreamPercent = rawP
-            if (parsedLineTotal > 0L) currentStreamTotalBytes = parsedLineTotal
-
-            val unifiedTotalBytes = when {
-                task.isAudioOnly -> {
-                    currentStreamTotalBytes.takeIf { it > 0L } ?: expectedCombinedTotal
-                }
-                completedStreamsBytes > 0L && currentStreamTotalBytes > 0L -> {
-                    // Both streams are now known exactly; never let the pre-flight estimate win.
-                    completedStreamsBytes + currentStreamTotalBytes
-                }
-                currentStreamTotalBytes > 0L -> {
-                    // One stream is known. Only reserve audio when a second stream is expected;
-                    // a progressive format already carries its own audio.
-                    val audioReserve = when {
-                        expectedStreamCount <= 1 -> 0L
-                        expectedAudioBytes > 0L -> expectedAudioBytes
-                        else -> (currentStreamTotalBytes * 9L) / 100L
-                    }
-                    currentStreamTotalBytes + audioReserve
-                }
-                else -> expectedCombinedTotal
-            }
-
-            val currentStreamDownloaded = if (rawP > 0f && currentStreamTotalBytes > 0L) {
-                (currentStreamTotalBytes * (rawP / 100f)).toLong()
-            } else 0L
-
+            val unifiedTotalBytes = sample.unifiedTotalBytes
             val unifiedDownloadedBytes = if (currentStatus == TaskStatus.MERGING && unifiedTotalBytes > 0L) {
                 unifiedTotalBytes
             } else {
-                (completedStreamsBytes + currentStreamDownloaded).let {
-                    if (unifiedTotalBytes > 0L) it.coerceAtMost(unifiedTotalBytes) else it
-                }
+                sample.unifiedDownloadedBytes
             }
 
             val unifiedProgress = when {
                 currentStatus == TaskStatus.MERGING -> 98f
                 unifiedTotalBytes > 0L -> ((unifiedDownloadedBytes.toFloat() / unifiedTotalBytes.toFloat()) * 95f).coerceIn(0f, 95f)
-                rawP > 0f -> rawP.coerceIn(0f, 95f)
+                sample.rawPercent > 0f -> sample.rawPercent.coerceIn(0f, 95f)
                 else -> 0f
             }
 
@@ -1580,7 +1531,7 @@ object DownloadEngineExecutor {
                 currentStatus == TaskStatus.MERGING -> "Merging audio and video..."
                 stageText.isNotBlank() -> stageText
                 unifiedProgress >= 100f -> "Finishing..."
-                unifiedProgress > 0f || transferStarted -> "Downloading..."
+                unifiedProgress > 0f || sample.transferStarted -> "Downloading..."
                 else -> "Connecting..."
             }
 
@@ -1610,7 +1561,7 @@ object DownloadEngineExecutor {
                 lastUiCategory = uiCategory
                 lastUiChangeAtMs = now
             }
-            if (!firstTransferLogged && (rawP > 0f || unifiedDownloadedBytes > 0L)) {
+            if (!firstTransferLogged && (sample.rawPercent > 0f || unifiedDownloadedBytes > 0L || sample.transferStarted)) {
                 firstTransferLogged = true
                 logStageDiag(
                     "first transfer +${elapsedSessionMs}ms progress=${String.format(java.util.Locale.US, "%.1f", unifiedProgress)}% " +
@@ -1625,7 +1576,7 @@ object DownloadEngineExecutor {
 
             // Preserve saved resume progress while yt-dlp is still connecting/preparing so the UI
             // never flashes back to 0% before actual resumed bytes start flowing.
-            val preserveSavedProgress = !transferStarted &&
+            val preserveSavedProgress = !sample.transferStarted &&
                 currentStatus != TaskStatus.MERGING &&
                 task.progressPercent > 0f
             val reportedDownloadedBytes = if (preserveSavedProgress && task.downloadedBytes > unifiedDownloadedBytes) {
@@ -1649,8 +1600,8 @@ object DownloadEngineExecutor {
                     status = currentStatus,
                     downloadedBytes = reportedDownloadedBytes,
                     totalBytes = reportedTotalBytes,
-                    videoBytes = if (streamIndex <= 1) reportedDownloadedBytes else completedStreamsBytes,
-                    audioBytes = if (streamIndex > 1) currentStreamDownloaded else 0L,
+                    videoBytes = if (preserveSavedProgress && sample.videoBytes == 0L) task.videoBytes else sample.videoBytes,
+                    audioBytes = if (preserveSavedProgress && sample.audioBytes == 0L) task.audioBytes else sample.audioBytes,
                     activeConnections = concurrency,
                     segmentProgressCsv = ""
                 )
@@ -1678,7 +1629,21 @@ object DownloadEngineExecutor {
             }
             throw e
         } finally {
-            logStageDiag("playerCache ${playerCacheSummary(ytdlpCacheDir)}")
+            val sessionSnapshot = progressTracker.snapshot()
+            logStageDiag("playerCache after ${playerCacheSummary(ytdlpCacheDir)}")
+            logStageDiag(
+                "session end elapsed=${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms " +
+                    "extractions=$extractionCount reExtractions=$reExtractionCount " +
+                    "destinationLines=${sessionSnapshot.destinationLines} " +
+                    "uniqueDestinations=${sessionSnapshot.uniqueDestinations} " +
+                    "expectedStreams=${sessionSnapshot.expectedStreamCount} " +
+                    "transportRetries=$retryCount " +
+                    "lastSpeedBeforeReExtraction=$lastSpeedBeforeReExtraction " +
+                    "playerDownloads=$playerDownloadCount " +
+                    "downloadingPlayer=${if (playerDownloadCount > 0) "yes" else "no"} " +
+                    "downloaded=${sessionSnapshot.unifiedDownloadedBytes} total=${sessionSnapshot.unifiedTotalBytes} " +
+                    "video=${sessionSnapshot.videoBytes} audio=${sessionSnapshot.audioBytes}"
+            )
         }
 
         if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
@@ -1700,6 +1665,17 @@ object DownloadEngineExecutor {
             ?: throw IllegalStateException("Download finished but no output media file was found in ${workDir.absolutePath}")
 
         CachedStreamResumer.clearCache(workDir)
+        val finalSample = progressTracker.finalize(finalFile.length())
+        logStageDiag(
+            "final streams actual=${finalFile.length()} video=${finalSample.videoBytes} " +
+                "audio=${finalSample.audioBytes} expectedStreams=${finalSample.expectedStreamCount} " +
+                "destinationLines=${finalSample.destinationLines} " +
+                "uniqueDestinations=${finalSample.uniqueDestinations}"
+        )
+        runCatching {
+            AppDatabase.getInstance(context).downloadDao()
+                .updateStreamBytes(task.id, finalSample.videoBytes, finalSample.audioBytes)
+        }
         Timber.i("Download task %s produced media file: %s (%d bytes)", task.id, finalFile.name, finalFile.length())
         return finalFile
     }
@@ -2003,22 +1979,7 @@ object DownloadEngineExecutor {
         return false
     }
 
-    private val percentRegex = Regex("""(\d+(?:\.\d+)?)%""")
     private val speedRegex = Regex("at\\s+([\\d.]+[KMGT]?i?B/s)")
-    private val totalBytesRegex = Regex("""of\s+~?\s*([\d.]+)\s*([KMGT]?i?B)""", RegexOption.IGNORE_CASE)
-    private val formatListRegex = Regex("""Downloading\s+\d+\s+format\(s\):\s*([0-9A-Za-z._-]+(?:\+[0-9A-Za-z._-]+)*)""")
-
-    private fun parseSizeToBytes(valueStr: String, unitStr: String): Long {
-        val num = valueStr.toDoubleOrNull() ?: return 0L
-        val unit = unitStr.uppercase()
-        val multiplier = when {
-            unit.startsWith("G") -> 1024L * 1024L * 1024L
-            unit.startsWith("M") -> 1024L * 1024L
-            unit.startsWith("K") -> 1024L
-            else -> 1L
-        }
-        return (num * multiplier).toLong()
-    }
 
     private fun extractSpeed(line: String): String {
         val match = speedRegex.find(line)
@@ -2119,6 +2080,7 @@ object DownloadEngineExecutor {
                 .orEmpty()
         }.getOrDefault(emptyList())
         val bytes = files.sumOf { it.length() }
-        return "plugin=$status files=${files.size} bytes=$bytes"
+        val state = if (files.isNotEmpty()) "warm" else "cold"
+        return "plugin=$status files=${files.size} bytes=$bytes state=$state"
     }
 }

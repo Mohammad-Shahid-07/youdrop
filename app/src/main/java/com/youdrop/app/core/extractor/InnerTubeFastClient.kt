@@ -372,6 +372,19 @@ object InnerTubeFastClient {
         )
     }
 
+    data class CaptionTracksOutcome(
+        val tracks: List<SubtitleTrackOption>,
+        val outcome: String,
+        val attempts: Int,
+        val okResponses: Int,
+        val emptyResponses: Int,
+        val failedResponses: Int,
+        val rateLimited: Int,
+        val timeouts: Int,
+        val httpErrors: Int,
+        val elapsedMs: Long
+    )
+
     /**
      * Re-mints caption track metadata for [videoId] when the stored timedtext URL has expired or
      * the original resolution was built from a response without captions.
@@ -383,7 +396,16 @@ object InnerTubeFastClient {
     suspend fun fetchCaptionTracks(
         videoId: String,
         maxTotalMs: Long = 8_000L
-    ): List<SubtitleTrackOption> = withContext(Dispatchers.IO) {
+    ): List<SubtitleTrackOption> = fetchCaptionTracksDetailed(videoId, maxTotalMs).tracks
+
+    /**
+     * Same caption re-mint request as [fetchCaptionTracks], but reports whether an empty result
+     * was confirmed by a playable response or caused by a transport failure/timeout/HTTP 429.
+     */
+    suspend fun fetchCaptionTracksDetailed(
+        videoId: String,
+        maxTotalMs: Long = 8_000L
+    ): CaptionTracksOutcome = withContext(Dispatchers.IO) {
         val poToken = WebViewSessionManager.getPlayerPoTokenFor(videoId)
             ?: WebViewSessionManager.currentPoToken
         val visitorData = WebViewSessionManager.currentVisitorData
@@ -394,11 +416,48 @@ object InnerTubeFastClient {
         }
         val profiles = listOf(webProfile, mwebProfile, visionOsProfile, iosProfile, androidProfile)
         val startedAt = System.currentTimeMillis()
+        var attempts = 0
+        var okResponses = 0
+        var emptyResponses = 0
+        var failedResponses = 0
+        var rateLimited = 0
+        var timeouts = 0
+        var httpErrors = 0
+        var budgetExhausted = false
+
+        fun buildOutcome(
+            tracks: List<SubtitleTrackOption>,
+            explicitOutcome: String? = null
+        ): CaptionTracksOutcome {
+            val outcome = explicitOutcome ?: when {
+                emptyResponses > 0 -> "confirmed-empty"
+                rateLimited > 0 -> "rate-limited"
+                timeouts > 0 -> "timeout"
+                failedResponses > 0 -> "failed"
+                budgetExhausted -> "budget-exhausted"
+                else -> "failed"
+            }
+            return CaptionTracksOutcome(
+                tracks = tracks,
+                outcome = outcome,
+                attempts = attempts,
+                okResponses = okResponses,
+                emptyResponses = emptyResponses,
+                failedResponses = failedResponses,
+                rateLimited = rateLimited,
+                timeouts = timeouts,
+                httpErrors = httpErrors,
+                elapsedMs = System.currentTimeMillis() - startedAt
+            )
+        }
+
         for (config in profiles) {
             if (System.currentTimeMillis() - startedAt >= maxTotalMs) {
+                budgetExhausted = true
                 Timber.d("InnerTubeFastClient: caption re-mint budget (%dms) exhausted for %s", maxTotalMs, videoId)
                 break
             }
+            attempts++
             val attemptStart = System.currentTimeMillis()
             try {
                 val payload = buildRequestPayload(videoId, config, poToken, visitorData)
@@ -421,6 +480,8 @@ object InnerTubeFastClient {
                 var tracks: List<SubtitleTrackOption> = emptyList()
                 fastHttpClient.newCall(requestBuilder.build()).execute().use { response ->
                     if (!response.isSuccessful) {
+                        failedResponses++
+                        if (response.code == 429) rateLimited++ else httpErrors++
                         Timber.d(
                             "InnerTubeFastClient [%s]: caption re-mint HTTP %d in %d ms",
                             config.key,
@@ -430,10 +491,14 @@ object InnerTubeFastClient {
                         return@use
                     }
                     val bodyStr = response.body?.string().orEmpty()
-                    if (bodyStr.isBlank()) return@use
+                    if (bodyStr.isBlank()) {
+                        failedResponses++
+                        return@use
+                    }
                     val json = JSONObject(bodyStr)
                     val status = json.optJSONObject("playabilityStatus")?.optString("status")
                     if (status != "OK") {
+                        failedResponses++
                         Timber.d(
                             "InnerTubeFastClient [%s]: caption re-mint playability=%s",
                             config.key,
@@ -441,6 +506,7 @@ object InnerTubeFastClient {
                         )
                         return@use
                     }
+                    okResponses++
                     tracks = SubtitleTracks.parseFromPlayerJson(json)
                     if (tracks.isNotEmpty()) {
                         captureTokensFromInnerTubeJson(json, config.key)
@@ -451,14 +517,31 @@ object InnerTubeFastClient {
                             videoId,
                             System.currentTimeMillis() - attemptStart
                         )
+                    } else {
+                        emptyResponses++
                     }
                 }
-                if (tracks.isNotEmpty()) return@withContext tracks
+                if (tracks.isNotEmpty()) {
+                    return@withContext buildOutcome(tracks, "tracks")
+                }
             } catch (e: Exception) {
+                failedResponses++
+                if (isTimeoutFailure(e)) timeouts++
                 Timber.d(e, "InnerTubeFastClient [%s]: caption re-mint failed for %s", config.key, videoId)
             }
         }
-        emptyList()
+        buildOutcome(emptyList())
+    }
+
+    private fun isTimeoutFailure(error: Throwable): Boolean {
+        if (error is java.net.SocketTimeoutException || error is java.io.InterruptedIOException) {
+            return true
+        }
+        val name = error.javaClass.simpleName
+        val message = error.message.orEmpty()
+        return name.contains("Timeout", ignoreCase = true) ||
+            message.contains("timeout", ignoreCase = true) ||
+            message.contains("timed out", ignoreCase = true)
     }
 
     private fun analyzeDirectFormats(root: JSONObject): Pair<Boolean, Boolean> {

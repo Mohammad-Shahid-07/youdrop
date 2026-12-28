@@ -143,4 +143,7 @@ dependencies {
 
     // Diagnostics & Logging
     implementation(libs.timber)
+
+    // JVM Unit Tests
+    testImplementation(libs.junit)
 }

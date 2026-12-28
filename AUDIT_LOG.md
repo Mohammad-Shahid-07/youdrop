@@ -3454,3 +3454,64 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Gradle `.\gradlew.bat :app:assembleDebug --console=plain`: `BUILD SUCCESSFUL in 11m` (39 actionable tasks: 4 executed, 35 up-to-date; debug APK packaged successfully).
 - `git diff --check`: no whitespace errors (Git emitted only LF/CRLF normalization warnings).
 - Device-level pause-during-subtitle live verification remains pending (no Android device attached in this session).
+
+## Audit Entry - December 28, 2026: P0 yt-dlp Stream Byte Accounting Refactor & P1 Lightweight Diagnostics
+
+### 1. Root Cause Analysis
+
+- Report 1 (Ep 3027) showed repeated `[download] Destination:` lines for the same `.f395.mp4` file (resume/re-extraction). The old `streamIndex++` logic treated every Destination line as a new stream, so `completedStreamsBytes` accumulated phantom video totals and later progress was misattributed to audio; persisted `videoBytes=86811602 audio=8105492` vs actual media `21101118`.
+- Reports 2/3 (Ep 3025, Ep 3023) showed silent re-extractions (no explicit retry line) with `Resuming download at byte` printed **before** the following `Destination:` line, percent-drop heuristics firing on the same file, and reported stream totals exceeding the real merged/exported size.
+- The old percent-drop (`90% -> 0.1..40%`) and 40% total-drop heuristics created fake stream transitions on resume/retry; the old parser also had no handler for `Resuming download at byte`, and subtitle `[download]` lines shared state with media lines.
+- Diagnostics gaps: pickup config did not log `maxConcurrency`/effective mode/`-N`; player cache only logged after, not before, and lacked cold/warm state or `Downloading player` indicator; session-end counters were missing; per-task report showed only the current global `engine=` setting; subtitle probes did not distinguish confirmed-empty from timeout/429/transport failure.
+
+### 2. Architecture & State Flow
+
+- **Pure JVM tracker (`YtDlpProgressTracker`)**: parses yt-dlp output lines into an immutable `Sample` (percent, totals, per-stream bytes, stream/destination counts, subtitle phase, retry flag). Keys totals and downloaded bytes by normalized destination path (`.part` stripped, backslashes normalized, quotes removed), preserving insertion order for video/audio attribution.
+- Repeated `Destination:` lines for an existing path are idempotent: they update the active path, never create a phantom bucket, and never mark that same stream complete. Moving to a genuinely new path marks the previous stream complete.
+- `Resuming download at byte N` is stashed as pending resume bytes and applied to the next media Destination/progress line (no implicit phantom stream before Destination). Progress lines overwrite that path's downloaded estimate instead of splitting streams; percent-drop heuristics removed.
+- `Downloading N format(s): ...` sets `expectedStreamCount = '+' count + 1`; extra unique destinations beyond the expected count are ignored; format list changes trim excess destinations. Subtitle phase/paths (`[info] Downloading subtitles`, `Writing video subtitles`, `.vtt/.srt/...` destinations) are excluded from media accounting and counters.
+- Final persistence: `finalize(actualFileBytes)` clamps `videoBytes`/`audioBytes` so their sum never exceeds the real exported media size; executor logs `final streams` and persists via `DownloadDao.updateStreamBytes`; `markCompleted` SQL also clamps on completion using `realSizeBytes`.
+- **P1 diagnostics**: worker loop/pickup log `maxConcurrency`, effective `mode`, `fragmentN`; executor logs `playerCache before/after ... state=cold|warm`, first `Downloading player` indicator, per re-extraction last speed, and `session end` counters; `DebugReportBuilder` parses actual task mode from the task's `[start]` log and prioritizes new markers in task logs; `InnerTubeFastClient.fetchCaptionTracksDetailed` + `SubtitleFetcher` classify unavailable outcomes as `confirmed-empty`, `429`, `timeout`, or `failed` with counters while leaving fetch/skip behavior unchanged.
+
+### 3. Code / Schema Specification
+
+- **`app/src/main/java/com/youdrop/app/core/engine/YtDlpProgressTracker.kt`** (new): destination-keyed tracker, resume-byte stashing, format-list expected stream count, subtitle filtering, merge completion, `finalize`, `clampStreamBytes`, `parseSizeToBytes`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: replaced inline stream-index/percent-drop accounting with `YtDlpProgressTracker`; persists clamped stream bytes on completion; added player cache before/after + state, player download indicator, re-extraction, and session-end diagnostics; preserved `--throttled-rate 100K`, `-N` concurrency mapping, `--continue`, retry/timeouts, PO-token flow, and `ytdlp_cache` location.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`**: added `updateStreamBytes(id, videoBytes, audioBytes)` and clamped `videoBytes`/`audioBytes` in `markCompleted`.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**: pickup/loop structured config logging (`maxConcurrency`, `mode`, `fragmentN`); no concurrency default or subtitle behavior change.
+- **`app/src/main/java/com/youdrop/app/core/diagnostics/DebugReportBuilder.kt`**: per-task `mode=` from `[start]` line; added priority markers for player cache, player download, session end, re-extraction, final streams, and `outcome=`.
+- **`app/src/main/java/com/youdrop/app/core/engine/SubtitleFetcher.kt`** / **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**: `fetchCaptionTracksDetailed` returns `CaptionTracksOutcome` counters/outcome; subtitle probe/download/remint diagnostics emit `outcome=...`; `FetchOutcome.result` surfaces confirmed-empty vs 429/timeout/failed. `fetchCaptionTracks` behavior unchanged.
+- **`app/build.gradle.kts` / `gradle/libs.versions.toml`**: added JUnit 4.13.2 `testImplementation` for JVM unit tests.
+- **`app/src/test/java/com/youdrop/app/core/engine/YtDlpProgressTrackerTest.kt`** (new): 11 unit tests covering single progressive stream, `395+249` two-stream transition, pre-Destination resume lines, repeated Destination on resume/re-extract, percent drop on repeated Destination, explicit timeout/broken-pipe retries, silent re-extractions with final-size clamp, audio-only, ignored subtitle `[download]` lines, expected-stream-count extra destinations, quoted `.part` path normalization, and `clampStreamBytes`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 4. Edge Cases & Anti-Bot / OS Defenses Covered
+
+- Repeated Destination lines for same file never create phantom streams or mark the active stream complete prematurely; switching paths still completes the previous stream.
+- Resume line before Destination with unknown total is folded into the real destination after Destination; percent progress overwrites estimate; resumed bytes never exceed that stream's total.
+- Extra destinations beyond announced format count are ignored; subtitle downloads/progress never affect `videoBytes`/`audioBytes`.
+- Persisted completion values are clamped both by `updateStreamBytes` (final real size) and `markCompleted` SQL, so `videoBytes + audioBytes <= exported media size` across progress and completion rows.
+- Subtitle outcome classification is diagnostic-only; subtitle fetch/skip, retry/timeout, PO-token, caching, and release policy remain unchanged.
+- `v0.01`, `v0.01-ytdlp-fix`, and untracked `image_resizer.html` untouched; no commit/push/publish performed.
+
+### 5. Supervisor Review Checklist
+
+- [ ] `YtDlpProgressTracker` keys bytes by normalized destination path; repeated same-path Destination is idempotent.
+- [ ] Percent-drop stream-splitting heuristics removed; `expectedStreamCount` respected.
+- [ ] `Resuming download at byte` before Destination never creates a phantom stream or overwrites the prior stream.
+- [ ] Subtitle `[download]` lines and paths are ignored for media stream accounting.
+- [ ] `videoBytes + audioBytes` never exceeds actual media size in tracker output, `updateStreamBytes`, and `markCompleted`.
+- [ ] Unit tests cover all P0 scenarios and run via `:app:testDebugUnitTest`.
+- [ ] P1 logs: pickup config (`maxConcurrency`, `mode`, `fragmentN`), player cache before/after + `state=cold|warm` + `Downloading player` indicator, session-end counters + last speed before re-extraction, per-task actual mode, subtitle outcome classification.
+- [ ] Existing flags/behavior unchanged: `--throttled-rate 100K`, default concurrency, `ytdlp_cache`, subtitle handling, PO-token flow, no universal APK upload to arm64 URL.
+- [ ] `image_resizer.html` untouched; changes left uncommitted.
+
+### 6. Verification
+
+- Gradle `.\gradlew.bat :app:testDebugUnitTest --console=plain`: `BUILD SUCCESSFUL in 12m 38s`; JUnit report: `YtDlpProgressTrackerTest` 11 tests, 0 failures, 0 errors, 0 skipped.
+- Gradle `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain`: `BUILD SUCCESSFUL in 2m 36s`; debug APK packaged (`app/build/outputs/apk/debug/app-arm64-v8a-debug.apk` and other ABIs).
+- Gradle `.\gradlew.bat :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 12m 52s` (54 actionable tasks: 50 executed, 4 from cache; only pre-existing deprecation warnings).
+- Built `app-arm64-v8a-release.apk`: `65,097,457` bytes, SHA-256 `10d5de31ea783d578b7a376476871ef415bf5ba5daa2d7e7a80d0d06bf5e614a`; verified with `aapt` (`com.youdrop.app`, versionName `0.01`, versionCode `1`, minSdk `28`, targetSdk `35`, native-code `arm64-v8a`) and `apksigner` (V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`).
+- `git diff --check`: no whitespace errors (Git emitted only LF/CRLF normalization warnings).
+- Commit & push only the P0/P1 tracked files + new tracker/tests to `origin/v2` (`image_resizer.html` left untouched); upload rebuilt `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`), leaving `v0.01` (Latest) and `v0.01-ytdlp-fix` untouched.
+- Device-level live verification of P1 logs remains pending (no Android device attached in this session).

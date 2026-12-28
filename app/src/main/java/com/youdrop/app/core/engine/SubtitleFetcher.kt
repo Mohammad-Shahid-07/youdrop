@@ -69,7 +69,8 @@ object SubtitleFetcher {
     /** Result of a prefetch attempt; [rateLimited] is true when timedtext answered HTTP 429. */
     data class FetchOutcome(
         val subtitle: FetchedSubtitle? = null,
-        val rateLimited: Boolean = false
+        val rateLimited: Boolean = false,
+        val result: String = "failed"
     )
 
     private data class HttpOutcome(
@@ -85,6 +86,17 @@ object SubtitleFetcher {
         return text.contains("429") || text.contains("too many requests") || text.contains("rate limit")
     }
 
+    private fun isTimeoutFailure(error: Throwable): Boolean {
+        if (error is java.net.SocketTimeoutException || error is java.io.InterruptedIOException) {
+            return true
+        }
+        val name = error.javaClass.simpleName
+        val message = error.message.orEmpty()
+        return name.contains("Timeout", ignoreCase = true) ||
+            message.contains("timeout", ignoreCase = true) ||
+            message.contains("timed out", ignoreCase = true)
+    }
+
     /**
      * @return the validated VTT file in [workDir] (or null when no usable English caption track
      * could be fetched) plus whether timedtext rate-limited us. Diagnostics are emitted through
@@ -97,6 +109,14 @@ object SubtitleFetcher {
         log: suspend (String) -> Unit = {}
     ): FetchOutcome = withContext(Dispatchers.IO) {
         var rateLimited = false
+        var probeOk = false
+        var probeFailed = false
+        var probeTimeout = false
+        var probeRateLimited = false
+        var timedtextFailed = false
+        var timedtextTimeout = false
+        var timedtextRateLimited = false
+        var remintOutcome = "not-attempted"
         val deadlineMs = System.currentTimeMillis() + PREFETCH_BUDGET_MS
         fun remainingMs(): Long = deadlineMs - System.currentTimeMillis()
         suspend fun emit(message: String) {
@@ -143,13 +163,40 @@ object SubtitleFetcher {
                 val probe = try {
                     probe(url, videoId)
                 } catch (e: Exception) {
-                    await@ emit("$attemptLabel probe exception=${e.javaClass.simpleName}")
-                    HttpOutcome(false, 0, 0, "exception")
+                    val kind = when {
+                        isRateLimitText(e.message) -> "429"
+                        isTimeoutFailure(e) -> "timeout"
+                        else -> "failed"
+                    }
+                    if (kind == "429") rateLimited = true
+                    await@ emit("$attemptLabel probe exception=${e.javaClass.simpleName} outcome=$kind")
+                    HttpOutcome(false, if (kind == "429") 429 else 0, 0, kind)
                 }
-                if (probe.code == 429) rateLimited = true
+                val probeClassification = when {
+                    probe.ok -> "ok"
+                    probe.code == 429 -> "429"
+                    probe.note.contains("timeout", ignoreCase = true) -> "timeout"
+                    else -> "failed"
+                }
+                when (probeClassification) {
+                    "ok" -> probeOk = true
+                    "429" -> {
+                        rateLimited = true
+                        probeRateLimited = true
+                        timedtextRateLimited = true
+                    }
+                    "timeout" -> {
+                        probeTimeout = true
+                        timedtextTimeout = true
+                    }
+                    else -> {
+                        probeFailed = true
+                        timedtextFailed = true
+                    }
+                }
                 await@ emit(
                     "$attemptLabel probe http=${probe.code} bytes=${probe.bytes} " +
-                        "vtt=${if (probe.ok) "yes" else "no"} note=${probe.note}"
+                        "vtt=${if (probe.ok) "yes" else "no"} outcome=$probeClassification note=${probe.note}"
                 )
                 if (!probe.ok) return null
 
@@ -172,13 +219,33 @@ object SubtitleFetcher {
                 val download = try {
                     download(url, videoId, outputFile)
                 } catch (e: Exception) {
-                    await@ emit("$attemptLabel download exception=${e.javaClass.simpleName}")
-                    HttpOutcome(false, 0, 0, "exception")
+                    val kind = when {
+                        isRateLimitText(e.message) -> "429"
+                        isTimeoutFailure(e) -> "timeout"
+                        else -> "failed"
+                    }
+                    if (kind == "429") rateLimited = true
+                    await@ emit("$attemptLabel download exception=${e.javaClass.simpleName} outcome=$kind")
+                    HttpOutcome(false, if (kind == "429") 429 else 0, 0, kind)
                 }
-                if (download.code == 429) rateLimited = true
+                val downloadClassification = when {
+                    download.ok -> "ok"
+                    download.code == 429 -> "429"
+                    download.note.contains("timeout", ignoreCase = true) -> "timeout"
+                    else -> "failed"
+                }
+                when (downloadClassification) {
+                    "429" -> {
+                        rateLimited = true
+                        timedtextRateLimited = true
+                    }
+                    "timeout" -> timedtextTimeout = true
+                    "ok" -> Unit
+                    else -> timedtextFailed = true
+                }
                 await@ emit(
                     "$attemptLabel download http=${download.code} bytes=${download.bytes} " +
-                        "vtt=${if (download.ok) "yes" else "no"} note=${download.note}"
+                        "vtt=${if (download.ok) "yes" else "no"} outcome=$downloadClassification note=${download.note}"
                 )
                 if (!download.ok) return null
                 await@ emit("$attemptLabel success file=${outputFile.name} lang=${lang ?: "-"} auto=${if (auto) "yes" else "no"}")
@@ -187,56 +254,99 @@ object SubtitleFetcher {
 
             if (candidateUrl != null) {
                 tryCandidate(candidateUrl, candidateLang, candidateAuto, "stored")?.let {
-                    return@withContext FetchOutcome(subtitle = it)
+                    return@withContext FetchOutcome(subtitle = it, result = "ok")
                 }
                 await@ emit("stored track failed; attempting InnerTube caption re-mint")
             }
 
             if (videoId != null) {
                 if (remainingMs() <= 500L) {
+                    remintOutcome = "budget-exhausted"
                     await@ emit("remint skipped: prefetch budget exhausted")
                 } else {
-                    val tracks: List<SubtitleTrackOption> = try {
-                        InnerTubeFastClient.fetchCaptionTracks(
+                    val remint = try {
+                        InnerTubeFastClient.fetchCaptionTracksDetailed(
                             videoId,
                             maxTotalMs = remainingMs().coerceIn(500L, REMINT_BUDGET_MS)
                         )
                     } catch (e: Exception) {
-                        if (isRateLimitText(e.message)) rateLimited = true
-                        await@ emit("remint exception=${e.javaClass.simpleName}")
-                        emptyList()
-                    }
-                    val picked = SubtitleTracks.pickEnglish(tracks, allowAuto)
-                    await@ emit(
-                        "remint tracks=${tracks.size} manual=${tracks.count { !it.isAutoGenerated }} " +
-                            "auto=${tracks.count { it.isAutoGenerated }} picked=${SubtitleTracks.describe(picked)}"
-                    )
-                    val remintedUrl = picked?.let { SubtitleTracks.normalizeVttUrl(it.baseUrl) }
-                    if (picked != null && remintedUrl != null) {
-                        tryCandidate(remintedUrl, picked.languageCode, picked.isAutoGenerated, "reminted")?.let {
-                            return@withContext FetchOutcome(subtitle = it)
+                        val kind = when {
+                            isRateLimitText(e.message) -> {
+                                rateLimited = true
+                                "rate-limited"
+                            }
+                            isTimeoutFailure(e) -> "timeout"
+                            else -> "failed"
                         }
-                    } else if (picked != null) {
-                        await@ emit("reminted url rejected by normalization")
+                        remintOutcome = kind
+                        await@ emit("remint exception=${e.javaClass.simpleName} outcome=$kind")
+                        null
+                    }
+                    if (remint != null) {
+                        remintOutcome = remint.outcome
+                        if (remint.rateLimited > 0) rateLimited = true
+                        val tracks: List<SubtitleTrackOption> = remint.tracks
+                        val picked = SubtitleTracks.pickEnglish(tracks, allowAuto)
+                        await@ emit(
+                            "remint outcome=${remint.outcome} tracks=${tracks.size} " +
+                                "manual=${tracks.count { !it.isAutoGenerated }} " +
+                                "auto=${tracks.count { it.isAutoGenerated }} " +
+                                "picked=${SubtitleTracks.describe(picked)} " +
+                                "attempts=${remint.attempts} ok=${remint.okResponses} " +
+                                "empty=${remint.emptyResponses} failed=${remint.failedResponses} " +
+                                "http429=${remint.rateLimited} timeouts=${remint.timeouts} " +
+                                "elapsed=${remint.elapsedMs}ms"
+                        )
+                        val remintedUrl = picked?.let { SubtitleTracks.normalizeVttUrl(it.baseUrl) }
+                        if (picked != null && remintedUrl != null) {
+                            tryCandidate(remintedUrl, picked.languageCode, picked.isAutoGenerated, "reminted")?.let {
+                                return@withContext FetchOutcome(subtitle = it, result = "ok")
+                            }
+                        } else if (picked != null) {
+                            await@ emit("reminted url rejected by normalization")
+                        }
                     }
                 }
             } else {
+                remintOutcome = "skipped-no-video-id"
                 await@ emit("remint skipped: no video id")
             }
 
+            val probeSummary = when {
+                probeRateLimited -> "429"
+                probeTimeout -> "timeout"
+                probeOk && !probeFailed -> "ok"
+                probeFailed -> "failed"
+                else -> "not-attempted"
+            }
+            val outcome = when {
+                rateLimited || probeRateLimited || timedtextRateLimited || remintOutcome == "rate-limited" -> "429"
+                probeTimeout || timedtextTimeout ||
+                    remintOutcome == "timeout" || remintOutcome == "budget-exhausted" -> "timeout"
+                remintOutcome == "confirmed-empty" && !probeOk -> "confirmed-empty"
+                else -> "failed"
+            }
             await@ emit(
-                "unavailable: no validated English WebVTT track" +
+                "unavailable outcome=$outcome probe=$probeSummary remint=$remintOutcome: " +
+                    "no validated English WebVTT track" +
                     (if (rateLimited) " (timedtext http 429 rate-limited)" else "")
             )
-            FetchOutcome(subtitle = null, rateLimited = rateLimited)
+            FetchOutcome(subtitle = null, rateLimited = rateLimited, result = outcome)
         } catch (e: Exception) {
             Timber.w(e, "SubtitleFetcher: unexpected failure for task %s", task.id)
-            if (isRateLimitText(e.message)) rateLimited = true
+            val outcome = when {
+                isRateLimitText(e.message) -> {
+                    rateLimited = true
+                    "429"
+                }
+                isTimeoutFailure(e) -> "timeout"
+                else -> "failed"
+            }
             try {
-                log("failed exception=${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}")
+                log("failed outcome=$outcome exception=${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}")
             } catch (_: Exception) {
             }
-            FetchOutcome(subtitle = null, rateLimited = rateLimited)
+            FetchOutcome(subtitle = null, rateLimited = rateLimited, result = outcome)
         }
     }
 

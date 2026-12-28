@@ -7,6 +7,8 @@ import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.diagnostics.DebugEventLog
 import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
+import com.youdrop.app.core.engine.DownloadEngineMode
+import com.youdrop.app.core.engine.DownloadEnginePreferences
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailImageLoader
 import com.youdrop.app.core.webview.AdBlockEngine
@@ -82,9 +84,21 @@ object DownloadQueueProcessor {
             val dao = database.downloadDao()
             val maxConcurrency = AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)
             var observedWake = wakeCounter.get()
+            val loopMode = DownloadEnginePreferences.getMode(appContext)
+            val loopFragmentN = if (loopMode == DownloadEngineMode.FAST) 8 else 1
 
-            DebugEventLog.record(appContext, "worker", "loop started runner=$runner maxConcurrency=$maxConcurrency")
-            Timber.i("DownloadQueueProcessor started (runner=%s, maxConcurrency=%d)", runner, maxConcurrency)
+            DebugEventLog.record(
+                appContext,
+                "worker",
+                "loop started runner=$runner maxConcurrency=$maxConcurrency mode=${loopMode.name} fragmentN=$loopFragmentN"
+            )
+            Timber.i(
+                "DownloadQueueProcessor started (runner=%s, maxConcurrency=%d, mode=%s, -N %d)",
+                runner,
+                maxConcurrency,
+                loopMode.name,
+                loopFragmentN
+            )
             try {
                 onLoopStarted()
 
@@ -124,11 +138,18 @@ object DownloadQueueProcessor {
                                     if (dao.claimPendingTask(task.id) == 0) continue
 
                                     val waitMs = (System.currentTimeMillis() - task.createdAt).coerceAtLeast(0L)
+                                    val pickupMode = DownloadEnginePreferences.getMode(appContext)
+                                    val pickupFragmentN = if (pickupMode == DownloadEngineMode.FAST) 8 else 1
                                     runCatching {
                                         dao.appendDiagnostics(
                                             task.id,
                                             DownloadDiagnostics.format(
-                                                message = "picked status=DOWNLOADING runner=$runner queueGroup=${task.queueGroup} queueIndex=${task.queueIndex} waited=${waitMs}ms progress=${task.progressPercent.toInt()}% downloaded=${task.downloadedBytes}",
+                                                message = "picked status=DOWNLOADING runner=$runner " +
+                                                    "maxConcurrency=$maxConcurrency mode=${pickupMode.name} " +
+                                                    "fragmentN=$pickupFragmentN " +
+                                                    "queueGroup=${task.queueGroup} queueIndex=${task.queueIndex} " +
+                                                    "waited=${waitMs}ms progress=${task.progressPercent.toInt()}% " +
+                                                    "downloaded=${task.downloadedBytes}",
                                                 tag = "worker"
                                             )
                                         )
@@ -136,7 +157,8 @@ object DownloadQueueProcessor {
                                     DebugEventLog.record(
                                         appContext,
                                         "worker",
-                                        "picked task=${task.id.take(8)} runner=$runner waited=${waitMs}ms"
+                                        "picked task=${task.id.take(8)} runner=$runner waited=${waitMs}ms " +
+                                            "maxConcurrency=$maxConcurrency mode=${pickupMode.name} fragmentN=$pickupFragmentN"
                                     )
 
                                     // LAZY + assign-before-start closes the race where a fast job

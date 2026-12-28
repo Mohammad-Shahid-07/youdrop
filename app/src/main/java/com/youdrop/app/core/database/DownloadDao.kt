@@ -190,6 +190,16 @@ interface DownloadDao {
             progressPercent = 100.0, 
             totalBytes = CASE WHEN :realSizeBytes > 0 THEN :realSizeBytes ELSE totalBytes END,
             downloadedBytes = CASE WHEN :realSizeBytes > 0 THEN :realSizeBytes ELSE downloadedBytes END,
+            videoBytes = CASE
+                WHEN :realSizeBytes > 0 AND videoBytes > :realSizeBytes THEN :realSizeBytes
+                ELSE videoBytes
+            END,
+            audioBytes = CASE
+                WHEN :realSizeBytes <= 0 THEN audioBytes
+                WHEN videoBytes >= :realSizeBytes THEN 0
+                WHEN audioBytes > :realSizeBytes - videoBytes THEN :realSizeBytes - videoBytes
+                ELSE audioBytes
+            END,
             speedText = '',
             activeConnections = 0,
             segmentProgressCsv = '',
@@ -204,6 +214,19 @@ interface DownloadDao {
         filePath: String, 
         realSizeBytes: Long, 
         updatedAt: Long = System.currentTimeMillis()
+    )
+
+    /** Persists clamped per-stream bytes once the final media size is known. */
+    @Query("""
+        UPDATE download_tasks
+        SET videoBytes = :videoBytes,
+            audioBytes = :audioBytes
+        WHERE id = :id AND status NOT IN ('COMPLETED', 'CANCELLED')
+    """)
+    suspend fun updateStreamBytes(
+        id: String,
+        videoBytes: Long,
+        audioBytes: Long
     )
 
     @Query("SELECT * FROM download_tasks WHERE status = 'COMPLETED'")
