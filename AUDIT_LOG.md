@@ -3385,3 +3385,72 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Built `app-arm64-v8a-release.apk`: `65,069,045` bytes, SHA-256 `6773d685c86248301ffe81af131cf59cf5c6fda7135bbdab159bdb75b4d14008`; verified with `apksigner` (V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`).
 - Commit & push only the 7 modified tracked files above to `origin/v2` (`image_resizer.html` left untouched).
 - Uploaded rebuilt `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`); remote asset size (`65,069,045` bytes) and checksum verified. Left `v0.01` (Latest) and `v0.01-ytdlp-fix` completely untouched.
+
+
+## Audit Entry - December 28, 2026: Media-Ready Resume Fast Path, Thumbnail Duration Badge & Yellow SUB Pill
+
+- **Date/Time**: 2026-12-28
+- **Scope**: Fix pause/resume after media finished downloading/merging (e.g. paused during post-media subtitle fetch/embed or before export) so resume jumps straight to subtitle attach + export without starting any download engine; extend resume diagnostics to count ready/finished media; add a bottom-start thumbnail duration pill and restyle the verified `SUB` badge as a yellow pill.
+
+### 1. Technical Rationale & Root Cause
+
+- During post-media subtitle work, cached stream URLs are cleared and `.part` files are already gone because the merged media file is complete. The old resume artifact detector only counted partial/state/yt-dlp/legacy artifacts, so `ResumeArtifacts.hasPartial` became false and a paused task could be misclassified as non-resumable or re-enter a download engine despite already having the final `.webm`/`.mp4`.
+- Persisting a tiny `.youdrop-media-ready` marker containing the final media filename immediately after media completion makes the intent explicit and avoids inferring readiness from filenames alone. Resume checks this marker before any engine/source-refresh code and performs only the non-fatal subtitle/finalization stage.
+- Post-media finalization was extracted into one shared function so the normal completion path and the resume fast path cannot drift in subtitle validation, embedding, sidecar handling, or diagnostics.
+
+### 2. Architecture & State Flow
+
+- **Normal path**: Media download/merge completes → `attachSubtitlesAtEnd(result, sourceLabel)` writes `.youdrop-media-ready` with the final filename → `finalizeCompletedMedia(...)` runs validated English subtitle fetch/embed/sidecar handling → marker is rewritten if embedding changed the exported filename → worker exports the returned file to MediaStore and cleans the work directory.
+- **Resume path**: `DownloadEngineExecutor.executeDownload(...)` checks `readMediaReady(workDir)` before any source refresh or engine selection. If valid, it logs `media-ready fast path ...` with `mediaReady`/`finishedMedia` diagnostics, reports ~98–100% with `Subtitles...`/`Finishing...`, calls the same `finalizeCompletedMedia(...)`, updates the marker to the finalized filename, logs `media-ready resume success ...`, and returns directly to the worker export path. No `yt-dlp`, native direct downloader, resolver, or engine resume marker path runs.
+- **Resume diagnostics**: `ResumeArtifacts` now reports `mediaReadyFiles/Bytes` and `finishedMediaFiles/Bytes` (finished media extensions excluding `.part`/`.ytdl`/`.aria2`, per-format yt-dlp intermediates, and legacy temp artifacts). `hasPartial` includes both, so `resumable=true` remains true for paused post-media tasks.
+- **Worker/UI**: `DownloadQueueProcessor` still owns MediaStore export and error reporting; `DownloadsScreen` renders duration on all task cards from persisted `durationSeconds` (0 hides it), backfilled from `MediaMetadataRetriever` at export time and during completed-task reconciliation.
+
+### 3. Code / Schema Specification
+
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Added `.youdrop-media-ready` marker helpers `markMediaReady(workDir, mediaFile)` (atomic temp+rename fallback) and `readMediaReady(workDir)` (rejects empty/path-traversal names and deletes markers pointing to missing/empty files).
+  - Added `finalizeCompletedMedia(...)` shared by normal completion and media-ready resume; skips re-embedding when `embedSubtitles && subtitlesAttached`, keeps subtitle failures non-fatal, and preserves pause/cancel propagation.
+  - Added early `media-ready fast path` branch before engine/source selection.
+  - Extended `ResumeArtifacts` and `inspectWorkDir(...)` with ready/finished media counts and bytes; updated `summary` and `hasPartial`.
+  - Added `finishedMediaExtensions = {mp4, mkv, webm, m4a, mp3, opus, flv, ts}` for resumability diagnostics.
+- **`app/src/main/java/com/youdrop/app/core/database/AppDatabase.kt` / `DownloadTaskEntity.kt` / `DownloadDao.kt`**:
+  - Room bumped `12 → 13`; additive `MIGRATION_12_13` adds `durationSeconds INTEGER NOT NULL DEFAULT 0`.
+  - Added `@ColumnInfo(defaultValue = "0") val durationSeconds: Long = 0L` and `updateDurationSeconds(id, durationSeconds)` guarded by `durationSeconds <= 0 AND :durationSeconds > 0`.
+- **`app/src/main/java/com/youdrop/app/core/extractor/FormatModels.kt` / `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`**:
+  - Added `DownloadRequestSpec.durationSeconds`; single-task picker passes `info.durationSeconds` (batch items resolve their own durations).
+- **`app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt`**:
+  - Wired duration for single, batch, lazy-playlist, and failed tasks; completed-task reconcile backfills missing duration via `MediaMetadataRetriever`.
+- **`app/src/main/java/com/youdrop/app/core/storage/MediaStoreExporter.kt`**:
+  - Added `readDurationSeconds(context, uriString, fallbackPath)` with content/file URI support, fallback path support, and guaranteed retriever release.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**:
+  - Backfills `durationSeconds` after export when task metadata lacks it.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - Added `formatThumbnailDuration` (`M:SS` / `H:MM:SS`) and bottom-start duration pill hidden when `durationSeconds <= 0`.
+  - Restyled verified `SUB` badge at bottom-end as rounded yellow `0xFFF2C14E` pill with dark bold uppercase text; kept sensitivity/verified logic unchanged.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 4. Edge Cases & Anti-Bot / OS Defenses Covered
+
+- Marker is written only after media bytes exist and are non-empty; marker read validates filename and deletes stale markers, preventing path traversal or fast-pathing a missing/empty file.
+- Fast path runs before any network/source refresh/engine launch, so it cannot trigger extra YouTube anti-bot requests, `yt-dlp` player work, or 403/429 retries after media is already complete.
+- Paused/cancelled state is checked before and during subtitle embedding; cancellation still propagates and keeps the row paused/cancelled.
+- Subtitle failures (including HTTP 429), missing English tracks, or embed failures remain non-fatal and export the finished media without falsely setting `subtitlesAttached`.
+- Existing completed rows start at `durationSeconds=0` (badge hidden) and are lazily backfilled safely; duration formatting clamps negatives to zero and handles hour-long media.
+- No change to universal APK/release publication policy; `v0.01` and `v0.01-ytdlp-fix` untouched, and untracked `image_resizer.html` untouched.
+
+### 5. Supervisor Review Checklist
+
+- [ ] `attachSubtitlesAtEnd` writes `.youdrop-media-ready` before subtitle fetch/embed and rewrites it after finalization if the filename changes.
+- [ ] `executeDownload` checks the media-ready marker before engine/source logic and never calls a download engine on the fast path.
+- [ ] `ResumeArtifacts.hasPartial` includes `mediaReadyFiles` and `finishedMediaFiles`; summary exposes all four new diagnostics.
+- [ ] Subtitle failure remains non-fatal and `subtitlesAttached` is persisted only after successful non-empty embed.
+- [ ] Room migration 12→13 is additive (`durationSeconds INTEGER NOT NULL DEFAULT 0`); DAO backfill never overwrites a known duration.
+- [ ] Duration badge hidden for 0/unknown; `SUB` remains bottom-end with unchanged visibility rules and yellow pill styling.
+- [ ] `image_resizer.html` remains untracked and untouched.
+
+### 6. Verification
+
+- Gradle `.\gradlew.bat :app:compileDebugKotlin --console=plain`: `BUILD SUCCESSFUL` (only pre-existing deprecation warnings in unrelated files).
+- Gradle `.\gradlew.bat :app:assembleDebug --console=plain`: `BUILD SUCCESSFUL in 11m` (39 actionable tasks: 4 executed, 35 up-to-date; debug APK packaged successfully).
+- `git diff --check`: no whitespace errors (Git emitted only LF/CRLF normalization warnings).
+- Device-level pause-during-subtitle live verification remains pending (no Android device attached in this session).

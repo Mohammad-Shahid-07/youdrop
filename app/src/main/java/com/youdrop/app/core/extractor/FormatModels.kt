@@ -211,6 +211,8 @@ data class DownloadRequestSpec(
     val formatSelector: String,
     val outputExtension: String = "mp4",
     val expectedSizeBytes: Long = 0L,
+    /** Resolved media runtime in seconds when known; 0 hides the thumbnail length badge. */
+    val durationSeconds: Long = 0L,
     val isBatch: Boolean = false,
     val batchUrls: List<String> = emptyList(),
     val batchItems: List<BatchPlaylistItem> = emptyList(),

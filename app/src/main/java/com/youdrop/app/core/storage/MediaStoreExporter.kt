@@ -3,6 +3,7 @@ package com.youdrop.app.core.storage
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -311,6 +312,43 @@ object MediaStoreExporter {
         } catch (e: Exception) {
             Timber.d(e, "Could not read size for %s", uriString)
             0L
+        }
+    }
+
+    /**
+     * Reads the runtime of an exported media file in whole seconds. Used to backfill the
+     * thumbnail length badge for tasks whose metadata did not include a duration.
+     */
+    fun readDurationSeconds(context: Context, uriString: String?, fallbackPath: String? = null): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            var loaded = false
+            if (!uriString.isNullOrBlank()) {
+                val uri = Uri.parse(uriString)
+                when (uri.scheme) {
+                    "content" -> runCatching { retriever.setDataSource(context, uri) }
+                        .onSuccess { loaded = true }
+                    "file" -> uri.path?.takeIf { File(it).isFile }?.let { path ->
+                        runCatching { retriever.setDataSource(path) }
+                            .onSuccess { loaded = true }
+                    }
+                }
+            }
+            if (!loaded && !fallbackPath.isNullOrBlank() && File(fallbackPath).isFile) {
+                runCatching { retriever.setDataSource(fallbackPath) }
+                    .onSuccess { loaded = true }
+            }
+            if (!loaded) return 0L
+            val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.trim()
+                ?.toLongOrNull()
+                ?: 0L
+            if (ms > 0L) (ms / 1000L).coerceAtLeast(1L) else 0L
+        } catch (e: Exception) {
+            Timber.d(e, "Could not read duration for %s", uriString ?: fallbackPath)
+            0L
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

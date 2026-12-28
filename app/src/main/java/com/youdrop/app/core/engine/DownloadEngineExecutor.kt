@@ -64,10 +64,12 @@ object DownloadEngineExecutor {
      * which already survives pause/resume and process death.
      */
     private const val RESUME_MARKER_FILE = ".youdrop-active-engine"
+    private const val MEDIA_READY_MARKER_FILE = ".youdrop-media-ready"
     private const val RESUME_ENGINE_FAST = "fast"
     private const val RESUME_ENGINE_JVM = "jvm"
     private const val RESUME_ENGINE_YTDLP_FAST = "ytdlp1"
     private const val RESUME_ENGINE_YTDLP_AUTH = "ytdlp2"
+    private val finishedMediaExtensions = setOf("mp4", "mkv", "webm", "m4a", "mp3", "opus", "flv", "ts")
 
     private val activeTasks = ConcurrentHashMap<String, Boolean>()
     private val activeGenerations = ConcurrentHashMap<String, Long>()
@@ -93,15 +95,22 @@ object DownloadEngineExecutor {
         val ytDlpFormatFiles: Int,
         val ytDlpPartialBytes: Long,
         val legacyFiles: Int,
-        val legacyBytes: Long
+        val legacyBytes: Long,
+        val mediaReadyFiles: Int = 0,
+        val mediaReadyBytes: Long = 0L,
+        val finishedMediaFiles: Int = 0,
+        val finishedMediaBytes: Long = 0L
     ) {
         val hasPartial: Boolean
-            get() = partialFiles > 0 || stateFiles > 0 || ytDlpFormatFiles > 0 || legacyFiles > 0
+            get() = partialFiles > 0 || stateFiles > 0 || ytDlpFormatFiles > 0 || legacyFiles > 0 ||
+                mediaReadyFiles > 0 || finishedMediaFiles > 0
 
         val summary: String
             get() = "partials=$partialFiles bytes=$partialBytes states=$stateFiles " +
                 "ytdlpFormats=$ytDlpFormatFiles ytdlpBytes=$ytDlpPartialBytes " +
-                "legacy=$legacyFiles legacyBytes=$legacyBytes"
+                "legacy=$legacyFiles legacyBytes=$legacyBytes " +
+                "mediaReady=$mediaReadyFiles mediaReadyBytes=$mediaReadyBytes " +
+                "finishedMedia=$finishedMediaFiles finishedMediaBytes=$finishedMediaBytes"
     }
 
     fun inspectResumeArtifacts(context: Context, taskId: String): ResumeArtifacts =
@@ -116,6 +125,8 @@ object DownloadEngineExecutor {
         var ytDlpPartialBytes = 0L
         var legacyFiles = 0
         var legacyBytes = 0L
+        var finishedMediaFiles = 0
+        var finishedMediaBytes = 0L
         val legacyPrefixes = listOf("output.", "temp_video.", "temp_audio.", "keep_part_", "trimmed_output.")
         files.forEach { file ->
             val name = file.name.lowercase()
@@ -129,11 +140,26 @@ object DownloadEngineExecutor {
                 ytDlpFormatFiles++
                 if (name.endsWith(".part")) ytDlpPartialBytes += bytes
             }
-            if (legacyPrefixes.any { name.startsWith(it) } || name == "concat.txt") {
+            val isLegacyArtifact = legacyPrefixes.any { name.startsWith(it) } || name == "concat.txt"
+            if (isLegacyArtifact) {
                 legacyFiles++
                 legacyBytes += bytes
             }
+            // A merged/final media file (plain `<title>.webm`, not a per-format yt-dlp
+            // intermediate or legacy temp file) is resumable even after the stream cache and
+            // .part files are gone, e.g. when paused during post-media subtitle work.
+            val isFinishedMedia = file.extension.lowercase() in finishedMediaExtensions &&
+                !name.endsWith(".part") &&
+                !name.endsWith(".ytdl") &&
+                !name.endsWith(".aria2") &&
+                !ytDlpFormatFile.containsMatchIn(name) &&
+                !isLegacyArtifact
+            if (isFinishedMedia) {
+                finishedMediaFiles++
+                finishedMediaBytes += bytes
+            }
         }
+        val readyMedia = readMediaReady(workDir)
         return ResumeArtifacts(
             workDir = workDir,
             markerEngine = readActiveEngine(workDir),
@@ -144,7 +170,11 @@ object DownloadEngineExecutor {
             ytDlpFormatFiles = ytDlpFormatFiles,
             ytDlpPartialBytes = ytDlpPartialBytes,
             legacyFiles = legacyFiles,
-            legacyBytes = legacyBytes
+            legacyBytes = legacyBytes,
+            mediaReadyFiles = if (readyMedia != null) 1 else 0,
+            mediaReadyBytes = readyMedia?.length() ?: 0L,
+            finishedMediaFiles = finishedMediaFiles,
+            finishedMediaBytes = finishedMediaBytes
         )
     }
 
@@ -177,6 +207,57 @@ object DownloadEngineExecutor {
             val startP = task.progressPercent.coerceAtLeast(0f)
             onProgress(ProgressUpdate(startP, if (startP > 0f) "Resuming..." else "Connecting...", -1L, TaskStatus.DOWNLOADING, activeConnections = 0))
 
+            suspend fun diag(tag: String, message: String) {
+                recordDiagnostic(context, task.id, tag, message)
+            }
+
+            val wantsSubtitles = task.embedSubtitles || task.saveSubtitleFile
+
+            // Fast path for a task paused after media finished downloading/merging (e.g. during
+            // post-media subtitle fetch/embed or before export). The marker is written as soon
+            // as the media file is complete, so resume must never start a download engine again.
+            val readyMedia = readMediaReady(workDir)
+            if (readyMedia != null) {
+                val readyStartedAt = System.currentTimeMillis()
+                val artifacts = inspectWorkDir(workDir)
+                diag(
+                    "resume",
+                    "media-ready fast path file=${readyMedia.name} bytes=${readyMedia.length()} " +
+                        "dbProgress=${task.progressPercent.toInt()}% dbDownloaded=${task.downloadedBytes} " +
+                        "${artifacts.summary} (skipping download engines)"
+                )
+                onProgress(
+                    ProgressUpdate(
+                        progress = maxOf(startP, 98f).coerceAtMost(100f),
+                        speedText = if (wantsSubtitles) "Subtitles..." else "Finishing...",
+                        etaSeconds = -1L,
+                        status = TaskStatus.DOWNLOADING,
+                        downloadedBytes = readyMedia.length(),
+                        totalBytes = maxOf(task.totalBytes, readyMedia.length()),
+                        activeConnections = 0
+                    )
+                )
+                val finalized = finalizeCompletedMedia(
+                    context = context,
+                    task = task,
+                    workDir = workDir,
+                    result = readyMedia,
+                    sourceLabel = "media-ready-resume",
+                    wantsSubtitles = wantsSubtitles,
+                    isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
+                    onDiag = { line -> diag("subtitle", line) }
+                )
+                // Keep the marker pointing at the exact file that will be exported (subtitle
+                // embed can fall back to a sibling file name).
+                markMediaReady(workDir, finalized)
+                diag(
+                    "resume",
+                    "media-ready resume success file=${finalized.name} bytes=${finalized.length()} " +
+                        "elapsed=${System.currentTimeMillis() - readyStartedAt}ms"
+                )
+                return@withContext finalized
+            }
+
             val targetHeight = task.targetHeight ?: 1080
             val cleanUrl = DualEngineMetadataResolver.sanitizeMediaUrl(task.url)
             val isYouTube = cleanUrl.contains("youtube.com") ||
@@ -204,7 +285,6 @@ object DownloadEngineExecutor {
             // always fetched and embedded AFTER media finishes downloading and merging (matching
             // the userscript's fast timedtext path), so subtitles can never delay media startup,
             // trigger HTTP 429 before media, or cause a media download to fail.
-            val wantsSubtitles = task.embedSubtitles || task.saveSubtitleFile
             val wantsChapters = task.embedChapters
             val requiresYtDlpExtras = wantsChapters
             var nativeAllowed = (!isYouTube || hasPoToken) && !requiresYtDlpExtras
@@ -274,10 +354,6 @@ object DownloadEngineExecutor {
                 task.id,
                 isYouTube
             )
-
-            suspend fun diag(tag: String, message: String) {
-                recordDiagnostic(context, task.id, tag, message)
-            }
 
             val resumeArtifacts = inspectWorkDir(workDir)
             diag(
@@ -666,80 +742,24 @@ object DownloadEngineExecutor {
             }
 
             suspend fun attachSubtitlesAtEnd(result: File, sourceLabel: String): File {
-                if (!wantsSubtitles) return result
-                if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
-                    throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
-                }
-                val mode = if (task.embedSubtitles) "embed" else "sidecar"
-                val fetchStartedAt = System.currentTimeMillis()
-                diag(
-                    "subtitle",
-                    "post-media fetch start ($sourceLabel) mode=$mode " +
-                        "auto=${DownloadDiagnostics.booleanLabel(task.writeAutoSubtitles)} " +
-                        "stored=${DownloadDiagnostics.booleanLabel(!task.subtitleUrl.isNullOrBlank())}"
+                // Media is completely downloaded/merged at this point. Persist the ready marker
+                // BEFORE any subtitle network/FFmpeg work or export so a pause during those stages
+                // resumes straight into finalization instead of restarting a download engine.
+                markMediaReady(workDir, result)
+                val finalized = finalizeCompletedMedia(
+                    context = context,
+                    task = task,
+                    workDir = workDir,
+                    result = result,
+                    sourceLabel = sourceLabel,
+                    wantsSubtitles = wantsSubtitles,
+                    isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
+                    onDiag = { line -> diag("subtitle", line) }
                 )
-                val outcome = try {
-                    SubtitleFetcher.fetchForTask(context, task, workDir) { line ->
-                        diag("subtitle", line)
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    diag(
-                        "subtitle",
-                        "post-media fetch exception ($sourceLabel): ${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}; keeping media"
-                    )
-                    return result
-                }
-                val sub = outcome.subtitle
-                if (sub == null) {
-                    val note = if (outcome.rateLimited) " (http 429)" else ""
-                    diag(
-                        "subtitle",
-                        "post-media unavailable ($sourceLabel) after ${System.currentTimeMillis() - fetchStartedAt}ms$note; keeping media without subtitle"
-                    )
-                    return result
-                }
-                diag(
-                    "subtitle",
-                    "post-media fetch success ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()} " +
-                        "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)} " +
-                        "elapsed=${System.currentTimeMillis() - fetchStartedAt}ms"
-                )
-                if (task.embedSubtitles) {
-                    diag(
-                        "subtitle",
-                        "embed start ($sourceLabel) file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
-                            "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
-                    )
-                    val embed = SubtitleEmbedder.embed(
-                        context = context,
-                        mediaFile = result,
-                        subtitleFile = sub.file,
-                        fallbackExt = task.outputExt,
-                        languageCode = sub.languageCode,
-                        isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) }
-                    )
-                    val embeddedFile = embed.file
-                    if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
-                        diag("subtitle", "embed success ($sourceLabel) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
-                        runCatching {
-                            AppDatabase.getInstance(context).downloadDao()
-                                .setSubtitlesAttached(task.id, true)
-                        }.onFailure { error ->
-                            Timber.w(error, "Could not persist subtitle-attached flag for task %s", task.id)
-                        }
-                        return embeddedFile
-                    }
-                    // Subtitle failures are strictly non-fatal: keep the finished, merged media.
-                    diag("subtitle", "embed failed ($sourceLabel): ${embed.error ?: "unknown"}; keeping media without subtitle")
-                    runCatching { embeddedFile?.takeIf { it != result }?.delete() }
-                    return result
-                }
-                if (task.saveSubtitleFile) {
-                    diag("subtitle", "sidecar ready ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()}")
-                }
-                return result
+                // Keep the marker pointing at the exact file that will be exported (subtitle
+                // embed can fall back to a sibling file name).
+                markMediaReady(workDir, finalized)
+                return finalized
             }
 
             val nativeAttempts: List<Pair<String, suspend () -> File?>> = when {
@@ -1019,6 +1039,129 @@ object DownloadEngineExecutor {
             // row PAUSED. Removing it before that check reset paused tasks to PENDING, which made
             // the queue immediately restart them (most visibly while merging).
         }
+    }
+
+    /**
+     * Performs only the post-media work (validated English subtitle fetch/embed or sidecar
+     * lookup) on an already finished media file. Shared by the normal engine completion path and
+     * the media-ready resume fast path so both behave identically and never touch a download
+     * engine once the media bytes are complete.
+     */
+    private suspend fun finalizeCompletedMedia(
+        context: Context,
+        task: DownloadTaskEntity,
+        workDir: File,
+        result: File,
+        sourceLabel: String,
+        wantsSubtitles: Boolean,
+        isCancelled: () -> Boolean,
+        onDiag: suspend (String) -> Unit
+    ): File {
+        if (!wantsSubtitles) return result
+        if (task.embedSubtitles && task.subtitlesAttached) return result
+        if (isCancelled()) {
+            throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled")
+        }
+        val mode = if (task.embedSubtitles) "embed" else "sidecar"
+        val fetchStartedAt = System.currentTimeMillis()
+        onDiag(
+            "post-media fetch start ($sourceLabel) mode=$mode " +
+                "auto=${DownloadDiagnostics.booleanLabel(task.writeAutoSubtitles)} " +
+                "stored=${DownloadDiagnostics.booleanLabel(!task.subtitleUrl.isNullOrBlank())}"
+        )
+        val outcome = try {
+            SubtitleFetcher.fetchForTask(context, task, workDir) { line ->
+                onDiag(line)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onDiag(
+                "post-media fetch exception ($sourceLabel): ${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}; keeping media"
+            )
+            return result
+        }
+        val sub = outcome.subtitle
+        if (sub == null) {
+            val note = if (outcome.rateLimited) " (http 429)" else ""
+            onDiag(
+                "post-media unavailable ($sourceLabel) after ${System.currentTimeMillis() - fetchStartedAt}ms$note; keeping media without subtitle"
+            )
+            return result
+        }
+        onDiag(
+            "post-media fetch success ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()} " +
+                "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)} " +
+                "elapsed=${System.currentTimeMillis() - fetchStartedAt}ms"
+        )
+        if (task.embedSubtitles) {
+            onDiag(
+                "embed start ($sourceLabel) file=${result.name} format=${result.extension.ifBlank { task.outputExt }} " +
+                    "lang=${sub.languageCode ?: "-"} auto=${DownloadDiagnostics.booleanLabel(sub.isAuto)}"
+            )
+            val embed = SubtitleEmbedder.embed(
+                context = context,
+                mediaFile = result,
+                subtitleFile = sub.file,
+                fallbackExt = task.outputExt,
+                languageCode = sub.languageCode,
+                isCancelled = isCancelled
+            )
+            val embeddedFile = embed.file
+            if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
+                onDiag("embed success ($sourceLabel) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
+                runCatching {
+                    AppDatabase.getInstance(context).downloadDao()
+                        .setSubtitlesAttached(task.id, true)
+                }.onFailure { error ->
+                    Timber.w(error, "Could not persist subtitle-attached flag for task %s", task.id)
+                }
+                return embeddedFile
+            }
+            // Subtitle failures are strictly non-fatal: keep the finished, merged media.
+            onDiag("embed failed ($sourceLabel): ${embed.error ?: "unknown"}; keeping media without subtitle")
+            runCatching { embeddedFile?.takeIf { it != result }?.delete() }
+            return result
+        }
+        if (task.saveSubtitleFile) {
+            onDiag("sidecar ready ($sourceLabel) file=${sub.file.name} bytes=${sub.file.length()}")
+        }
+        return result
+    }
+
+    private fun markMediaReady(workDir: File, mediaFile: File) {
+        try {
+            workDir.mkdirs()
+            val marker = File(workDir, MEDIA_READY_MARKER_FILE)
+            val temp = File(workDir, "$MEDIA_READY_MARKER_FILE.tmp")
+            temp.writeText(mediaFile.name)
+            if (!temp.renameTo(marker)) {
+                runCatching { marker.delete() }
+                if (!temp.renameTo(marker)) {
+                    marker.writeText(mediaFile.name)
+                    runCatching { temp.delete() }
+                }
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "Could not persist media-ready marker in %s", workDir.absolutePath)
+        }
+    }
+
+    private fun readMediaReady(workDir: File): File? {
+        val marker = File(workDir, MEDIA_READY_MARKER_FILE)
+        if (!marker.isFile) return null
+        val name = runCatching { marker.readText().trim() }.getOrNull().orEmpty()
+        val validName = name.isNotEmpty() &&
+            name != "." &&
+            name != ".." &&
+            !name.contains('/') &&
+            !name.contains('\\')
+        val candidate = if (validName) File(workDir, name) else null
+        if (candidate != null && candidate.isFile && candidate.length() > 0L) {
+            return candidate
+        }
+        runCatching { marker.delete() }
+        return null
     }
 
     private suspend fun runDownloadSession(

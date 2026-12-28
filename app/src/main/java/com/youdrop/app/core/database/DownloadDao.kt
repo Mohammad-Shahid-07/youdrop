@@ -217,6 +217,13 @@ interface DownloadDao {
     """)
     suspend fun correctCompletedSize(id: String, realSizeBytes: Long)
 
+    @Query("""
+        UPDATE download_tasks
+        SET durationSeconds = :durationSeconds
+        WHERE id = :id AND durationSeconds <= 0 AND :durationSeconds > 0
+    """)
+    suspend fun updateDurationSeconds(id: String, durationSeconds: Long)
+
     @Query("UPDATE download_tasks SET status = 'FAILED', errorMessage = :error, updatedAt = :updatedAt WHERE id = :id")
     suspend fun markFailed(id: String, error: String, updatedAt: Long = System.currentTimeMillis())
 

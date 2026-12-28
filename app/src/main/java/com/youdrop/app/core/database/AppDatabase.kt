@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DownloadTaskEntity::class],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -70,6 +70,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v13 stores the resolved media runtime so download cards can render a YouTube-style
+         * length pill on the thumbnail without re-resolving metadata. Additive only; existing
+         * rows start at 0 (badge hidden) and are backfilled from completed media when available.
+         */
+        private val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE download_tasks ADD COLUMN durationSeconds INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -80,7 +91,13 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "youdrop_queue.db"
                 )
-                    .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
+                    .addMigrations(
+                        MIGRATION_8_9,
+                        MIGRATION_9_10,
+                        MIGRATION_10_11,
+                        MIGRATION_11_12,
+                        MIGRATION_12_13
+                    )
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

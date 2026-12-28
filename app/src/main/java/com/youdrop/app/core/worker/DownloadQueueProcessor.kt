@@ -459,6 +459,17 @@ object DownloadQueueProcessor {
             }
         }
 
+        if (nextTask.durationSeconds <= 0L) {
+            val durationSeconds = MediaStoreExporter.readDurationSeconds(
+                context = appContext,
+                uriString = exportResult.contentUri,
+                fallbackPath = downloadedFile.absolutePath
+            )
+            if (durationSeconds > 0L) {
+                runCatching { dao.updateDurationSeconds(nextTask.id, durationSeconds) }
+            }
+        }
+
         runCatching {
             dao.appendDiagnostics(
                 nextTask.id,

@@ -710,6 +710,18 @@ private fun shouldShowSubtitleBadge(task: DownloadTaskEntity): Boolean {
     return wantsSubtitles && hasConfirmedEnglishSubtitleTrack(task)
 }
 
+private fun formatThumbnailDuration(durationSeconds: Long): String {
+    val total = durationSeconds.coerceAtLeast(0L)
+    val hours = total / 3600L
+    val minutes = (total % 3600L) / 60L
+    val seconds = total % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
+    }
+}
+
 @Composable
 private fun DownloadThumbnail(
     task: DownloadTaskEntity,
@@ -745,20 +757,40 @@ private fun DownloadThumbnail(
             )
         }
 
+        if (task.durationSeconds > 0L) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xCC0F0F11))
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
+            ) {
+                Text(
+                    text = formatThumbnailDuration(task.durationSeconds),
+                    color = Color.White,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+
         if (shouldShowSubtitleBadge(task)) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(4.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color(0xFF0F0F11))
-                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xFFF2C14E))
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
                 Text(
                     text = "SUB",
-                    color = Color(0xFFF2C14E),
+                    color = Color(0xFF0F0F11),
                     fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     softWrap = false
                 )

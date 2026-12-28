@@ -130,6 +130,7 @@ class QueueRepository(private val context: Context) {
                             author = item.author.ifBlank { spec.author },
                             thumbnailUrl = itemThumb,
                             isAudioOnly = spec.mediaType == "AUDIO",
+                            durationSeconds = item.durationSeconds.coerceAtLeast(0L),
                             targetHeight = spec.targetHeight,
                             formatSelector = spec.formatSelector,
                             outputExt = spec.outputExtension,
@@ -243,6 +244,7 @@ class QueueRepository(private val context: Context) {
                     author = spec.author,
                     thumbnailUrl = effectiveThumb,
                     isAudioOnly = spec.mediaType == "AUDIO",
+                    durationSeconds = spec.durationSeconds.coerceAtLeast(0L),
                     targetHeight = spec.targetHeight,
                     formatSelector = spec.formatSelector,
                     outputExt = spec.outputExtension,
@@ -309,6 +311,7 @@ class QueueRepository(private val context: Context) {
         if (completed.isEmpty()) return
 
         var corrected = 0
+        var backfilledDurations = 0
         for (task in completed) {
             val fromUri = MediaStoreExporter.sizeBytesOf(context, task.outputFileUri)
             val fromPath = task.outputFilePath
@@ -319,9 +322,23 @@ class QueueRepository(private val context: Context) {
                 dao.correctCompletedSize(task.id, realSize)
                 corrected++
             }
+            if (task.durationSeconds <= 0L) {
+                val durationSeconds = MediaStoreExporter.readDurationSeconds(
+                    context = context,
+                    uriString = task.outputFileUri,
+                    fallbackPath = task.outputFilePath
+                )
+                if (durationSeconds > 0L) {
+                    dao.updateDurationSeconds(task.id, durationSeconds)
+                    backfilledDurations++
+                }
+            }
         }
         if (corrected > 0) {
             Timber.i("QueueRepository: Corrected file sizes for %d completed task(s)", corrected)
+        }
+        if (backfilledDurations > 0) {
+            Timber.i("QueueRepository: Backfilled durations for %d completed task(s)", backfilledDurations)
         }
     }
 
@@ -373,6 +390,7 @@ class QueueRepository(private val context: Context) {
                     author = item.uploaderName.orEmpty(),
                     thumbnailUrl = item.thumbnails.firstOrNull()?.url,
                     isAudioOnly = spec.mediaType == "AUDIO",
+                    durationSeconds = item.duration.coerceAtLeast(0L),
                     targetHeight = spec.targetHeight,
                     formatSelector = spec.formatSelector,
                     outputExt = spec.outputExtension,
@@ -416,6 +434,7 @@ class QueueRepository(private val context: Context) {
                 title = spec.title,
                 author = spec.author,
                 isAudioOnly = spec.mediaType == "AUDIO",
+                durationSeconds = spec.durationSeconds.coerceAtLeast(0L),
                 targetHeight = spec.targetHeight,
                 formatSelector = spec.formatSelector,
                 outputExt = spec.outputExtension,

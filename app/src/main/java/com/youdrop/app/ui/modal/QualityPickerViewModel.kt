@@ -617,6 +617,7 @@ class QualityPickerViewModel : ViewModel() {
             formatSelector = formatSelector,
             outputExtension = ext,
             expectedSizeBytes = selectedSize,
+            durationSeconds = if (isBatch) 0L else info.durationSeconds.coerceAtLeast(0L),
             isBatch = isBatch,
             batchUrls = batchUrls,
             batchItems = batchItems,

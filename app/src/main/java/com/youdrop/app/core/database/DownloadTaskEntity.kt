@@ -33,6 +33,9 @@ data class DownloadTaskEntity(
     val author: String? = null,
     val thumbnailUrl: String? = null,
     val isAudioOnly: Boolean = false,
+    /** Video/audio runtime in seconds; 0 means unknown and hides the thumbnail length badge. */
+    @ColumnInfo(defaultValue = "0")
+    val durationSeconds: Long = 0L,
     val targetHeight: Int? = null,
     val formatSelector: String,
     val outputExt: String = "mp4",
