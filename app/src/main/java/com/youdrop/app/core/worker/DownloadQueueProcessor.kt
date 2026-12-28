@@ -418,6 +418,13 @@ object DownloadQueueProcessor {
                         fallbackExt = "vtt",
                         targetFolder = nextTask.downloadFolder
                     )
+                    if (subtitleExport.displayPath.isNotBlank() || subtitleExport.contentUri.isNotBlank()) {
+                        runCatching {
+                            dao.setSubtitlesAttached(nextTask.id, true)
+                        }.onFailure { error ->
+                            Timber.w(error, "Could not persist subtitle-attached flag for task %s", nextTask.id)
+                        }
+                    }
                     runCatching {
                         dao.appendDiagnostics(
                             nextTask.id,

@@ -4,24 +4,17 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,12 +28,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -73,23 +64,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.diagnostics.DebugReportBuilder
 import com.youdrop.app.core.extractor.formatBytes
-import com.youdrop.app.core.format.formatEta
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.ui.common.AsyncThumbnailImage
 import com.youdrop.app.ui.theme.AppTheme
+import com.youdrop.app.ui.theme.AppThemePalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -168,7 +160,7 @@ fun DownloadsScreen(
                         Text(
                             text = "Downloads",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp,
+                            fontSize = 21.sp,
                             color = theme.textPrimary
                         )
                         if (activeAndPendingTasks.isNotEmpty()) {
@@ -176,12 +168,12 @@ fun DownloadsScreen(
                             Box(
                                 modifier = Modifier
                                     .background(accent.color, CircleShape)
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
                                     text = "${activeAndPendingTasks.size} active",
                                     color = accent.text,
-                                    fontSize = 11.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -205,64 +197,54 @@ fun DownloadsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 8.dp)
                 .animateContentSize()
         ) {
             // Action Pills Bar: "Pause All" & "Resume All"
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(99.dp),
                     color = theme.cardBg,
                     border = BorderStroke(1.dp, theme.dividerColor),
                     modifier = Modifier.clickable { queueRepository.pauseAll() }
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Pause,
-                            contentDescription = null,
-                            tint = theme.textSecondary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Pause All",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
                             color = theme.textPrimary
                         )
                     }
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(99.dp),
                     color = theme.cardBg,
                     border = BorderStroke(1.dp, theme.dividerColor),
                     modifier = Modifier.clickable { queueRepository.resumeAll() }
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = accent.color,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Resume All",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
                             color = theme.textPrimary
                         )
                     }
@@ -272,17 +254,15 @@ fun DownloadsScreen(
 
                 Text(
                     text = "${allTasks.size} tasks",
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     color = theme.textSecondary
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Segmented Scrollable Tabs: All (Default), Downloading, Completed, Paused (Zero text wrapping)
+            // Scrollable segmented tabs: All, Downloading, Completed, Paused
             ScrollableTabRow(
                 selectedTabIndex = selectedTab,
-                containerColor = theme.pillTrackBg,
+                containerColor = Color.Transparent,
                 contentColor = accent.color,
                 edgePadding = 0.dp,
                 indicator = { tabPositions ->
@@ -293,67 +273,71 @@ fun DownloadsScreen(
                     )
                 },
                 divider = {},
-                modifier = Modifier.clip(RoundedCornerShape(12.dp))
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
+                    modifier = Modifier.height(48.dp),
                     text = {
                         Text(
                             text = "All (${allTasks.size})",
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
                             softWrap = false,
                             color = if (selectedTab == 0) theme.textPrimary else theme.textSecondary,
-                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal
                         )
                     }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    modifier = Modifier.height(48.dp),
                     text = {
                         Text(
                             text = "Downloading (${activeAndPendingTasks.size})",
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
                             softWrap = false,
                             color = if (selectedTab == 1) theme.textPrimary else theme.textSecondary,
-                            fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal
                         )
                     }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    modifier = Modifier.height(48.dp),
                     text = {
                         Text(
                             text = "Completed (${completedTasks.size})",
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
                             softWrap = false,
                             color = if (selectedTab == 2) theme.textPrimary else theme.textSecondary,
-                            fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Normal
                         )
                     }
                 )
                 Tab(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
+                    modifier = Modifier.height(48.dp),
                     text = {
                         Text(
                             text = "Paused (${pausedTasks.size})",
-                            fontSize = 12.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
                             softWrap = false,
                             color = if (selectedTab == 3) theme.textPrimary else theme.textSecondary,
-                            fontWeight = if (selectedTab == 3) FontWeight.Bold else FontWeight.Medium
+                            fontWeight = if (selectedTab == 3) FontWeight.Bold else FontWeight.Normal
                         )
                     }
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Tab Content
             when (selectedTab) {
@@ -364,7 +348,8 @@ fun DownloadsScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 12.dp)
                         ) {
                             items(unfinishedTasks, key = { it.id }) { task ->
                                 DownloadCard(
@@ -401,7 +386,8 @@ fun DownloadsScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 12.dp)
                         ) {
                             items(activeAndPendingTasks, key = { it.id }) { task ->
                                 DownloadCard(
@@ -429,7 +415,8 @@ fun DownloadsScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 12.dp)
                         ) {
                             items(completedTasks, key = { it.id }) { task ->
                                 CompletedDownloadCard(
@@ -450,7 +437,8 @@ fun DownloadsScreen(
                     } else {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 12.dp)
                         ) {
                             items(pausedTasks, key = { it.id }) { task ->
                                 DownloadCard(
@@ -470,96 +458,29 @@ fun DownloadsScreen(
     }
 }
 
-@Composable
-fun IdmMultiConnectionProgressBar(
-    progressPercent: Float,
-    isConnecting: Boolean,
-    activeConnections: Int,
-    segmentProgressCsv: String,
-    accentColor: Color,
-    trackColor: Color,
-    modifier: Modifier = Modifier
-) {
-    val barHeight = 4.dp
-    val barShape = RoundedCornerShape(2.dp)
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(barHeight)
-            .clip(barShape)
-            .background(trackColor)
-    ) {
-        if (isConnecting) {
-            val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-            val sweepOffset by infiniteTransition.animateFloat(
-                initialValue = -0.4f,
-                targetValue = 1.4f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(1200, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "offset"
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.35f)
-                    .graphicsLayer {
-                        translationX = size.width * (sweepOffset / 0.35f)
-                    }
-                    .background(accentColor, barShape)
-            )
-        } else {
-            val segments = remember(segmentProgressCsv) {
-                if (segmentProgressCsv.isNotBlank()) {
-                    segmentProgressCsv.split(",").mapNotNull { it.trim().toFloatOrNull() }
-                } else emptyList()
-            }
-            // Segmented rendering is only meaningful while multiple sockets are actually active.
-            // Single-connection / merging phases fall back to the plain determinate bar.
-            val showSegments = activeConnections > 1 && segments.size > 1
-
-            if (showSegments) {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(1.dp)
-                ) {
-                    segments.forEach { segProgress ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(trackColor)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(segProgress.coerceIn(0f, 1f))
-                                    .background(accentColor)
-                            )
-                        }
-                    }
-                }
-            } else {
-                val clampedProgress = (progressPercent / 100f).coerceIn(0f, 1f)
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(clampedProgress)
-                        .background(accentColor, barShape)
-                )
-            }
-        }
-    }
-}
-
-private enum class BadgeTone { RESOLUTION, NEUTRAL, SUBTITLE }
+private enum class MetaBadgeTone { RESOLUTION, NEUTRAL }
 
 private data class TaskBadgeItem(
     val text: String,
-    val tone: BadgeTone = BadgeTone.NEUTRAL
+    val tone: MetaBadgeTone = MetaBadgeTone.NEUTRAL
 )
+
+private data class CardStatusVisual(
+    val overlayText: String,
+    val badgeBackground: Color,
+    val badgeContent: Color,
+    val emphasisColor: Color,
+    val progressColor: Color
+)
+
+private fun formatCardPercent(progressPercent: Float): String {
+    val value = if (progressPercent > 0f && progressPercent < 1f) {
+        String.format(Locale.US, "%.1f", progressPercent)
+    } else {
+        progressPercent.toInt().toString()
+    }
+    return "$value%"
+}
 
 private fun normalizeVideoCodecLabel(raw: String?): String? {
     val value = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
@@ -592,16 +513,9 @@ private fun normalizeAudioCodecLabel(raw: String?): String? {
     }
 }
 
-private fun buildTaskQualityBadges(
-    task: DownloadTaskEntity,
-    compactAudio: Boolean,
-    includeSize: Boolean = false
-): List<TaskBadgeItem> {
-    val items = mutableListOf<TaskBadgeItem>()
+private fun resolveTaskAudioCodecLabel(task: DownloadTaskEntity): String? {
     val selector = task.formatSelector
-
-    val audioBitrate = task.mergeAudioBitrateKbps?.takeIf { it > 0 }?.let { "${it}k" }
-    val audioCodec = normalizeAudioCodecLabel(task.directAudioCodec)
+    return normalizeAudioCodecLabel(task.directAudioCodec)
         ?: if (task.isAudioOnly) normalizeAudioCodecLabel(task.outputExt) else null
         ?: normalizeAudioCodecLabel(task.mergeAudioExtension)
         ?: when {
@@ -609,127 +523,351 @@ private fun buildTaskQualityBadges(
             selector.contains("[ext=m4a]", ignoreCase = true) || selector.contains("mp4a", ignoreCase = true) -> "AAC"
             else -> null
         }
+}
+
+private fun resolveTaskVideoCodecLabel(task: DownloadTaskEntity): String? {
+    val selector = task.formatSelector
+    return normalizeVideoCodecLabel(task.directVideoCodec)
+        ?: normalizeVideoCodecLabel(task.videoCodecPreference)
+        ?: when {
+            selector.contains("vcodec^=av01", ignoreCase = true) -> "AV1"
+            selector.contains("vcodec^=vp9", ignoreCase = true) || selector.contains("vcodec^=vp09", ignoreCase = true) -> "VP9"
+            selector.contains("vcodec^=avc", ignoreCase = true) -> "H.264"
+            selector.contains("vcodec^=hev", ignoreCase = true) || selector.contains("vcodec^=hvc", ignoreCase = true) -> "H.265"
+            else -> null
+        }
+}
+
+private fun buildCardMetaBadges(
+    task: DownloadTaskEntity,
+    includeVideoCodec: Boolean,
+    includeAudio: Boolean
+): List<TaskBadgeItem> {
+    val audioBitrate = task.mergeAudioBitrateKbps?.takeIf { it > 0 }?.let { "${it}k" }
+    val audioCodec = resolveTaskAudioCodecLabel(task)
 
     if (task.isAudioOnly) {
-        if (compactAudio && audioBitrate != null && audioCodec != null) {
-            items += TaskBadgeItem("$audioBitrate $audioCodec")
-        } else {
-            audioBitrate?.let { items += TaskBadgeItem(it) }
-            audioCodec?.let { items += TaskBadgeItem(it) }
+        val combined = when {
+            audioBitrate != null && audioCodec != null -> "$audioBitrate $audioCodec"
+            audioBitrate != null -> audioBitrate
+            audioCodec != null -> audioCodec
+            else -> task.outputExt.uppercase().takeIf { it.isNotBlank() }
         }
-        if (items.isEmpty() && task.outputExt.isNotBlank()) {
-            items += TaskBadgeItem(task.outputExt.uppercase())
-        }
-    } else {
-        task.targetHeight?.takeIf { it > 0 }?.let {
-            items += TaskBadgeItem("${it}p", BadgeTone.RESOLUTION)
-        }
-        val videoCodec = normalizeVideoCodecLabel(task.directVideoCodec)
-            ?: normalizeVideoCodecLabel(task.videoCodecPreference)
-            ?: when {
-                selector.contains("vcodec^=av01", ignoreCase = true) -> "AV1"
-                selector.contains("vcodec^=vp9", ignoreCase = true) || selector.contains("vcodec^=vp09", ignoreCase = true) -> "VP9"
-                selector.contains("vcodec^=avc", ignoreCase = true) -> "H.264"
-                selector.contains("vcodec^=hev", ignoreCase = true) || selector.contains("vcodec^=hvc", ignoreCase = true) -> "H.265"
-                else -> null
-            }
-        videoCodec?.let { items += TaskBadgeItem(it) }
-
-        if (compactAudio && audioBitrate != null && audioCodec != null) {
-            items += TaskBadgeItem("$audioBitrate $audioCodec")
-        } else {
-            audioBitrate?.let { items += TaskBadgeItem(it) }
-            audioCodec?.let { items += TaskBadgeItem(it) }
-        }
-        if (task.embedSubtitles || task.saveSubtitleFile) {
-            items += TaskBadgeItem("SUB", BadgeTone.SUBTITLE)
-        }
+        return listOfNotNull(combined?.let { TaskBadgeItem(it) })
     }
 
-    if (includeSize && task.totalBytes > 0L) {
-        formatBytes(task.totalBytes).takeIf { it.isNotBlank() }?.let {
-            items += TaskBadgeItem(it)
+    val items = mutableListOf<TaskBadgeItem>()
+    task.targetHeight?.takeIf { it > 0 }?.let {
+        items += TaskBadgeItem("${it}p", MetaBadgeTone.RESOLUTION)
+    }
+    if (includeVideoCodec) {
+        resolveTaskVideoCodecLabel(task)?.let { items += TaskBadgeItem(it) }
+    }
+    if (includeAudio) {
+        val combined = when {
+            audioBitrate != null && audioCodec != null -> "$audioBitrate $audioCodec"
+            audioBitrate != null -> audioBitrate
+            audioCodec != null -> audioCodec
+            else -> null
         }
+        combined?.let { items += TaskBadgeItem(it) }
     }
     return items
 }
 
+private fun estimateBadgeRowWidthDp(badges: List<TaskBadgeItem>): Float {
+    if (badges.isEmpty()) return 0f
+    val badgesWidth = badges.sumOf { it.text.length * 6.6 + 8.0 }
+    val gaps = (badges.size - 1) * 4.0
+    return (badgesWidth + gaps).toFloat()
+}
+
+private fun chooseCardMetaBadges(task: DownloadTaskEntity, maxWidthDp: Float): List<TaskBadgeItem> {
+    if (task.isAudioOnly) return buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true)
+    val attempts = listOf(
+        buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true),
+        buildCardMetaBadges(task, includeVideoCodec = false, includeAudio = true),
+        buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = false),
+        buildCardMetaBadges(task, includeVideoCodec = false, includeAudio = false)
+    )
+    return attempts.firstOrNull { estimateBadgeRowWidthDp(it) <= maxWidthDp } ?: attempts.last()
+}
+
 @Composable
 private fun OutlinedMetaBadge(item: TaskBadgeItem) {
-    val (bg, border, textColor) = when (item.tone) {
-        BadgeTone.RESOLUTION -> Triple(
-            Color(0xFF131626),
-            Color(0xFF4A558F),
-            Color(0xFFB7C4FF)
-        )
-        BadgeTone.SUBTITLE -> Triple(
-            Color(0xFF1D170C),
-            Color(0xFFD08F28),
-            Color(0xFFF3C64E)
-        )
-        BadgeTone.NEUTRAL -> Triple(
-            Color(0xFF14161D),
-            Color(0xFF4E5361),
-            Color(0xFFD4D8E1)
-        )
+    val theme = AppTheme.colors
+    val (bg, borderColor, textColor) = when (item.tone) {
+        MetaBadgeTone.RESOLUTION -> if (theme.isDark) {
+            Triple(Color(0xFF131626), Color(0xFF4A558F), Color(0xFFB7C4FF))
+        } else {
+            Triple(Color(0xFFEEF2FF), Color(0xFFB8C4F5), Color(0xFF3D4C99))
+        }
+        MetaBadgeTone.NEUTRAL -> if (theme.isDark) {
+            Triple(Color(0xFF14161D), Color(0xFF4E5361), Color(0xFFD4D8E1))
+        } else {
+            Triple(Color(0xFFF3F4F8), Color(0xFFD4D8E2), Color(0xFF4B5263))
+        }
     }
-    Surface(
-        color = bg,
-        shape = RoundedCornerShape(5.dp),
-        border = BorderStroke(1.dp, border)
+    Box(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
     ) {
         Text(
             text = item.text,
             color = textColor,
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+            softWrap = false
         )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TaskQualityBadgeRow(
+private fun CardMetaBadgeRow(
     task: DownloadTaskEntity,
-    statusBadge: (@Composable () -> Unit)? = null,
-    includeSize: Boolean = false
+    modifier: Modifier = Modifier
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val separateBadges = remember(task, includeSize) {
-            buildTaskQualityBadges(task, compactAudio = false, includeSize = includeSize)
+    BoxWithConstraints(modifier = modifier) {
+        val badges = remember(task, maxWidth.value) {
+            chooseCardMetaBadges(task, maxWidth.value)
         }
-        val estimatedWidthDp = remember(separateBadges, statusBadge != null) {
-            val statusWidth = if (statusBadge != null) 56f else 0f
-            val badgesWidth = separateBadges.sumOf { (it.text.length * 6.2 + 12.0 + 4.0) }.toFloat()
-            statusWidth + badgesWidth
-        }
-        val badges = remember(task, includeSize, estimatedWidthDp, maxWidth) {
-            if (estimatedWidthDp > maxWidth.value && !task.isAudioOnly) {
-                buildTaskQualityBadges(task, compactAudio = true, includeSize = includeSize)
-            } else {
-                separateBadges
-            }
-        }
-        FlowRow(
+        Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            if (statusBadge != null) {
-                Box(modifier = Modifier.align(Alignment.CenterVertically)) {
-                    statusBadge()
-                }
-            }
             badges.forEach { badge ->
-                Box(modifier = Modifier.align(Alignment.CenterVertically)) {
-                    OutlinedMetaBadge(badge)
-                }
+                OutlinedMetaBadge(badge)
             }
         }
     }
 }
+
+@Composable
+private fun CardActionButton(
+    onClick: () -> Unit,
+    contentDescription: String,
+    tint: Color,
+    iconSize: Dp,
+    icon: ImageVector
+) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(iconSize)
+        )
+    }
+}
+
+private val englishSubtitleLanguageRegex = Regex("^en(?:-|$)", RegexOption.IGNORE_CASE)
+
+/**
+ * Resolution confirmed a usable English caption track for this task. Prefers manual English,
+ * falls back to auto-generated English only when the user allows automatic captions. Mirrors
+ * the stored-track eligibility rules in SubtitleFetcher so the badge never promises a subtitle
+ * that the task cannot use.
+ */
+private fun hasConfirmedEnglishSubtitleTrack(task: DownloadTaskEntity): Boolean {
+    if (task.subtitleUrl.isNullOrBlank()) return false
+    val language = task.subtitleLanguage?.trim().orEmpty()
+    if (language.isNotEmpty() && !englishSubtitleLanguageRegex.containsMatchIn(language)) return false
+    if (task.subtitleIsAuto && !task.writeAutoSubtitles) return false
+    return true
+}
+
+/**
+ * Active-task + verified SUB badge:
+ * - Never shown for audio-only tasks.
+ * - While the task is queued/active/paused it is shown only when subtitles were requested AND
+ *   resolution already confirmed a real (manual or allowed auto-generated) English caption
+ *   track (stored subtitleUrl/subtitleLanguage). Merely ticking the subtitle option on a video
+ *   with no usable track does not show SUB.
+ * - Once the task reaches a terminal state (completed/failed/cancelled), it is shown only when
+ *   [DownloadTaskEntity.subtitlesAttached] proves a subtitle was actually embedded in the media
+ *   or exported as a validated .vtt sidecar.
+ */
+private fun shouldShowSubtitleBadge(task: DownloadTaskEntity): Boolean {
+    if (task.isAudioOnly) return false
+    val isTerminal = task.status == TaskStatus.COMPLETED ||
+        task.status == TaskStatus.FAILED ||
+        task.status == TaskStatus.CANCELLED
+    if (isTerminal) return task.subtitlesAttached
+    if (task.subtitlesAttached) return true
+    val wantsSubtitles = task.embedSubtitles || task.saveSubtitleFile
+    return wantsSubtitles && hasConfirmedEnglishSubtitleTrack(task)
+}
+
+@Composable
+private fun DownloadThumbnail(
+    task: DownloadTaskEntity,
+    overlayText: String,
+    overlayBackground: Color,
+    overlayContent: Color
+) {
+    Box(
+        modifier = Modifier
+            .size(width = 128.dp, height = 72.dp)
+            .clip(RoundedCornerShape(10.dp))
+    ) {
+        AsyncThumbnailImage(
+            url = task.thumbnailUrl,
+            videoId = task.videoId,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(4.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(overlayBackground)
+                .padding(horizontal = 6.dp, vertical = 1.dp)
+        ) {
+            Text(
+                text = overlayText,
+                color = overlayContent,
+                fontSize = 10.5.sp,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        if (shouldShowSubtitleBadge(task)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color(0xFF0F0F11))
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            ) {
+                Text(
+                    text = "SUB",
+                    color = Color(0xFFF2C14E),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskTitle(
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    val theme = AppTheme.colors
+    Text(
+        text = title,
+        fontWeight = FontWeight.Medium,
+        fontSize = 13.sp,
+        lineHeight = 17.sp,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+        color = theme.textPrimary,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun CompletedSizeChip(label: String) {
+    val theme = AppTheme.colors
+    val bg = if (theme.isDark) Color(0xFF14161D) else Color(0xFFF3F4F8)
+    val borderColor = if (theme.isDark) Color(0xFF4E5361) else Color(0xFFD4D8E2)
+    val textColor = if (theme.isDark) Color(0xFFD4D8E1) else Color(0xFF4B5263)
+    Box(
+        modifier = Modifier
+            .height(18.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = textColor,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun CardProgressBar(
+    progressPercent: Float,
+    color: Color
+) {
+    val theme = AppTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(4.dp)
+            .background(theme.dividerColor)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth((progressPercent / 100f).coerceIn(0f, 1f))
+                .height(4.dp)
+                .background(color)
+        )
+    }
+}
+
+private fun compactSpeedLabel(raw: String): String {
+    val trimmed = raw.trim()
+    val first = trimmed.substringBefore("•").trim()
+    return if (first.isNotBlank()) first else trimmed
+}
+
+private fun resolveStageOverlayLabel(speedText: String, elapsedMs: Long): String {
+    val cleaned = speedText.trim().trimEnd('.', '…').trim()
+    val lower = cleaned.lowercase(Locale.US)
+    return when {
+        lower.contains("merg") -> "Merging"
+        lower.contains("subtit") -> "Subtitles"
+        lower.contains("retry") -> "Retrying"
+        lower.contains("resum") -> "Resuming"
+        lower.contains("connect") -> "Connecting"
+        lower.contains("prepar") -> "Preparing"
+        lower.contains("extract") -> "Extracting"
+        lower.contains("finish") -> "Finishing"
+        lower.contains("start") -> "Starting"
+        lower.startsWith("downloading") -> if (elapsedMs < 5_000L) "Connecting" else "Preparing"
+        cleaned.isBlank() || lower.startsWith("yt-dlp") -> if (elapsedMs < 5_000L) "Connecting" else "Preparing"
+        else -> cleaned.take(16).replaceFirstChar { it.titlecase(Locale.US) }
+    }
+}
+
+private fun taskFailureReason(errorMessage: String?): String {
+    val reason = errorMessage
+        ?.lineSequence()
+        ?.map { it.trim().replace(Regex("^ERROR:\\s*", RegexOption.IGNORE_CASE), "").trim() }
+        ?.lastOrNull { it.isNotBlank() && !it.startsWith("WARNING:", ignoreCase = true) }
+        ?.takeIf { !it.equals("Download failed", ignoreCase = true) }
+    return reason?.take(180) ?: "Download interrupted – tap retry"
+}
+
+private fun queuedEmphasisColor(theme: AppThemePalette): Color =
+    if (theme.isDark) Color(0xFFC4C4CC) else theme.textSecondary
 
 @Composable
 fun DownloadCard(
@@ -741,31 +879,8 @@ fun DownloadCard(
     onCopyDebug: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    val hasActualTransfer = task.progressPercent > 0.1f ||
-            task.downloadedBytes > 0L ||
-            task.speedText.contains("/s", ignoreCase = true) ||
-            task.status == TaskStatus.MERGING
-
-    val isConnecting = (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.PENDING || task.status == TaskStatus.EXPANDING) &&
-            !hasActualTransfer
-
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(isConnecting) {
-        if (isConnecting) {
-            while (true) {
-                delay(1000L)
-                nowMs = System.currentTimeMillis()
-            }
-        }
-    }
-    val elapsedMs = nowMs - task.createdAt
-    val downloadedStr = formatBytes(task.downloadedBytes)
-    val totalStr = if (task.totalBytes > 0L) formatBytes(task.totalBytes) else ""
-    val sizeProgressStr = if (totalStr.isNotEmpty() && downloadedStr.isNotEmpty()) {
-        "$downloadedStr / $totalStr"
-    } else if (downloadedStr.isNotEmpty()) {
-        downloadedStr
-    } else ""
+    val theme = AppTheme.colors
+    val accent = AppTheme.accent
 
     val sanitizedSpeed = task.speedText.let { text ->
         when {
@@ -773,219 +888,304 @@ fun DownloadCard(
             text.contains("merger", ignoreCase = true) ||
             text.contains("mux", ignoreCase = true) ||
             text.contains("-c copy", ignoreCase = true) -> ""
-            else -> text
+            else -> text.trim()
         }
     }
+    val speedLooksLikeTransfer = sanitizedSpeed.contains("/s", ignoreCase = true)
+    val speedLooksLikeStage = sanitizedSpeed.isNotBlank() && !speedLooksLikeTransfer
+    val isPreparingPhase = (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.EXPANDING) &&
+        !speedLooksLikeTransfer
 
-    val statusDisplayText = when {
-        task.status == TaskStatus.MERGING -> "Merging audio and video..."
-        task.status == TaskStatus.PAUSED -> "Paused"
-        task.status == TaskStatus.FAILED -> {
-            val reason = task.errorMessage
-                ?.lineSequence()
-                ?.map { it.trim().replace(Regex("^ERROR:\\s*", RegexOption.IGNORE_CASE), "").trim() }
-                ?.lastOrNull { it.isNotBlank() && !it.startsWith("WARNING:", ignoreCase = true) }
-                ?.takeIf { !it.equals("Download failed", ignoreCase = true) }
-            if (reason != null) "Failed: ${reason.take(140)}" else "Download interrupted • Tap retry"
-        }
-        isConnecting -> {
-            val totalSuffix = if (totalStr.isNotEmpty()) " • $totalStr" else ""
-            // Surface the engine's real stage and how long we've been waiting instead of flipping
-            // between generic labels or a fake "Downloading 0%".
-            val stage = sanitizedSpeed.trim().trimEnd('.')
-            val baseLabel = when {
-                task.status == TaskStatus.PENDING -> if (elapsedMs < 1_000L) "Starting queue" else "Queued"
-                stage.isNotBlank() &&
-                    !stage.equals("Connecting", ignoreCase = true) &&
-                    !stage.equals("Downloading", ignoreCase = true) -> stage
-                elapsedMs < 5000L -> "Connecting"
-                else -> "Preparing download"
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isPreparingPhase) {
+        if (isPreparingPhase) {
+            while (true) {
+                delay(1000L)
+                nowMs = System.currentTimeMillis()
             }
-            "$baseLabel$totalSuffix... (${formatElapsedWait(elapsedMs)})"
-        }
-        else -> {
-            // Never print a bare "0%" once real bytes are flowing: sub-1% progress is rounded
-            // with one decimal so the label cannot be mistaken for a fake "Downloading 0%".
-            val pctValue = if (task.progressPercent > 0f && task.progressPercent < 1f) {
-                String.format(java.util.Locale.US, "%.1f", task.progressPercent)
-            } else {
-                task.progressPercent.toInt().toString()
-            }
-            val pct = "$pctValue%"
-            val parts = mutableListOf<String>()
-            if (sizeProgressStr.isNotEmpty()) parts.add(sizeProgressStr)
-            parts.add("($pct)")
-            if (sanitizedSpeed.isNotBlank()) parts.add(sanitizedSpeed)
-            parts.filter { it.isNotBlank() }.joinToString(" • ")
         }
     }
+    val elapsedMs = (nowMs - task.createdAt).coerceAtLeast(0L)
 
-    val theme = AppTheme.colors
-    val accent = AppTheme.accent
+    val overlayText = when (task.status) {
+        TaskStatus.PENDING ->
+            if (task.progressPercent > 0f) "Queued ${formatCardPercent(task.progressPercent)}" else "Queued"
+        TaskStatus.PAUSED ->
+            if (task.progressPercent > 0f) "Paused ${formatCardPercent(task.progressPercent)}" else "Paused"
+        TaskStatus.FAILED -> "Failed"
+        TaskStatus.MERGING -> "Merging"
+        TaskStatus.DOWNLOADING, TaskStatus.EXPANDING -> when {
+            speedLooksLikeTransfer -> "↓ ${formatCardPercent(task.progressPercent)}"
+            speedLooksLikeStage -> resolveStageOverlayLabel(sanitizedSpeed, elapsedMs)
+            else -> resolveStageOverlayLabel("", elapsedMs)
+        }
+        TaskStatus.COMPLETED -> "✓ Done"
+        TaskStatus.CANCELLED -> "Cancelled"
+    }
+
+    val pausedText = if (theme.isDark) Color(0xFFF2C14E) else Color(0xFF9A6A00)
+    val pausedBar = if (theme.isDark) Color(0xFFF2C14E) else Color(0xFFD99A1C)
+
+    val statusVisual = when (task.status) {
+        TaskStatus.PENDING -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = Color(0xFFC4C4CC),
+            badgeContent = Color(0xFF0F0F11),
+            emphasisColor = queuedEmphasisColor(theme),
+            progressColor = Color(0xFF77777F)
+        )
+        TaskStatus.PAUSED -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = Color(0xFFF2C14E),
+            badgeContent = Color(0xFF0F0F11),
+            emphasisColor = pausedText,
+            progressColor = pausedBar
+        )
+        TaskStatus.FAILED -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = Color(0xFFFF8A7A),
+            badgeContent = Color(0xFF0F0F11),
+            emphasisColor = theme.errorRed,
+            progressColor = theme.errorRed
+        )
+        TaskStatus.COMPLETED -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = Color(0xFF5FD6A4),
+            badgeContent = Color(0xFF0F0F11),
+            emphasisColor = theme.successGreen,
+            progressColor = theme.successGreen
+        )
+        TaskStatus.CANCELLED -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = Color(0xFFC4C4CC),
+            badgeContent = Color(0xFF0F0F11),
+            emphasisColor = queuedEmphasisColor(theme),
+            progressColor = Color(0xFF77777F)
+        )
+        TaskStatus.DOWNLOADING, TaskStatus.EXPANDING, TaskStatus.MERGING -> CardStatusVisual(
+            overlayText = overlayText,
+            badgeBackground = accent.color,
+            badgeContent = accent.text,
+            emphasisColor = accent.color,
+            progressColor = accent.color
+        )
+    }
+
+    val isFailed = task.status == TaskStatus.FAILED
+    val cardShape = RoundedCornerShape(16.dp)
+    val cardBorder = if (isFailed) {
+        if (theme.isDark) Color(0xFF5A2E2C) else theme.errorRed.copy(alpha = 0.35f)
+    } else {
+        theme.dividerColor
+    }
+    val failureBoxBg = if (theme.isDark) Color(0xFF33201F) else theme.errorRed.copy(alpha = 0.08f)
+    val failureBoxText = if (theme.isDark) Color(0xFFFFC2BA) else Color(0xFF9B2C22)
+
+    val downloadedStr = if (task.downloadedBytes > 0L) formatBytes(task.downloadedBytes) else "0 B"
+    val totalStr = if (task.totalBytes > 0L) formatBytes(task.totalBytes) else ""
+    val sizeProgressText = when {
+        totalStr.isNotEmpty() -> "$downloadedStr / $totalStr"
+        task.downloadedBytes > 0L -> downloadedStr
+        else -> ""
+    }
+
+    val rightSideBottomText = when {
+        isFailed -> ""
+        speedLooksLikeTransfer && sanitizedSpeed.isNotBlank() -> compactSpeedLabel(sanitizedSpeed)
+        isPreparingPhase -> formatElapsedWait(elapsedMs)
+        else -> ""
+    }
 
     Surface(
         color = theme.cardBg,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, theme.dividerColor),
+        shape = cardShape,
+        border = BorderStroke(1.dp, cardBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+        ) {
+            Column(
+                modifier = Modifier.padding(
+                    start = 8.dp,
+                    end = 8.dp,
+                    top = 10.dp,
+                    bottom = if (isFailed) 8.dp else 4.dp
+                )
             ) {
-                // Video thumbnail (redundant resolution overlay removed in favor of badge row)
-                Box(modifier = Modifier.size(width = 68.dp, height = 46.dp)) {
-                    AsyncThumbnailImage(
-                        url = task.thumbnailUrl,
-                        videoId = task.videoId,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DownloadThumbnail(
+                        task = task,
+                        overlayText = statusVisual.overlayText,
+                        overlayBackground = statusVisual.badgeBackground,
+                        overlayContent = statusVisual.badgeContent
                     )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(72.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TaskTitle(title = task.title)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(18.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                when {
+                                    isFailed -> Text(
+                                        text = "Not saved",
+                                        color = theme.errorRed,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    sizeProgressText.isNotEmpty() -> Text(
+                                        text = sizeProgressText,
+                                        color = statusVisual.emphasisColor,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            if (rightSideBottomText.isNotBlank()) {
+                                val isTransferring = speedLooksLikeTransfer
+                                Text(
+                                    text = rightSideBottomText,
+                                    color = if (isTransferring) theme.textPrimary else theme.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isTransferring) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    val statusColor = when (task.status) {
-                        TaskStatus.DOWNLOADING -> accent.color
-                        TaskStatus.MERGING -> theme.successGreen
-                        TaskStatus.PAUSED -> theme.textSecondary
-                        TaskStatus.FAILED -> theme.errorRed
-                        else -> theme.textSecondary
-                    }
-                    val statusLabel = when (task.status) {
-                        TaskStatus.DOWNLOADING -> if (isConnecting) "CONNECTING" else "DOWNLOADING"
-                        TaskStatus.MERGING -> "MERGING"
-                        TaskStatus.PAUSED -> "PAUSED"
-                        TaskStatus.EXPANDING -> "EXPANDING"
-                        TaskStatus.FAILED -> "FAILED"
-                        else -> "QUEUED"
-                    }
-
-                    TaskQualityBadgeRow(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CardMetaBadgeRow(
                         task = task,
-                        statusBadge = {
-                            Text(
-                                text = statusLabel,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = statusColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier
-                                    .background(statusColor.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 4.dp)
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        when (task.status) {
+                            TaskStatus.PAUSED -> CardActionButton(
+                                onClick = onResume,
+                                contentDescription = "Resume",
+                                tint = pausedText,
+                                iconSize = 22.dp,
+                                icon = Icons.Default.PlayArrow
+                            )
+                            TaskStatus.FAILED -> CardActionButton(
+                                onClick = onResume,
+                                contentDescription = "Retry",
+                                tint = accent.color,
+                                iconSize = 21.dp,
+                                icon = Icons.Default.Refresh
+                            )
+                            else -> CardActionButton(
+                                onClick = onPause,
+                                contentDescription = "Pause",
+                                tint = accent.color,
+                                iconSize = 20.dp,
+                                icon = Icons.Default.Pause
                             )
                         }
-                    )
 
-                    Spacer(modifier = Modifier.height(5.dp))
-
-                    Text(
-                        text = task.title,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        lineHeight = 16.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        color = theme.textPrimary,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // IDM-Style Multi-Connection Turbo Progress Bar (Zero stop dot artifact)
-            IdmMultiConnectionProgressBar(
-                progressPercent = task.progressPercent,
-                isConnecting = isConnecting,
-                activeConnections = task.activeConnections,
-                segmentProgressCsv = task.segmentProgressCsv,
-                accentColor = accent.color,
-                trackColor = theme.pillTrackBg
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Status, Speed & ETA
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = statusDisplayText,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = theme.textSecondary,
-                    maxLines = if (task.status == TaskStatus.FAILED) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                if (!isConnecting && task.etaSeconds > 0) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "ETA ${formatEta(task.etaSeconds)}",
-                        fontSize = 11.sp,
-                        color = theme.textSecondary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Dedicated right-aligned action row so icons never crowd the title or status text
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (task.status == TaskStatus.DOWNLOADING || task.status == TaskStatus.MERGING) {
-                    IconButton(onClick = onPause, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.Pause, contentDescription = "Pause", tint = accent.color, modifier = Modifier.size(18.dp))
-                    }
-                } else if (task.status == TaskStatus.PAUSED || task.status == TaskStatus.FAILED) {
-                    IconButton(onClick = onResume, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            if (task.status == TaskStatus.FAILED) Icons.Default.Refresh else Icons.Default.PlayArrow,
-                            contentDescription = "Resume",
+                        CardActionButton(
+                            onClick = onOpenYouTube,
+                            contentDescription = "Watch",
                             tint = accent.color,
-                            modifier = Modifier.size(18.dp)
+                            iconSize = 22.dp,
+                            icon = Icons.Default.SmartDisplay
                         )
-                    }
-                }
-                IconButton(onClick = onOpenYouTube, modifier = Modifier.size(30.dp)) {
-                    Icon(
-                        Icons.Default.SmartDisplay,
-                        contentDescription = "Open on YouTube",
-                        tint = accent.color,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Cancel", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
-                }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Copy debug", fontSize = 12.sp) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyDebug()
+
+                        CardActionButton(
+                            onClick = onCancel,
+                            contentDescription = "Cancel",
+                            tint = theme.textSecondary,
+                            iconSize = 20.dp,
+                            icon = Icons.Default.Close
+                        )
+
+                        Box {
+                            CardActionButton(
+                                onClick = { menuExpanded = true },
+                                contentDescription = "More options",
+                                tint = theme.textSecondary,
+                                iconSize = 20.dp,
+                                icon = Icons.Default.MoreVert
+                            )
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Copy debug", fontSize = 12.sp) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onCopyDebug()
+                                    }
+                                )
                             }
+                        }
+                    }
+                }
+
+                if (isFailed) {
+                    val reason = taskFailureReason(task.errorMessage)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(failureBoxBg)
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = reason,
+                            color = failureBoxText,
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+            }
+
+            if (!isFailed && task.status != TaskStatus.COMPLETED) {
+                Box(modifier = Modifier.align(Alignment.BottomCenter)) {
+                    CardProgressBar(
+                        progressPercent = task.progressPercent,
+                        color = statusVisual.progressColor
+                    )
                 }
             }
         }
@@ -1004,101 +1204,122 @@ fun CompletedDownloadCard(
     val accent = AppTheme.accent
     var menuExpanded by remember { mutableStateOf(false) }
 
+    val sizeLabel = when {
+        task.totalBytes > 0L -> formatBytes(task.totalBytes)
+        task.downloadedBytes > 0L -> formatBytes(task.downloadedBytes)
+        else -> "Saved"
+    }
+
+    val cardShape = RoundedCornerShape(16.dp)
+
     Surface(
         color = theme.cardBg,
-        shape = RoundedCornerShape(16.dp),
+        shape = cardShape,
         border = BorderStroke(1.dp, theme.dividerColor),
         modifier = Modifier
             .fillMaxWidth()
             .clickable { onOpen() }
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+        ) {
+            Column(
+                modifier = Modifier.padding(
+                    start = 8.dp,
+                    end = 8.dp,
+                    top = 10.dp,
+                    bottom = 0.dp
+                )
             ) {
-                Box(modifier = Modifier.size(width = 68.dp, height = 46.dp)) {
-                    AsyncThumbnailImage(
-                        url = task.thumbnailUrl,
-                        videoId = task.videoId,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(8.dp))
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(2.dp)
-                            .background(theme.successGreen, RoundedCornerShape(4.dp))
-                            .padding(horizontal = 4.dp, vertical = 1.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = "Completed",
-                            tint = Color.White,
-                            modifier = Modifier.size(10.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = task.title,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        lineHeight = 16.sp,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        color = theme.textPrimary,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(5.dp))
-                    TaskQualityBadgeRow(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DownloadThumbnail(
                         task = task,
-                        includeSize = true
+                        overlayText = "✓ Done",
+                        overlayBackground = Color(0xFF5FD6A4),
+                        overlayContent = Color(0xFF0F0F11)
                     )
-                }
-            }
 
-            Spacer(modifier = Modifier.height(4.dp))
-
-            // Dedicated right-aligned action row so icons never crowd the title or badges
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onOpen, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.FileOpen, contentDescription = "Open", tint = accent.color, modifier = Modifier.size(18.dp))
-                }
-                IconButton(onClick = onOpenYouTube, modifier = Modifier.size(30.dp)) {
-                    Icon(
-                        Icons.Default.SmartDisplay,
-                        contentDescription = "Open on YouTube",
-                        tint = accent.color,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = theme.textSecondary, modifier = Modifier.size(16.dp))
-                }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = theme.textSecondary, modifier = Modifier.size(18.dp))
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(72.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Copy debug", fontSize = 12.sp) },
-                            onClick = {
-                                menuExpanded = false
-                                onCopyDebug()
-                            }
+                        TaskTitle(title = task.title)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(18.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CompletedSizeChip(label = sizeLabel)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CardMetaBadgeRow(
+                        task = task,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 4.dp)
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CardActionButton(
+                            onClick = onOpen,
+                            contentDescription = "Open file",
+                            tint = accent.color,
+                            iconSize = 21.dp,
+                            icon = Icons.Default.FileOpen
                         )
+                        CardActionButton(
+                            onClick = onOpenYouTube,
+                            contentDescription = "Watch",
+                            tint = accent.color,
+                            iconSize = 22.dp,
+                            icon = Icons.Default.SmartDisplay
+                        )
+                        CardActionButton(
+                            onClick = onDelete,
+                            contentDescription = "Delete",
+                            tint = theme.textSecondary,
+                            iconSize = 20.dp,
+                            icon = Icons.Default.Delete
+                        )
+                        Box {
+                            CardActionButton(
+                                onClick = { menuExpanded = true },
+                                contentDescription = "More options",
+                                tint = theme.textSecondary,
+                                iconSize = 20.dp,
+                                icon = Icons.Default.MoreVert
+                            )
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Copy debug", fontSize = 12.sp) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onCopyDebug()
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }

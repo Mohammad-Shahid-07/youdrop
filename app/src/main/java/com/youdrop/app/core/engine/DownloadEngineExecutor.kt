@@ -723,6 +723,12 @@ object DownloadEngineExecutor {
                     val embeddedFile = embed.file
                     if (embed.success && embeddedFile != null && embeddedFile.exists() && embeddedFile.length() > 0L) {
                         diag("subtitle", "embed success ($sourceLabel) file=${embeddedFile.name} bytes=${embeddedFile.length()}")
+                        runCatching {
+                            AppDatabase.getInstance(context).downloadDao()
+                                .setSubtitlesAttached(task.id, true)
+                        }.onFailure { error ->
+                            Timber.w(error, "Could not persist subtitle-attached flag for task %s", task.id)
+                        }
                         return embeddedFile
                     }
                     // Subtitle failures are strictly non-fatal: keep the finished, merged media.

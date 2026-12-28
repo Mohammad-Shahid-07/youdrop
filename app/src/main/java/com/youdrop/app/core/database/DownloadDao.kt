@@ -220,7 +220,11 @@ interface DownloadDao {
     @Query("UPDATE download_tasks SET status = 'FAILED', errorMessage = :error, updatedAt = :updatedAt WHERE id = :id")
     suspend fun markFailed(id: String, error: String, updatedAt: Long = System.currentTimeMillis())
 
-    @Query("UPDATE download_tasks SET status = 'PENDING', progressPercent = 0.0, downloadedBytes = 0, speedText = '', activeConnections = 0, segmentProgressCsv = '', errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id")
+    /** Records that a subtitle was actually attached (embedded or sidecar exported). */
+    @Query("UPDATE download_tasks SET subtitlesAttached = :attached, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setSubtitlesAttached(id: String, attached: Boolean, updatedAt: Long = System.currentTimeMillis()): Int
+
+    @Query("UPDATE download_tasks SET status = 'PENDING', progressPercent = 0.0, downloadedBytes = 0, speedText = '', activeConnections = 0, segmentProgressCsv = '', errorMessage = NULL, subtitlesAttached = 0, updatedAt = :updatedAt WHERE id = :id")
     suspend fun resetForRetry(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
     @Query("DELETE FROM download_tasks WHERE id = :id")

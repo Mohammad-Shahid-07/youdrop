@@ -66,6 +66,9 @@ data class DownloadTaskEntity(
     val subtitleLanguage: String? = null,
     @ColumnInfo(defaultValue = "0")
     val subtitleIsAuto: Boolean = false,
+    /** True only after a subtitle was actually embedded in the media or its .vtt sidecar was exported. */
+    @ColumnInfo(defaultValue = "0")
+    val subtitlesAttached: Boolean = false,
     val downloadFolder: String? = null,
     val resolvedVideoStreamUrl: String? = null,
     val resolvedAudioStreamUrl: String? = null,

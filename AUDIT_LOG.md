@@ -3346,3 +3346,42 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Built `app-arm64-v8a-release.apk`: `65,081,965` bytes, SHA-256 `3173848d2470b06de6917dcf4d54d3a0c63b6e89cbf3f236298298ddcf8d6a26`.
 - Commit & push only the 5 tracked files above to `origin/v2` (`image_resizer.html` left untouched).
 - Upload `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`), leaving `v0.01` (Latest) and `v0.01-ytdlp-fix` completely untouched.
+
+
+## Audit Entry - December 28, 2026: Download Card Redesign & Verified SUB Badge State
+
+- **Date/Time**: 2026-12-28
+- **Scope**: Implement the supplied "Download cards redesign" mockup in `DownloadsScreen.kt`, align screen chrome/spacing with the mockup, and make the thumbnail `SUB` badge optimistic while active but verified against actual subtitle attachment at completion.
+
+### 1. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - Redesigned `DownloadCard` and `CompletedDownloadCard` to 16dp-radius cards with 128x72dp thumbnail, overlay status pill at top-left (`↓ 72%`, `Queued 74%`, `Paused 67%`, `✓ Done`, `Failed`), bottom-right `SUB` badge, 3-line title, size/speed row, 48dp action row with 28dp outlined quality badges (`1080p`, `H.264`, `128k Opus`), 40dp icon buttons, and full-width 4dp bottom progress bar colored by state.
+  - Stage labels (`Preparing`, `Connecting`, `Extracting`, `Subtitles`, `Retrying`, `Resuming`, `Merging`, `Starting`) are shown in the thumbnail status pill during pre-transfer/connecting phases, with elapsed wait where the speed normally appears. Speed text uses only the first segment for compactness.
+  - Failed cards use a red-tinted border, `Failed` pill, `Not saved` text, retry/watch/cancel/more actions, and a compact error box (up to 3 lines).
+  - Quality badges adapt to available width via `chooseCardMetaBadges` (drops video codec then audio when needed; single-line 28dp badges, no wrapping). Titles max 3 lines ellipsis; speed/size single-line ellipsis; card rows fixed 72dp/48dp; only the failed error box changes height up to 3 lines.
+  - Screen header/action pills/tabs restyled to match mockup (8dp horizontal padding, 44dp pill buttons, transparent scrollable tab row with 3dp accent indicator, 10dp list spacing), keeping the app's Paused tab.
+  - Added `hasConfirmedEnglishSubtitleTrack` + `shouldShowSubtitleBadge`: never for audio-only tasks; while queued/active/paused SUB requires subtitles selected AND resolution-confirmed real English caption track (`subtitleUrl` stored, English `subtitleLanguage` if present, auto-generated allowed only when `writeAutoSubtitles` is enabled - matching `SubtitleFetcher` eligibility); terminal states (completed/failed/cancelled) show SUB only when persisted `subtitlesAttached` is true.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadTaskEntity.kt`**: added `subtitlesAttached: Boolean = false` (`@ColumnInfo(defaultValue = "0")`).
+- **`app/src/main/java/com/youdrop/app/core/database/AppDatabase.kt`**: bumped Room schema to v12 with additive `MIGRATION_11_12` adding `subtitlesAttached INTEGER NOT NULL DEFAULT 0`.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`**: added `setSubtitlesAttached(id, attached)`; `resetForRetry` now clears `subtitlesAttached = 0`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: `attachSubtitlesAtEnd` persists `subtitlesAttached = true` only after `SubtitleEmbedder.embed` reports success with a non-empty output file.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**: persists `subtitlesAttached = true` only after a validated `.vtt` sidecar is successfully exported to public Downloads.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 2. Edge Cases Covered
+
+- Audio-only tasks never show SUB even if subtitle flags were accidentally set.
+- Selection of embed/sidecar alone never shows SUB: while active it also requires a resolution-confirmed English caption track in stored task fields (`subtitleUrl`, English `subtitleLanguage`, auto allowed only when enabled); videos with no caption track or auto-caption-disabled tasks show no SUB.
+- Completed/failed/cancelled tasks show SUB only when `subtitlesAttached=true`: missing English track, HTTP 429, embed failure, or sidecar export failure leaves the flag false, hiding SUB.
+- Retrying clears `subtitlesAttached`; during the retry SUB reappears only when a confirmed track was stored (and disappears again at completion if attachment fails).
+- Batch/playlist items are enqueued without per-item `subtitleUrl`, so their active cards stay SUB-free until attachment is verified at completion.
+- Existing completed tasks from before migration default to `subtitlesAttached=false` (no unverified SUB badge).
+
+### 3. Verification
+
+- Gradle `.\gradlew.bat :app:compileDebugKotlin --console=plain`: `BUILD SUCCESSFUL` after redesign, Room v12 migration, and engine/processor persistence edits (0 errors; only pre-existing deprecation warnings in unrelated files).
+- Gradle `.\gradlew.bat :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 8m 15s` (73 actionable tasks: 12 executed, 61 up-to-date; lint, R8 minify, and release packaging passed).
+- Built `app-arm64-v8a-release.apk`: `65,069,045` bytes, SHA-256 `6773d685c86248301ffe81af131cf59cf5c6fda7135bbdab159bdb75b4d14008`; verified with `apksigner` (V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`).
+- Commit & push only the 7 modified tracked files above to `origin/v2` (`image_resizer.html` left untouched).
+- Uploaded rebuilt `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`); remote asset size (`65,069,045` bytes) and checksum verified. Left `v0.01` (Latest) and `v0.01-ytdlp-fix` completely untouched.
