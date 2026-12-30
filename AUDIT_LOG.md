@@ -3515,3 +3515,86 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `git diff --check`: no whitespace errors (Git emitted only LF/CRLF normalization warnings).
 - Commit & push only the P0/P1 tracked files + new tracker/tests to `origin/v2` (`image_resizer.html` left untouched); upload rebuilt `YouDrop-v0.01-native-direct-arm64-v8a.apk` + updated `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`), leaving `v0.01` (Latest) and `v0.01-ytdlp-fix` untouched.
 - Device-level live verification of P1 logs remains pending (no Android device attached in this session).
+
+## Audit Entry - December 29, 2026: P2 Stall Recovery, Cached Partial Resume & Offline Wait/Resume
+
+### 1. Root Cause Analysis
+
+- The `100K` yt-dlp `--throttled-rate` threshold made slow CDN segments trip too early. When yt-dlp tripped it, it re-extracted the URL inside Python, losing app-level control and restarting expensive webpage/player work while usable `.part` files already existed on disk.
+- `runDownloadSession` deleted `.youdrop-ytdlp-streams.cache` at every session start, so a stall or reconnect could never reuse the already-decrypted `before_dl:` stream URLs for app-level partial resume.
+- The file is append-only (`--print-to-file` opens in append mode), so Stage 2 could read a stale Stage 1 selector line after a pause/Stage transition, or a later retry could read an old line from a previous failed attempt.
+- Offline states caused native engines or yt-dlp to exhaust their bounded retries and throw; the worker then marked the task `FAILED` instead of waiting for connectivity and resuming `.part` / `.vgstate` / yt-dlp state. Native failure cleanup also deleted resumable artifacts after ordinary network errors.
+
+### 2. Architecture & State Flow
+
+- **Stall detection**: `DownloadRecoveryPolicy.isStallLine` detects yt-dlp's `below throttle limit` / `Re-extracting data` warning. The yt-dlp progress callback sets an abort flag and calls `destroyProcessById(task.id)` without throwing on the reader thread; the session loop catches the process exit and runs `CachedStreamResumer.tryResume` against the stream cache line written by that attempt. Two cached-resume attempts (`MAX_STALL_CACHED_RESUMES = 2`) are allowed; after that yt-dlp's own normal URL re-extraction proceeds.
+- **Stream cache lifecycle**: the cache is preserved while a session is running (for stall/offline recovery and pause/resume instant resume), cleared immediately before each fresh yt-dlp attempt so stale lines from earlier attempts cannot be reused, cleared when Stage 1 fails before Stage 2 to prevent a mismatched selector resume, and cleared on successful/final media completion. Cached resume is disabled for tasks that require chapters, sponsor cutting, or audio transcoding (where raw stream handoff would bypass post-processing).
+- **Offline wait/resume**: `NetworkMonitor` probes `ConnectivityManager.activeNetwork` for `NET_CAPABILITY_INTERNET` and rejects captive portals, failing open only if the platform API errors. yt-dlp progress checks connectivity once per second, aborts cleanly when offline, waits pause/cancel-aware for network, then attempts cached resume if fresh URLs are available, otherwise reruns yt-dlp with `--continue` so existing bytes resume. Session-level retries classify transport/DNS/timeout/5xx/429/offline failures and wait offline indefinitely or back off online (max 5 attempts), preserving all partial state. Native FastDirect/JVM engines get equivalent retry loops before any cleanup, so `.part`/`.vgstate`/temp files resume from existing lengths. Waiting emits `Waiting for network...` / `Reconnecting...` progress updates; pause/cancel is checked every 500ms/200ms and task cancellation interrupts immediately.
+- **Worker safety net**: `DownloadQueueProcessor.handleJobFailure` checks connectivity and retryable network classification before marking failed; offline or transient network failures reset the running row to `PENDING` (preserving progress/partial files) and wake the loop so the executor waits and resumes instead of failing.
+- **ytdlp1/ytdlp2 player cache**: verified both stages continue using the single shared `cacheDir/ytdlp_cache` with the existing `youdrop_cache` plugin (`--plugin-dirs`) and max-2 `challenge-solver/player*.json` pruning; `playerCache before/after` diagnostics remain in place. No player-cache regression or separate-cache assumption was introduced.
+
+### 3. Code Specification
+
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadRecoveryPolicy.kt`** (new): pure JVM stall-line detector, dead-stream vs retryable-network-error classifier (exceptions + message markers incl. DNS/connect/reset/timeout/EOF/5xx/429/offline), `MAX_STALL_CACHED_RESUMES = 2`, `MAX_ONLINE_NETWORK_RETRIES = 5`.
+- **`app/src/main/java/com/youdrop/app/core/network/NetworkMonitor.kt`** (new): `isOnline(context)` / `statusLabel(context)` using `ConnectivityManager` active network capabilities; fail-open on platform exception.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Changed both yt-dlp branches `--throttled-rate` from `100K` to `50K` (Aria2c branch unchanged).
+  - Added pause/cancel-aware `waitForNetworkRecovery`, `pauseAwareNetworkBackoff`, and `prepareNetworkRetry` helpers.
+  - Removed session-start stream cache deletion; clears cache per fresh yt-dlp attempt and before Stage 2; keeps stream cache through stall/offline recovery and pause.
+  - Reworked `runDownloadSession` into a retry loop with stall/offline callback aborts, cached-resume attempts, yt-dlp `--continue` fallback, online transient retries, and diagnostics (`stall warning`, `stall abort`, `stall cached-resume`, `offline detected`, `network retry`, `cachedResumeAttempts`).
+  - Wrapped FastDirect and DirectJvm attempts with network-recovery retries before artifact cleanup; preserves `.part`/`.vgstate`/temp bytes across offline waits.
+  - Waits for connectivity before native/cached-resume/yt-dlp entry and guards cached resume for post-processing-required tasks.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**: network/offline requeue branch in `handleJobFailure` for offline state or retryable network errors, preserving progress and waking the queue; no `markFailed` for connectivity failures.
+- **`app/src/test/java/com/youdrop/app/core/engine/DownloadRecoveryPolicyTest.kt`** (new): unit tests for stall warning detection, DNS/connect/timeout/EOF/yt-dlp network messages, 5xx/429 retries, dead-stream/cancellation exclusions, dead-stream-before-network precedence, and cached-resume budget of 2.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 4. Edge Cases & Defenses Covered
+
+- yt-dlp callback never throws for stall/offline/pause aborts; it sets an abort reason and destroys the process by task id, avoiding reader-thread crashes while still unwinding `execute`. Progress-hook cancellation is also caught inside the callback and converted into a clean process abort.
+- Stale append-only stream-cache lines cannot be reused across attempts or stages; Stage 1 failure clears the cache before Stage 2; Stage 2 pause before its own `before_dl:` cannot resume a Stage 1 selector.
+- Cached resume is skipped for chapters/sponsor-cut/audio transcode tasks so post-processing is never bypassed; those tasks still resume bytes via yt-dlp `--continue`.
+- Offline waits and backoffs check pause/cancel flags and emit progress so tasks stay visible and controllable in the notification/queue; job cancellation interrupts `delay` immediately.
+- 403/410 dead stream URLs are refreshed/failed rather than being misclassified as transient network errors; cancellation/interruption is never retried as network failure.
+- Player cache plugin/pruning and shared `ytdlp_cache` behavior unchanged for ytdlp1/ytdlp2; `v0.01`, `v0.01-ytdlp-fix`, and untracked `image_resizer.html` remain untouched.
+
+### 5. Supervisor Review Checklist
+
+- [ ] `--throttled-rate` is `50K` in both yt-dlp branches; Aria2c branch does not pass it.
+- [ ] Stall warning aborts yt-dlp process, tries cached partial resume up to 2 times, then falls back to normal yt-dlp re-extraction.
+- [ ] Stream cache survives stall/offline recovery and pause, is cleared per fresh attempt and across Stage 1 -> Stage 2, and cannot serve stale selector URLs.
+- [ ] Offline during yt-dlp preparing/connecting/downloading waits pause/cancel-aware, then resumes cached bytes or `--continue` partials without restarting from zero.
+- [ ] Native FastDirect/JVM network failures wait/retry while preserving `.part`/`.vgstate`/temp files; cleanup only happens after retries are exhausted.
+- [ ] Waiting tasks remain pauseable/cancellable; offline queue failures requeue instead of marking failed.
+- [ ] Shared ytdlp_cache plugin/pruning behavior unchanged; no regression to Stage 2.
+- [ ] Unit tests pass; `image_resizer.html` untouched.
+
+### 6. Verification
+
+- Gradle `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain`: `BUILD SUCCESSFUL` (JUnit 4 tests in `YtDlpProgressTrackerTest` + `DownloadRecoveryPolicyTest`, 0 failures).
+- Release/lint verification and device-level offline/stall testing pending in this entry update.
+
+
+## Audit Entry - December 29, 2026: Step 2 — Cold `playerCache` Single-Flight Gate
+
+### 1. Scope & Behavior
+
+- Completes the remaining stage requested after OpenCode's P2 recovery work (`#2033` / `#2052`): prevents concurrent YouTube tasks from duplicating `56-73s` cold `yt-dlp` QuickJS player acquisition while keeping warm runs zero-overhead.
+- **Warm detection**: uses actual `ytdlp_cache/challenge-solver/player*.json` files (`>= 1024` bytes) — never the plugin marker or `Downloading player` log line. Warm cache bypasses locking completely.
+- **Cold single-flight**: `DownloadQueueProcessor` calls `PlayerCacheSingleFlightGate.tryAcquire(...)` before claiming a task slot in Room; only one YouTube leader task enters `yt-dlp`, while additional YouTube tasks remain `PENDING` (zero occupied slots, zero duplicate Python spawns, zero failures).
+- **Early stable-file release & deadlock safety**: a lightweight `500ms` watcher inside `DownloadEngineExecutor.runDownloadSession` releases the gate and wakes the queue as soon as a valid `player*.json` stays at the same size across two consecutive polls (`>= 500ms`), rather than waiting for the whole video to download. Owner-scoped `release(taskId)` runs in both inner and outer `finally` blocks plus `DownloadQueueProcessor`'s job `finally`, an orphan-leader guard clears any lease when `activeJobs` is empty, and a bounded `90s` timeout lets waiters proceed without deadlocking.
+
+### 2. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/engine/PlayerCacheSingleFlightGate.kt`** (new): pure JVM single-flight gate (`GateState` injectable clock/timeout for unit tests), `isYouTubeUrl` matching `youtube.com`/`youtu.be`/`youtube-nocookie.com`, `validPlayerFiles`/`snapshot`/`releaseIfCacheStable`.
+- **`app/src/test/java/com/youdrop/app/core/engine/PlayerCacheSingleFlightGateTest.kt`** (new): 7 unit tests covering warm bypass, non-YouTube skip, single-leader deferral, plugin-marker/tiny-file rejection, 2-poll stable release, stale-owner release rejection, and `90s` bounded timeout.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**: acquires cold gate before `claimPendingTask` (deferring extra YouTube tasks while `PENDING`), releases on claim race and job `finally`, clears orphan lease if `activeJobs` is empty, logs deferred/timeout events once per `(task, leader)`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: added coroutine imports, session-level `WAIT` safety loop (pause/cancel-aware), `500ms` `SupervisorJob`-scoped stability watcher releasing on `cache-stable`, guaranteed `finally` cancellation & gate release, and `playerCacheGate` diagnostics.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- `git diff --check`: clean (only LF/CRLF normalization warnings).
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:compileDebugUnitTestKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 20m 58s` (76 actionable tasks: 17 executed, 59 up-to-date; 0 errors, 0 new warnings).
+- Built `app-arm64-v8a-release.apk`: `65,149,581` bytes, SHA-256 `9c9eadde1c6d166c6ae99aaf91b01e5a098024273d5b0bc571cc0aba03d1b04d`.
+- Pending user execution: `.\gradlew.bat :app:testDebugUnitTest --console=plain` (new `PlayerCacheSingleFlightGateTest` compiled cleanly; not executed directly per user rule #3) and device-level cold/warm 5-task matrix verification.
+- Working tree left uncommitted (awaiting user unit-test / commit / push / release confirmation; `image_resizer.html`, `v0.01`, and `v0.01-ytdlp-fix` untouched).

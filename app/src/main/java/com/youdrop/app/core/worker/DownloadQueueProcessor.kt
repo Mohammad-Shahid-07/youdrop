@@ -9,6 +9,9 @@ import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.engine.DownloadEngineMode
 import com.youdrop.app.core.engine.DownloadEnginePreferences
+import com.youdrop.app.core.engine.DownloadRecoveryPolicy
+import com.youdrop.app.core.engine.PlayerCacheSingleFlightGate
+import com.youdrop.app.core.network.NetworkMonitor
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailImageLoader
 import com.youdrop.app.core.webview.AdBlockEngine
@@ -116,12 +119,21 @@ object DownloadQueueProcessor {
                 }
 
                 coroutineScope {
+                    val ytdlpCacheDir = java.io.File(appContext.cacheDir, "ytdlp_cache")
+                    var lastDeferredGateLogKey = ""
                     var idleSinceMs = -1L
                     while (!isStopped()) {
                         val currentWake = wakeCounter.get()
                         if (currentWake != observedWake) {
                             observedWake = currentWake
                             idleSinceMs = -1L
+                        }
+                        // Safety net: an orphaned gate lease with no active jobs can never block pickup.
+                        if (activeJobs.isEmpty()) {
+                            val orphanLeader = PlayerCacheSingleFlightGate.currentLeader()
+                            if (orphanLeader != null) {
+                                PlayerCacheSingleFlightGate.release(orphanLeader)
+                            }
                         }
                         val availableSlots = maxConcurrency - activeJobs.size
                         if (availableSlots > 0) {
@@ -133,9 +145,43 @@ object DownloadQueueProcessor {
                                     if (DownloadEngineExecutor.isPaused(task.id)) continue
                                     val fresh = dao.getTaskById(task.id)
                                     if (fresh?.status != TaskStatus.PENDING) continue
+                                    val isYouTubeTask = PlayerCacheSingleFlightGate.isYouTubeUrl(task.url)
+                                    val gateResult = PlayerCacheSingleFlightGate.tryAcquire(
+                                        ytdlpCacheDir = ytdlpCacheDir,
+                                        taskId = task.id,
+                                        isYouTube = isYouTubeTask
+                                    )
+                                    if (gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.WAIT) {
+                                        val deferKey = "${task.id}:${gateResult.leaderTaskId}"
+                                        if (deferKey != lastDeferredGateLogKey) {
+                                            lastDeferredGateLogKey = deferKey
+                                            DebugEventLog.record(
+                                                appContext,
+                                                "playerCacheGate",
+                                                "deferring pending task=${task.id.take(8)} leader=${gateResult.leaderTaskId?.take(8) ?: "-"} " +
+                                                    "waited=${gateResult.waitedMs}ms"
+                                            )
+                                        }
+                                        continue
+                                    }
+                                    if (gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.TIMEOUT_PROCEED) {
+                                        DebugEventLog.record(
+                                            appContext,
+                                            "playerCacheGate",
+                                            "timeout proceeding task=${task.id.take(8)} priorLeader=${gateResult.leaderTaskId?.take(8) ?: "-"} " +
+                                                "waited=${gateResult.waitedMs}ms"
+                                        )
+                                    }
+                                    val acquiredLeader = gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.LEADER
                                     // Atomic claim: a concurrent pause/delete makes this return 0
                                     // instead of overwriting PAUSED with DOWNLOADING.
-                                    if (dao.claimPendingTask(task.id) == 0) continue
+                                    if (dao.claimPendingTask(task.id) == 0) {
+                                        if (acquiredLeader) {
+                                            PlayerCacheSingleFlightGate.release(task.id)
+                                        }
+                                        continue
+                                    }
+                                    lastDeferredGateLogKey = ""
 
                                     val waitMs = (System.currentTimeMillis() - task.createdAt).coerceAtLeast(0L)
                                     val pickupMode = DownloadEnginePreferences.getMode(appContext)
@@ -172,6 +218,9 @@ object DownloadQueueProcessor {
                                                 handleJobFailure(appContext, dao, task, runner, e, isStopped)
                                             }
                                         } finally {
+                                            if (PlayerCacheSingleFlightGate.release(task.id)) {
+                                                wake()
+                                            }
                                             activeJobs.remove(task.id, job)
                                         }
                                     }
@@ -290,6 +339,37 @@ object DownloadQueueProcessor {
                 "task=${task.id.take(8)} reset runner=$runner rows=$rows after=${after?.status}"
             )
             Timber.i("DownloadQueueProcessor: Loop stopped; reset task %s to %s", task.id, after?.status)
+        } else if (!NetworkMonitor.isOnline(appContext) ||
+            DownloadRecoveryPolicy.isRetryableNetworkError(e)
+        ) {
+            // Network safety net: never fail a download just because connectivity dropped. Requeue
+            // preserving all .part/.vgstate/yt-dlp state; the executor will wait for network and
+            // resume from existing bytes. Retryable network errors are also requeued in case the
+            // platform briefly reports an internet-capable network without working upstream.
+            val offlineNow = !NetworkMonitor.isOnline(appContext)
+            val rows = runCatching { dao.resetTaskToPendingIfRunning(task.id) }.getOrDefault(0)
+            val after = runCatching { dao.getTaskById(task.id) }.getOrNull()
+            runCatching {
+                dao.appendDiagnostics(
+                    task.id,
+                    DownloadDiagnostics.format(
+                        message = "network requeue offline=$offlineNow runner=$runner " +
+                            "exception=${e.javaClass.simpleName} rows=$rows dbAfter=${after?.status} " +
+                            "progress=${after?.progressPercent?.toInt()}% downloaded=${after?.downloadedBytes}",
+                        tag = "worker"
+                    )
+                )
+            }
+            DebugEventLog.record(
+                appContext,
+                "worker",
+                "task=${task.id.take(8)} network requeue offline=$offlineNow runner=$runner rows=$rows after=${after?.status}"
+            )
+            wake()
+            Timber.i(
+                "DownloadQueueProcessor: Network unavailable/transient failure; requeued task %s preserving progress",
+                task.id
+            )
         } else {
             val failureText = e.localizedMessage ?: "Download failed"
             runCatching {

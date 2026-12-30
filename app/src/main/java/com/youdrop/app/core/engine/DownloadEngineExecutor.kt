@@ -13,17 +13,24 @@ import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.SubtitleTracks
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.network.NetworkConstants
+import com.youdrop.app.core.network.NetworkMonitor
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.webview.WebViewSessionManager
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import timber.log.Timber
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class ProgressUpdate(
     val progress: Float,
@@ -186,6 +193,144 @@ object DownloadEngineExecutor {
         pausedTasks.clear()
     }
 
+    /**
+     * Waits until the device has an active internet-capable network, emitting a periodic
+     * "Waiting for network..." progress update so the task remains visible, pauseable, and
+     * cancellable. Never throws for offline state; only pause/cancel cancels the wait.
+     */
+    private suspend fun waitForNetworkRecovery(
+        context: Context,
+        task: DownloadTaskEntity,
+        runGeneration: Long,
+        stageTag: String,
+        reason: String,
+        latestProgress: ProgressUpdate,
+        onProgress: suspend (ProgressUpdate) -> Unit,
+        onDiag: suspend (String) -> Unit
+    ): Long {
+        if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+            throw CancellationException("Task ${task.id} was paused or cancelled before network wait")
+        }
+        val startedAt = System.currentTimeMillis()
+        if (NetworkMonitor.isOnline(context)) return 0L
+        onDiag("network wait start tag=$stageTag reason=$reason status=offline progress=${latestProgress.progress.toInt()}%")
+        var lastEmitMs = 0L
+        while (!NetworkMonitor.isOnline(context)) {
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                throw CancellationException("Task ${task.id} was paused or cancelled while waiting for network")
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastEmitMs >= 1000L) {
+                lastEmitMs = now
+                onProgress(
+                    ProgressUpdate(
+                        progress = latestProgress.progress,
+                        speedText = "Waiting for network...",
+                        etaSeconds = -1L,
+                        status = TaskStatus.DOWNLOADING,
+                        downloadedBytes = latestProgress.downloadedBytes,
+                        totalBytes = latestProgress.totalBytes,
+                        videoBytes = latestProgress.videoBytes,
+                        audioBytes = latestProgress.audioBytes,
+                        activeConnections = 0
+                    )
+                )
+            }
+            delay(500L)
+        }
+        val waitedMs = System.currentTimeMillis() - startedAt
+        onDiag("network restored tag=$stageTag waited=${waitedMs}ms reason=$reason")
+        onProgress(latestProgress.copy(speedText = "Resuming...", etaSeconds = -1L))
+        return waitedMs
+    }
+
+    /** Pause-aware short delay used between online transient-network retries. */
+    private suspend fun pauseAwareNetworkBackoff(
+        task: DownloadTaskEntity,
+        runGeneration: Long,
+        delayMs: Long,
+        latestProgress: ProgressUpdate,
+        onProgress: suspend (ProgressUpdate) -> Unit
+    ) {
+        onProgress(latestProgress.copy(speedText = "Reconnecting...", etaSeconds = -1L))
+        val until = System.currentTimeMillis() + delayMs.coerceAtLeast(0L)
+        while (System.currentTimeMillis() < until) {
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                throw CancellationException("Task ${task.id} was paused or cancelled during network retry")
+            }
+            delay(200L.coerceAtMost(delayMs.coerceAtLeast(1L)))
+        }
+    }
+
+    /**
+     * Decides whether [error] should be retried after network recovery. Offline devices wait
+     * indefinitely (pause/cancel aware) and reset the online retry budget after connectivity is
+     * restored. Online transient failures retry a bounded number of times with backoff.
+     *
+     * @return the updated online-retry counter when a retry should happen, or null to give up.
+     */
+    private suspend fun prepareNetworkRetry(
+        context: Context,
+        task: DownloadTaskEntity,
+        runGeneration: Long,
+        tag: String,
+        error: Throwable?,
+        onlineRetries: Int,
+        latestProgress: ProgressUpdate,
+        onProgress: suspend (ProgressUpdate) -> Unit,
+        onDiag: suspend (String) -> Unit
+    ): Int? {
+        val offlineNow = !NetworkMonitor.isOnline(context)
+        val retryable = offlineNow ||
+            (error != null && DownloadRecoveryPolicy.isRetryableNetworkError(error))
+        if (!retryable) return null
+        val errorDetail = error?.let {
+            "${it.javaClass.simpleName}: ${DownloadDiagnostics.redact(it.message.orEmpty()).take(180)}"
+        } ?: "connectivity lost"
+        if (offlineNow) {
+            onDiag("network offline ($errorDetail); preserving partial files and waiting for network")
+            waitForNetworkRecovery(
+                context = context,
+                task = task,
+                runGeneration = runGeneration,
+                stageTag = tag,
+                reason = errorDetail,
+                latestProgress = latestProgress,
+                onProgress = onProgress,
+                onDiag = onDiag
+            )
+            return 0
+        }
+        if (onlineRetries >= DownloadRecoveryPolicy.MAX_ONLINE_NETWORK_RETRIES) {
+            onDiag(
+                "network retry budget exhausted after $onlineRetries attempts ($errorDetail); " +
+                    "partial files preserved"
+            )
+            return null
+        }
+        val next = onlineRetries + 1
+        val backoffMs = minOf(1000L * next, 5000L)
+        onDiag(
+            "network transient failure retry=$next/${DownloadRecoveryPolicy.MAX_ONLINE_NETWORK_RETRIES} " +
+                "backoff=${backoffMs}ms ($errorDetail); preserving partial files"
+        )
+        pauseAwareNetworkBackoff(task, runGeneration, backoffMs, latestProgress, onProgress)
+        if (!NetworkMonitor.isOnline(context)) {
+            waitForNetworkRecovery(
+                context = context,
+                task = task,
+                runGeneration = runGeneration,
+                stageTag = tag,
+                reason = "offline during retry backoff",
+                latestProgress = latestProgress,
+                onProgress = onProgress,
+                onDiag = onDiag
+            )
+            return 0
+        }
+        return next
+    }
+
     suspend fun executeDownload(
         context: Context,
         task: DownloadTaskEntity,
@@ -205,7 +350,23 @@ object DownloadEngineExecutor {
         try {
             val taskStartMs = System.currentTimeMillis()
             val startP = task.progressPercent.coerceAtLeast(0f)
-            onProgress(ProgressUpdate(startP, if (startP > 0f) "Resuming..." else "Connecting...", -1L, TaskStatus.DOWNLOADING, activeConnections = 0))
+            val initialProgress = ProgressUpdate(
+                progress = startP,
+                speedText = if (startP > 0f) "Resuming..." else "Connecting...",
+                etaSeconds = -1L,
+                status = TaskStatus.DOWNLOADING,
+                downloadedBytes = task.downloadedBytes,
+                totalBytes = task.totalBytes,
+                videoBytes = task.videoBytes,
+                audioBytes = task.audioBytes,
+                activeConnections = 0
+            )
+            val latestProgressRef = AtomicReference(initialProgress)
+            val emitProgress: suspend (ProgressUpdate) -> Unit = { update ->
+                latestProgressRef.set(update)
+                onProgress(update)
+            }
+            emitProgress(initialProgress)
 
             suspend fun diag(tag: String, message: String) {
                 recordDiagnostic(context, task.id, tag, message)
@@ -226,7 +387,7 @@ object DownloadEngineExecutor {
                         "dbProgress=${task.progressPercent.toInt()}% dbDownloaded=${task.downloadedBytes} " +
                         "${artifacts.summary} (skipping download engines)"
                 )
-                onProgress(
+                emitProgress(
                     ProgressUpdate(
                         progress = maxOf(startP, 98f).coerceAtMost(100f),
                         speedText = if (wantsSubtitles) "Subtitles..." else "Finishing...",
@@ -524,6 +685,18 @@ object DownloadEngineExecutor {
                     diag("fast", "skipped: $precheck")
                     null
                 } else {
+                    if (!NetworkMonitor.isOnline(context)) {
+                        waitForNetworkRecovery(
+                            context = context,
+                            task = task,
+                            runGeneration = runGeneration,
+                            stageTag = "fast",
+                            reason = "offline before fast download",
+                            latestProgress = latestProgressRef.get(),
+                            onProgress = emitProgress,
+                            onDiag = { line -> diag("fast", line) }
+                        )
+                    }
                     val sanitizedTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
                     val directOutputFile = File(workDir, "$sanitizedTitle.${task.outputExt}")
                     val fastStarted = System.currentTimeMillis()
@@ -556,7 +729,7 @@ object DownloadEngineExecutor {
                                 diag("fast", "first byte after ${elapsedToFirstByte}ms")
                             }
                             val speedText = if (speedBytesPerSec > 0) formatBytes(speedBytesPerSec) + "/s" else "Downloading..."
-                            onProgress(
+                            emitProgress(
                                 ProgressUpdate(
                                     progress = pct.toFloat(),
                                     speedText = speedText,
@@ -606,6 +779,27 @@ object DownloadEngineExecutor {
                             }
                         }
 
+                        var fastOnlineRetries = 0
+                        while (failure != null) {
+                            val failedNow = failure ?: break
+                            if (isDeadStreamFailure(failedNow)) break
+                            val nextRetries = prepareNetworkRetry(
+                                context = context,
+                                task = task,
+                                runGeneration = runGeneration,
+                                tag = "fast",
+                                error = failedNow,
+                                onlineRetries = fastOnlineRetries,
+                                latestProgress = latestProgressRef.get(),
+                                onProgress = emitProgress,
+                                onDiag = { line -> diag("fast", line) }
+                            ) ?: break
+                            fastOnlineRetries = nextRetries
+                            diag("fast", "retrying after network recovery (partial bytes preserved)")
+                            fastResult = runFast()
+                            failure = fastResult.exceptionOrNull()
+                        }
+
                         if (failure != null) {
                             diag(
                                 "fast",
@@ -650,6 +844,18 @@ object DownloadEngineExecutor {
                     diag("jvm", "skipped: $precheck")
                     null
                 } else {
+                    if (!NetworkMonitor.isOnline(context)) {
+                        waitForNetworkRecovery(
+                            context = context,
+                            task = task,
+                            runGeneration = runGeneration,
+                            stageTag = "jvm",
+                            reason = "offline before jvm download",
+                            latestProgress = latestProgressRef.get(),
+                            onProgress = emitProgress,
+                            onDiag = { line -> diag("jvm", line) }
+                        )
+                    }
                     val jvmStarted = System.currentTimeMillis()
                     try {
                         Timber.i("DownloadEngine [Direct/JVM]: Attempting DirectJvmStreamDownloader for task %s", task.id)
@@ -667,7 +873,7 @@ object DownloadEngineExecutor {
                         ) { pct, eta, speed ->
                             val estimatedTotal = task.totalBytes
                             val approxBytes = if (estimatedTotal > 0L) (estimatedTotal * pct / 100f).toLong() else 0L
-                            onProgress(
+                            emitProgress(
                                 ProgressUpdate(
                                     progress = pct,
                                     speedText = speed,
@@ -714,6 +920,35 @@ object DownloadEngineExecutor {
                                 }
                             } else {
                                 failure = e
+                            }
+                        }
+
+                        var jvmOnlineRetries = 0
+                        while (failure != null) {
+                            val failedNow = failure ?: break
+                            if (isDeadStreamFailure(failedNow)) break
+                            val nextRetries = prepareNetworkRetry(
+                                context = context,
+                                task = task,
+                                runGeneration = runGeneration,
+                                tag = "jvm",
+                                error = failedNow,
+                                onlineRetries = jvmOnlineRetries,
+                                latestProgress = latestProgressRef.get(),
+                                onProgress = emitProgress,
+                                onDiag = { line -> diag("jvm", line) }
+                            ) ?: break
+                            jvmOnlineRetries = nextRetries
+                            diag("jvm", "retrying after network recovery (partial bytes preserved)")
+                            failure = null
+                            try {
+                                produced = runJvm()
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (ie: InterruptedException) {
+                                throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
+                            } catch (retryError: Exception) {
+                                failure = retryError
                             }
                         }
 
@@ -808,6 +1043,18 @@ object DownloadEngineExecutor {
             // Fast-resume a paused yt-dlp download directly from its saved before_dl URLs when
             // they are still valid (avoids Python startup, webpage configs, QuickJS, and m3u8).
             if (resumeWithYtDlp && !requiresYtDlpExtras && !task.cutSponsor && nativeAudioCompatible) {
+                if (!NetworkMonitor.isOnline(context)) {
+                    waitForNetworkRecovery(
+                        context = context,
+                        task = task,
+                        runGeneration = runGeneration,
+                        stageTag = "resume",
+                        reason = "offline before cached resume",
+                        latestProgress = latestProgressRef.get(),
+                        onProgress = emitProgress,
+                        onDiag = { line -> diag("resume", line) }
+                    )
+                }
                 val resumeStartedAt = System.currentTimeMillis()
                 val resumed = CachedStreamResumer.tryResume(
                     context = context,
@@ -815,7 +1062,7 @@ object DownloadEngineExecutor {
                     workDir = workDir,
                     isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
                     onDiag = { line -> diag("resume", line) },
-                    onProgress = onProgress
+                    onProgress = emitProgress
                 )
                 if (resumed != null) {
                     val finalized = attachSubtitlesAtEnd(resumed, "cached-resume")
@@ -887,7 +1134,8 @@ object DownloadEngineExecutor {
                 httpChunkSize = httpChunkSize,
                 runGeneration = runGeneration,
                 ytDlpHandlesSubtitles = false,
-                onProgress = onProgress
+                allowCachedResume = !requiresYtDlpExtras && !task.cutSponsor && nativeAudioCompatible,
+                onProgress = emitProgress
             )
 
             // A task paused inside Stage 2 must not re-run Stage 1: its partial format files
@@ -956,6 +1204,13 @@ object DownloadEngineExecutor {
             // (never a mismatched hardcoded client) + a safe format selector.
             // =================================================================
             cleanSandboxForRetry(workDir)
+            if (resumeEngine != RESUME_ENGINE_YTDLP_AUTH) {
+                // Stage 1 failed and Stage 2 uses a different format selector; discard Stage 1's
+                // saved stream URLs so a paused Stage 2 before its own before_dl: line can never
+                // fast-resume the mismatched Stage 1 selector.
+                CachedStreamResumer.clearCache(workDir)
+                diag("ytdlp2", "cleared Stage 1 stream cache before Stage 2")
+            }
             val authExtractorArgs = if (isYouTube) WebViewSessionManager.getExtractorArgs(videoId) else null
             val safeFormat = if (task.isAudioOnly) {
                 FormatSelectorBuilder.buildAudioSelector(task.outputExt)
@@ -1180,6 +1435,7 @@ object DownloadEngineExecutor {
         httpChunkSize: String? = null,
         runGeneration: Long,
         ytDlpHandlesSubtitles: Boolean,
+        allowCachedResume: Boolean,
         onProgress: suspend (ProgressUpdate) -> Unit
     ): File {
         val cleanUrl = com.youdrop.app.core.extractor.DualEngineMetadataResolver.sanitizeMediaUrl(task.url)
@@ -1189,9 +1445,9 @@ object DownloadEngineExecutor {
         val outputPathFile = File(workDir, ".youdrop-final-path.txt").apply {
             if (exists()) delete()
         }
-        val streamCacheFile = CachedStreamResumer.cacheFile(workDir).apply {
-            if (exists()) delete()
-        }
+        // The append-only stream cache is kept for same-stage stall/offline recovery, and cleared
+        // before each fresh yt-dlp attempt so a new stage/selector can never reuse a stale line.
+        val streamCacheFile = CachedStreamResumer.cacheFile(workDir)
         val ytdlpCacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
         prunePreprocessedPlayerCache(ytdlpCacheDir, maxFiles = 2)
         val playerCachePluginDir = ensurePlayerCachePlugin(context, ytdlpCacheDir)
@@ -1263,11 +1519,11 @@ object DownloadEngineExecutor {
                     addOption("--downloader-args", "aria2c:-x 8 -s 8 -k 1M -j 8")
                 } else {
                     addOption("-N", "$concurrency")
-                    addOption("--throttled-rate", "100K")
+                    addOption("--throttled-rate", "50K")
                 }
             } else {
                 addOption("-N", "$concurrency")
-                addOption("--throttled-rate", "100K")
+                addOption("--throttled-rate", "50K")
             }
             addOption("--continue")
 
@@ -1320,11 +1576,12 @@ object DownloadEngineExecutor {
         var lastDispatchedPercent = -1f
         var lastDispatchTimeMs = 0L
 
-        val progressTracker = YtDlpProgressTracker(
+        fun newTracker() = YtDlpProgressTracker(
             isAudioOnly = task.isAudioOnly,
             expectedCombinedTotalBytes = task.totalBytes.takeIf { it > 0L } ?: 0L,
             expectedAudioBytes = task.audioBytes.takeIf { it > 0L } ?: 0L
         )
+        var progressTracker = newTracker()
 
         val sessionStartMs = System.currentTimeMillis()
         var firstOutputLogged = false
@@ -1411,11 +1668,176 @@ object DownloadEngineExecutor {
                 line.contains("Writing video automatic captions", ignoreCase = true) ||
                 line.contains("There are no subtitles", ignoreCase = true)
 
+        val sessionInitialProgress = ProgressUpdate(
+            progress = task.progressPercent.coerceAtLeast(0f),
+            speedText = if (task.progressPercent > 0f) "Resuming..." else "Connecting...",
+            etaSeconds = -1L,
+            status = TaskStatus.DOWNLOADING,
+            downloadedBytes = task.downloadedBytes,
+            totalBytes = task.totalBytes,
+            videoBytes = task.videoBytes,
+            audioBytes = task.audioBytes,
+            activeConnections = 0
+        )
+        val latestSessionProgress = AtomicReference(sessionInitialProgress)
+        val emitSessionProgress: suspend (ProgressUpdate) -> Unit = { update ->
+            latestSessionProgress.set(update)
+            onProgress(update)
+        }
+        var cachedResumeAttempts = 0
+        var sessionOnlineRetries = 0
+        var cachedResumeResult: File? = null
+
+        val tryCachedResume: suspend (String, String) -> File? = { tag, reason ->
+            var result: File? = null
+            while (true) {
+                if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                    throw CancellationException("Task ${task.id} was paused or cancelled")
+                }
+                if (!NetworkMonitor.isOnline(context)) {
+                    logStageDiag("$tag: waiting for network before cached resume")
+                    waitForNetworkRecovery(
+                        context = context,
+                        task = task,
+                        runGeneration = runGeneration,
+                        stageTag = stageTag,
+                        reason = reason,
+                        latestProgress = latestSessionProgress.get(),
+                        onProgress = emitSessionProgress,
+                        onDiag = { line -> logStageDiag(line) }
+                    )
+                }
+                val onlineBefore = NetworkMonitor.isOnline(context)
+                val resumed = CachedStreamResumer.tryResume(
+                    context = context,
+                    task = task,
+                    workDir = workDir,
+                    isCancelled = { isPaused(task.id) || !isRunStillActive(task.id, runGeneration) },
+                    onDiag = { line -> logStageDiag("$tag: $line") },
+                    onProgress = emitSessionProgress
+                )
+                if (resumed != null) {
+                    result = resumed
+                    break
+                }
+                val onlineAfter = NetworkMonitor.isOnline(context)
+                if (onlineBefore && onlineAfter) break
+                logStageDiag("$tag: cached resume interrupted by offline state; .part preserved, waiting to retry")
+            }
+            result
+        }
+
         try {
+            while (true) {
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                throw CancellationException("Task ${task.id} was paused or cancelled")
+            }
+            if (!NetworkMonitor.isOnline(context)) {
+                logStageDiag("offline before yt-dlp attempt; waiting for network")
+                waitForNetworkRecovery(
+                    context = context,
+                    task = task,
+                    runGeneration = runGeneration,
+                    stageTag = stageTag,
+                    reason = "offline before yt-dlp start",
+                    latestProgress = latestSessionProgress.get(),
+                    onProgress = emitSessionProgress,
+                    onDiag = { line -> logStageDiag(line) }
+                )
+            }
+            currentStatus = TaskStatus.DOWNLOADING
+            lastDispatchedPercent = -1f
+            lastDispatchTimeMs = 0L
+            progressTracker = newTracker()
+            // Fresh attempt: discard any stream URLs/final-path lines from a previous
+            // failed/aborted attempt so the only cache line available to recovery is the one
+            // yt-dlp writes for this attempt.
+            CachedStreamResumer.clearCache(workDir)
+            if (outputPathFile.exists()) outputPathFile.delete()
+            var attemptAbortReason: String? = null
+            var lastConnectivityCheckMs = 0L
+            var attemptError: Exception? = null
+            val isYouTubeSession = PlayerCacheSingleFlightGate.isYouTubeUrl(cleanUrl)
+            var gateResult = PlayerCacheSingleFlightGate.tryAcquire(
+                ytdlpCacheDir = ytdlpCacheDir,
+                taskId = task.id,
+                isYouTube = isYouTubeSession
+            )
+            if (gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.WAIT) {
+                logStageDiag("playerCacheGate role=wait leader=${gateResult.leaderTaskId?.take(8) ?: "-"}")
+                emitSessionProgress(
+                    latestSessionProgress.get().copy(
+                        speedText = "Waiting for player cache...",
+                        status = TaskStatus.DOWNLOADING
+                    )
+                )
+                while (gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.WAIT) {
+                    if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                        throw CancellationException("Task ${task.id} was paused or cancelled while waiting for player cache")
+                    }
+                    delay(PlayerCacheSingleFlightGate.STABILITY_POLL_MS)
+                    gateResult = PlayerCacheSingleFlightGate.tryAcquire(
+                        ytdlpCacheDir = ytdlpCacheDir,
+                        taskId = task.id,
+                        isYouTube = isYouTubeSession
+                    )
+                }
+            }
+            val isGateLeader = gateResult.status == PlayerCacheSingleFlightGate.AcquireStatus.LEADER
+            logStageDiag(
+                "playerCacheGate role=${gateResult.status.name.lowercase()} " +
+                    "waited=${gateResult.waitedMs}ms"
+            )
+            var cacheWatcherJob: kotlinx.coroutines.Job? = null
+            try {
+            if (isGateLeader) {
+                val watcherJob = kotlinx.coroutines.SupervisorJob(coroutineContext[kotlinx.coroutines.Job])
+                cacheWatcherJob = kotlinx.coroutines.CoroutineScope(watcherJob + Dispatchers.IO).launch {
+                    try {
+                        var snapshot = PlayerCacheSingleFlightGate.snapshot(ytdlpCacheDir)
+                        while (isActive) {
+                            delay(PlayerCacheSingleFlightGate.STABILITY_POLL_MS)
+                            val check = PlayerCacheSingleFlightGate.releaseIfCacheStable(
+                                ytdlpCacheDir = ytdlpCacheDir,
+                                taskId = task.id,
+                                previousSnapshot = snapshot
+                            )
+                            snapshot = check.snapshot
+                            if (check.released) {
+                                logStageDiag(
+                                    "playerCacheGate released reason=cache-stable " +
+                                        "file=${check.fileName ?: "-"} bytes=${check.fileBytes}"
+                                )
+                                com.youdrop.app.core.worker.DownloadQueueProcessor.wake()
+                                break
+                            }
+                            if (PlayerCacheSingleFlightGate.currentLeader() != task.id) break
+                        }
+                    } finally {
+                        watcherJob.complete()
+                    }
+                }
+            }
             YoutubeDL.getInstance().execute(request, task.id) { progress, etaInSeconds, line ->
             val cleanLine = line.orEmpty()
             val now = System.currentTimeMillis()
             val elapsedSessionMs = (now - sessionStartMs).coerceAtLeast(0L)
+            if (attemptAbortReason != null) return@execute
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
+                attemptAbortReason = "cancelled"
+                logStageDiag("pause/cancel observed at +${elapsedSessionMs}ms; aborting yt-dlp")
+                runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                return@execute
+            }
+            if (now - lastConnectivityCheckMs >= 1000L) {
+                lastConnectivityCheckMs = now
+                if (!NetworkMonitor.isOnline(context)) {
+                    attemptAbortReason = "offline"
+                    logStageDiag("offline detected during yt-dlp at +${elapsedSessionMs}ms; aborting to wait for network")
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                    return@execute
+                }
+            }
             val summarizedLine = compactYtLine(cleanLine)
             var sample = progressTracker.onLine(cleanLine, progress)
 
@@ -1471,6 +1893,24 @@ object DownloadEngineExecutor {
                     }
                     if (tailKeyLines.size >= 3) tailKeyLines.removeFirst()
                     tailKeyLines.addLast("+${elapsedSessionMs}ms $summarizedLine")
+                }
+            }
+
+            if (DownloadRecoveryPolicy.isStallLine(cleanLine)) {
+                if (allowCachedResume && cachedResumeAttempts < DownloadRecoveryPolicy.MAX_STALL_CACHED_RESUMES) {
+                    attemptAbortReason = "stall"
+                    logStageDiag(
+                        "stall warning at +${elapsedSessionMs}ms; aborting yt-dlp for cached resume " +
+                            "#${cachedResumeAttempts + 1}/${DownloadRecoveryPolicy.MAX_STALL_CACHED_RESUMES}: $summarizedLine"
+                    )
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                    return@execute
+                } else {
+                    logStageDiag(
+                        "stall warning at +${elapsedSessionMs}ms; cached-resume " +
+                            (if (!allowCachedResume) "disabled for this task (post-processing required), " else "budget exhausted, ") +
+                            "allowing yt-dlp normal re-extraction: $summarizedLine"
+                    )
                 }
             }
 
@@ -1607,28 +2047,147 @@ object DownloadEngineExecutor {
                 )
 
                 if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration)) {
-                    try {
-                        YoutubeDL.getInstance().destroyProcessById(task.id)
-                    } catch (_: Exception) {}
-                    throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused")
+                    attemptAbortReason = "cancelled"
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                    return@execute
                 }
 
-                kotlinx.coroutines.runBlocking {
-                    onProgress(update)
+                latestSessionProgress.set(update)
+                try {
+                    kotlinx.coroutines.runBlocking {
+                        onProgress(update)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    // The worker progress hook throws on pause/cancel. Never let that propagate
+                    // through yt-dlp's output-reader thread: abort the process cleanly instead.
+                    attemptAbortReason = "cancelled"
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                    return@execute
+                } catch (e: InterruptedException) {
+                    attemptAbortReason = "cancelled"
+                    runCatching { YoutubeDL.getInstance().destroyProcessById(task.id) }
+                    return@execute
                 }
             }
             }
-        } catch (e: Exception) {
-            if (e !is kotlinx.coroutines.CancellationException) {
+            } catch (e: Exception) {
+                attemptError = e
+            } finally {
+                cacheWatcherJob?.cancel()
+                if (PlayerCacheSingleFlightGate.release(task.id)) {
+                    logStageDiag("playerCacheGate released reason=attempt-ended")
+                    com.youdrop.app.core.worker.DownloadQueueProcessor.wake()
+                }
+            }
+
+            val cancelledByUser = isPaused(task.id) || !isRunStillActive(task.id, runGeneration)
+            if (cancelledByUser || attemptAbortReason == "cancelled") {
+                throw CancellationException("Task ${task.id} was paused or cancelled")
+            }
+
+            when (attemptAbortReason) {
+                "stall" -> {
+                    cachedResumeAttempts++
+                    val tail = tailKeyLines.joinToString(" | ")
+                    logStageDiag(
+                        "stall abort +${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms " +
+                            "cachedResume=$cachedResumeAttempts/${DownloadRecoveryPolicy.MAX_STALL_CACHED_RESUMES}" +
+                            if (tail.isNotBlank()) " lastLines=$tail" else ""
+                    )
+                    val resumed = tryCachedResume(
+                        "stall-resume-$cachedResumeAttempts",
+                        "stall recovery"
+                    )
+                    if (resumed != null) {
+                        cachedResumeResult = resumed
+                        logStageDiag("stall cached-resume success file=${resumed.name} bytes=${resumed.length()}")
+                        break
+                    }
+                    logStageDiag(
+                        "stall cached-resume #$cachedResumeAttempts unavailable; " +
+                            "falling back to normal yt-dlp re-extraction"
+                    )
+                    continue
+                }
+                "offline" -> {
+                    logStageDiag("offline abort; waiting for network then resuming from preserved progress")
+                    waitForNetworkRecovery(
+                        context = context,
+                        task = task,
+                        runGeneration = runGeneration,
+                        stageTag = stageTag,
+                        reason = "offline during yt-dlp",
+                        latestProgress = latestSessionProgress.get(),
+                        onProgress = emitSessionProgress,
+                        onDiag = { line -> logStageDiag(line) }
+                    )
+                    val cacheFile = CachedStreamResumer.cacheFile(workDir)
+                    val cacheHasNewLine = cacheFile.isFile && cacheFile.length() > 2L
+                    if (cacheHasNewLine && allowCachedResume &&
+                        cachedResumeAttempts < DownloadRecoveryPolicy.MAX_STALL_CACHED_RESUMES
+                    ) {
+                        cachedResumeAttempts++
+                        val resumed = tryCachedResume(
+                            "offline-resume-$cachedResumeAttempts",
+                            "offline recovery"
+                        )
+                        if (resumed != null) {
+                            cachedResumeResult = resumed
+                            logStageDiag("offline cached-resume success file=${resumed.name} bytes=${resumed.length()}")
+                            break
+                        }
+                        logStageDiag(
+                            "offline cached-resume #$cachedResumeAttempts unavailable; " +
+                                "falling back to yt-dlp --continue"
+                        )
+                    } else if (!cacheHasNewLine) {
+                        logStageDiag("offline abort before stream cache was written; re-running yt-dlp after network restore")
+                    }
+                    continue
+                }
+            }
+
+            if (attemptError == null) break
+            val error = attemptError ?: break
+            if (isPaused(task.id) || !isRunStillActive(task.id, runGeneration) ||
+                error is kotlinx.coroutines.CancellationException
+            ) {
+                throw kotlinx.coroutines.CancellationException("Task ${task.id} was paused or cancelled", error)
+            }
+            val nextOnlineRetries = prepareNetworkRetry(
+                context = context,
+                task = task,
+                runGeneration = runGeneration,
+                tag = stageTag,
+                error = error,
+                onlineRetries = sessionOnlineRetries,
+                latestProgress = latestSessionProgress.get(),
+                onProgress = emitSessionProgress,
+                onDiag = { line -> logStageDiag(line) }
+            )
+            if (nextOnlineRetries != null) {
+                sessionOnlineRetries = nextOnlineRetries
                 val tail = tailKeyLines.joinToString(" | ")
                 logStageDiag(
-                    "aborted +${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms: " +
-                        "${e.javaClass.simpleName}: ${compactYtLine(e.message.orEmpty())}" +
+                    "network retry +${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms " +
+                        "error=${error.javaClass.simpleName}: ${compactYtLine(error.message.orEmpty())}" +
                         if (tail.isNotBlank()) " lastLines=$tail" else ""
                 )
+                continue
             }
-            throw e
+            val tail = tailKeyLines.joinToString(" | ")
+            logStageDiag(
+                "aborted +${(System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)}ms: " +
+                    "${error.javaClass.simpleName}: ${compactYtLine(error.message.orEmpty())}" +
+                    if (tail.isNotBlank()) " lastLines=$tail" else ""
+            )
+            throw error
+            }
         } finally {
+            if (PlayerCacheSingleFlightGate.release(task.id)) {
+                logStageDiag("playerCacheGate released reason=session-ended")
+                com.youdrop.app.core.worker.DownloadQueueProcessor.wake()
+            }
             val sessionSnapshot = progressTracker.snapshot()
             logStageDiag("playerCache after ${playerCacheSummary(ytdlpCacheDir)}")
             logStageDiag(
@@ -1642,7 +2201,8 @@ object DownloadEngineExecutor {
                     "playerDownloads=$playerDownloadCount " +
                     "downloadingPlayer=${if (playerDownloadCount > 0) "yes" else "no"} " +
                     "downloaded=${sessionSnapshot.unifiedDownloadedBytes} total=${sessionSnapshot.unifiedTotalBytes} " +
-                    "video=${sessionSnapshot.videoBytes} audio=${sessionSnapshot.audioBytes}"
+                    "video=${sessionSnapshot.videoBytes} audio=${sessionSnapshot.audioBytes} " +
+                    "cachedResumeAttempts=$cachedResumeAttempts"
             )
         }
 
@@ -1660,7 +2220,8 @@ object DownloadEngineExecutor {
             ?.trim()
             ?.removeSurrounding("\"")
             ?.let { path -> File(path).takeIf { it.isFile && it.length() > 0L } }
-        val finalFile = reportedFinalFile
+        val finalFile = cachedResumeResult
+            ?: reportedFinalFile
             ?: MediaStoreExporter.findFinishedMediaFile(workDir)
             ?: throw IllegalStateException("Download finished but no output media file was found in ${workDir.absolutePath}")
 
