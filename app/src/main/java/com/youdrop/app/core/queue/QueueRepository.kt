@@ -13,6 +13,7 @@ import com.youdrop.app.core.diagnostics.DownloadDiagnostics
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
+import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailStore
 import com.youdrop.app.core.worker.DownloadNotificationManager
@@ -86,6 +87,11 @@ class QueueRepository(private val context: Context) {
         return runCatching { dao.countActiveByUrl(url) > 0 }.getOrDefault(false)
     }
 
+    /** Active, paused, and completed task markers for the channel/playlist duplicate filter & skipped picker. */
+    suspend fun getQueuedMarkers(): List<com.youdrop.app.core.database.QueuedTaskMarker> {
+        return runCatching { dao.getQueuedMarkers() }.getOrDefault(emptyList())
+    }
+
     fun enqueue(spec: DownloadRequestSpec) {
         scope.launch {
             DebugEventLog.record(
@@ -94,7 +100,7 @@ class QueueRepository(private val context: Context) {
                 "enqueue requested type=${spec.mediaType} batch=${spec.isBatch} id=${spec.id.take(8)}"
             )
             val activeUrls = runCatching { dao.getActiveUrls().toSet() }.getOrDefault(emptySet())
-            if (!spec.isBatch && activeUrls.contains(spec.url)) {
+            if (!spec.isBatch && !spec.allowDuplicates && activeUrls.contains(spec.url)) {
                 DebugEventLog.record(context, "queue", "duplicate skipped url=${spec.url.take(64)}")
                 Timber.i("QueueRepository: Skipped duplicate active single download: %s", spec.url)
                 return@launch
@@ -108,7 +114,11 @@ class QueueRepository(private val context: Context) {
             if (spec.isBatch) {
                 if (spec.batchItems.isNotEmpty()) {
                     // Bulk insert pre-selected playlist items with genuine titles and thumbnails
-                    val batchItemsToQueue = spec.batchItems.filterNot { activeUrls.contains(it.url) }
+                    val batchItemsToQueue = if (spec.allowDuplicates) {
+                        spec.batchItems
+                    } else {
+                        spec.batchItems.filterNot { activeUrls.contains(it.url) }
+                    }
                     if (batchItemsToQueue.isEmpty()) {
                         DebugEventLog.record(context, "queue", "duplicate skipped all ${spec.batchItems.size} batch items")
                         Timber.i("QueueRepository: Skipped batch; all %d items already queued", spec.batchItems.size)
@@ -118,7 +128,10 @@ class QueueRepository(private val context: Context) {
                         val itemBytes = estimateItemBytes(
                             isAudio = spec.mediaType == "AUDIO",
                             targetHeight = spec.targetHeight,
-                            durationSeconds = item.durationSeconds
+                            durationSeconds = item.durationSeconds,
+                            videoCodec = spec.videoCodecPreference,
+                            audioCodec = spec.mergeAudioExtension,
+                            audioBitrateKbps = spec.mergeAudioBitrateKbps
                         )
                         val itemVid = DualEngineMetadataResolver.extractVideoId(item.url)
                         val itemThumb = item.thumbnailUrl?.takeIf { it.isNotBlank() } ?: itemVid?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
@@ -168,7 +181,11 @@ class QueueRepository(private val context: Context) {
                     prefetchThumbnails(entities)
                     Timber.i("QueueRepository: Enqueued %d batch items for playlist: %s", entities.size, spec.title)
                 } else if (spec.batchUrls.isNotEmpty()) {
-                    val batchUrlsToQueue = spec.batchUrls.filterNot { activeUrls.contains(it) }
+                    val batchUrlsToQueue = if (spec.allowDuplicates) {
+                        spec.batchUrls
+                    } else {
+                        spec.batchUrls.filterNot { activeUrls.contains(it) }
+                    }
                     if (batchUrlsToQueue.isEmpty()) {
                         DebugEventLog.record(context, "queue", "duplicate skipped all ${spec.batchUrls.size} batch urls")
                         Timber.i("QueueRepository: Skipped batch; all %d URLs already queued", spec.batchUrls.size)
@@ -177,7 +194,10 @@ class QueueRepository(private val context: Context) {
                     val defaultItemBytes = estimateItemBytes(
                         isAudio = spec.mediaType == "AUDIO",
                         targetHeight = spec.targetHeight,
-                        durationSeconds = 240L
+                        durationSeconds = 180L,
+                        videoCodec = spec.videoCodecPreference,
+                        audioCodec = spec.mergeAudioExtension,
+                        audioBitrateKbps = spec.mergeAudioBitrateKbps
                     )
                     val entities = batchUrlsToQueue.mapIndexed { index, url ->
                         val itemVid = DualEngineMetadataResolver.extractVideoId(url)
@@ -342,24 +362,33 @@ class QueueRepository(private val context: Context) {
         }
     }
 
-    private fun estimateItemBytes(isAudio: Boolean, targetHeight: Int?, durationSeconds: Long): Long {
+    private fun estimateItemBytes(
+        isAudio: Boolean,
+        targetHeight: Int?,
+        durationSeconds: Long,
+        videoCodec: String? = null,
+        audioCodec: String? = null,
+        audioBitrateKbps: Int? = null
+    ): Long {
         val dur = if (durationSeconds > 0) durationSeconds else 180L
+        val audioNorm = audioCodec.orEmpty().trim().uppercase()
+        val videoNorm = videoCodec.orEmpty().trim().uppercase()
+        val preferredOpus = audioNorm == "OPUS" || audioNorm == "WEBM" ||
+            (audioNorm != "AAC" && audioNorm != "M4A" &&
+                (videoNorm.contains("VP9") || videoNorm.contains("AV1")))
+        val audioKbps = when {
+            audioBitrateKbps != null && audioBitrateKbps > 0 ->
+                if (audioBitrateKbps == 100 && preferredOpus) 70 else audioBitrateKbps
+            preferredOpus -> 130
+            else -> 128
+        }
+        val audioBytes = (audioKbps * 1000L * dur) / 8L
         if (isAudio) {
-            return (128000L * dur) / 8L
+            return audioBytes
         }
         val h = targetHeight ?: 720
-        val vBitrate = when (h) {
-            2160 -> 12000000L
-            1440 -> 6000000L
-            1080 -> 2500000L
-            720 -> 1200000L
-            480 -> 650000L
-            360 -> 400000L
-            240 -> 220000L
-            144 -> 110000L
-            else -> 1200000L
-        }
-        return ((vBitrate + 128000L) * dur) / 8L
+        val vBitrate = FormatSelectorBuilder.estimateVideoBitrateBps(h, videoCodec)
+        return ((vBitrate * dur) / 8L) + audioBytes
     }
 
     private suspend fun expandAndEnqueuePlaylist(spec: DownloadRequestSpec) {
@@ -380,7 +409,10 @@ class QueueRepository(private val context: Context) {
                 val itemBytes = estimateItemBytes(
                     isAudio = spec.mediaType == "AUDIO",
                     targetHeight = spec.targetHeight,
-                    durationSeconds = item.duration
+                    durationSeconds = item.duration,
+                    videoCodec = spec.videoCodecPreference,
+                    audioCodec = spec.mergeAudioExtension,
+                    audioBitrateKbps = spec.mergeAudioBitrateKbps
                 )
 
                 DownloadTaskEntity(

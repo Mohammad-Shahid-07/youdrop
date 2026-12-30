@@ -1,0 +1,905 @@
+package com.youdrop.app.ui.modal
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.youdrop.app.core.database.QueuedTaskMarker
+import com.youdrop.app.core.extractor.BatchPlaylistItem
+import com.youdrop.app.core.extractor.DownloadRequestSpec
+import com.youdrop.app.core.extractor.DualEngineMetadataResolver
+import com.youdrop.app.core.extractor.FormatSelectorBuilder
+import com.youdrop.app.core.extractor.InnerTubeFastClient
+import com.youdrop.app.core.extractor.SubtitleTracks
+import com.youdrop.app.core.preferences.DownloadDefaults
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import timber.log.Timber
+import java.util.concurrent.atomic.AtomicInteger
+
+data class ChannelListVideoItem(
+    val videoId: String,
+    val url: String,
+    val index: Int,
+    val title: String,
+    val durationSeconds: Long,
+    val thumbnailUrl: String
+)
+
+enum class ChannelPickerMode {
+    CHOOSE,
+    SKIPPED
+}
+
+enum class ChannelPickerSort {
+    PAGE,
+    SHORTEST,
+    LONGEST
+}
+
+enum class PendingScrollAction {
+    NONE,
+    QUEUE,
+    OPEN_PICKER
+}
+
+data class ChannelDurationLimits(
+    val minSeconds: Long = 0L,
+    val maxSeconds: Long = 0L
+) {
+    val active: Boolean get() = minSeconds > 0L || maxSeconds > 0L
+
+    /** Live streams (`durationSeconds == 0`) are never excluded, matching the 1DM userscript. */
+    fun excludes(durationSeconds: Long): Boolean {
+        if (durationSeconds <= 0L) return false
+        if (maxSeconds > 0L && durationSeconds > maxSeconds) return true
+        if (minSeconds > 0L && durationSeconds < minSeconds) return true
+        return false
+    }
+
+    fun label(): String {
+        fun fmt(sec: Long): String {
+            val m = sec / 60.0
+            return if (m == m.toLong().toDouble()) m.toLong().toString() else String.format("%.1f", m)
+        }
+        return when {
+            minSeconds > 0L && maxSeconds > 0L -> "Outside ${fmt(minSeconds)}-${fmt(maxSeconds)} min"
+            maxSeconds > 0L -> "Over ${fmt(maxSeconds)} min"
+            else -> "Under ${fmt(minSeconds)} min"
+        }
+    }
+}
+
+data class ChannelDownloaderState(
+    val sourceUrl: String = "",
+    val title: String = "",
+    val isChannel: Boolean = true,
+    val listKey: String = "",
+    val isAudioOnlyTab: Boolean = false,
+    val resolutionHeight: Int = 360,
+    val videoCodec: String = "AV1",
+    val audioCodec: String = DownloadDefaults.AUDIO_CODEC_OPUS,
+    val audioQuality: String = DownloadDefaults.AUDIO_QUALITY_MEDIUM,
+    val rangeText: String = "",
+    val rangeError: String? = null,
+    val minMinutesText: String = "",
+    val maxMinutesText: String = "",
+    val addNumberPrefix: Boolean = false,
+    val autoScroll: Boolean = false,
+    val skipAlreadyQueued: Boolean = true,
+    val embedSubtitles: Boolean = true,
+    val saveSubtitleFile: Boolean = false,
+    val writeAutoSubtitles: Boolean = true,
+    val subtitleLanguages: String = SubtitleTracks.ENGLISH_SUB_LANGS,
+    val embedChapters: Boolean = false,
+    val selectedDownloadFolder: String = "Download/YouDrop",
+    val items: List<ChannelListVideoItem> = emptyList(),
+    val unpickedIds: Set<String> = emptySet(),
+    val forcedIds: Set<String> = emptySet(),
+    val queuedMarkersByVid: Map<String, QueuedTaskMarker> = emptyMap(),
+    val lastSkippedIds: List<String> = emptyList(),
+    val isScrolling: Boolean = false,
+    val scrollLoadedCount: Int = 0,
+    val scrollTargetCount: Int = 0,
+    val pendingScrollAction: PendingScrollAction = PendingScrollAction.NONE,
+    val measureSignature: String = "",
+    val measuredBytesByVid: Map<String, Long> = emptyMap(),
+    val isMeasuring: Boolean = false,
+    val measureDone: Int = 0,
+    val measureTotal: Int = 0,
+    val measureUnknown: Int = 0,
+    val measureError: String? = null,
+    val pickerMode: ChannelPickerMode? = null,
+    val pickerSearch: String = "",
+    val pickerSort: ChannelPickerSort = ChannelPickerSort.PAGE,
+    val skippedSelection: Set<String> = emptySet(),
+    val statusMessage: String? = null
+) {
+    val effectiveOutputContainer: String
+        get() = if (isAudioOnlyTab) {
+            if (audioCodec.equals(DownloadDefaults.AUDIO_CODEC_AAC, ignoreCase = true)) "m4a" else "opus"
+        } else {
+            resolveBatchContainer(videoCodec, audioCodec)
+        }
+
+    val durationLimits: ChannelDurationLimits
+        get() {
+            val min = minMinutesText.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.times(60.0)?.toLong() ?: 0L
+            val max = maxMinutesText.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.times(60.0)?.toLong() ?: 0L
+            return ChannelDurationLimits(minSeconds = min, maxSeconds = max)
+        }
+
+    val qualitySignature: String
+        get() = if (isAudioOnlyTab) {
+            "A|$audioCodec|$audioQuality"
+        } else {
+            "V|$resolutionHeight|$videoCodec|$audioCodec|$audioQuality"
+        }
+
+    /** Items in exact YouTube DOM order filtered by the Range field (or all items if blank/invalid). */
+    fun rangedItems(): List<ChannelListVideoItem> {
+        val trimmed = rangeText.trim()
+        if (trimmed.isEmpty() || items.isEmpty()) return items
+        val (indices, err) = parseBatchRangeSpec(trimmed, items.size)
+        if (err != null || indices == null) return items
+        return items.filter { it.index in indices }
+    }
+
+    fun isOutsideDuration(item: ChannelListVideoItem): Boolean =
+        durationLimits.active && durationLimits.excludes(item.durationSeconds)
+
+    fun isPicked(item: ChannelListVideoItem): Boolean =
+        if (isOutsideDuration(item)) item.videoId in forcedIds else item.videoId !in unpickedIds
+
+    fun selectedItems(): List<ChannelListVideoItem> =
+        rangedItems().filter { isPicked(it) }
+
+    fun isAlreadyQueued(videoId: String): Boolean =
+        queuedMarkersByVid.containsKey(videoId)
+
+    fun skippedCountInSelection(): Int =
+        if (skipAlreadyQueued) selectedItems().count { isAlreadyQueued(it.videoId) } else 0
+
+    fun outsideDurationCountInRange(): Int =
+        if (durationLimits.active) rangedItems().count { isOutsideDuration(it) && it.videoId !in forcedIds } else 0
+
+    internal fun toBatchEstimate(): BatchSizeEstimate {
+        val selected = selectedItems()
+        if (selected.isEmpty()) return BatchSizeEstimate(0L, 0L)
+        val totalSec = resolveBatchDurationSeconds(
+            selectedItems = selected.map {
+                BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds)
+            },
+            allItems = items.map {
+                BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds)
+            }
+        )
+        return if (isAudioOnlyTab) {
+            val audioKbps = batchAudioTargetKbps(videoCodec, audioCodec, audioQuality)
+            BatchSizeEstimate(videoBytes = 0L, audioBytes = (audioKbps * 1000L * totalSec) / 8L)
+        } else {
+            estimateBatchSize(resolutionHeight, totalSec, videoCodec, audioCodec, audioQuality)
+        }
+    }
+
+    /** Returns (knownTotalBytes, measuredCount, totalSelectedCount) for the current quality signature. */
+    fun measuredSummary(): Triple<Long, Int, Int> {
+        val selected = selectedItems()
+        if (measureSignature != qualitySignature || selected.isEmpty()) return Triple(0L, 0, selected.size)
+        var bytes = 0L
+        var count = 0
+        for (item in selected) {
+            val sz = measuredBytesByVid[item.videoId]
+            if (sz != null && sz > 0L) {
+                bytes += sz
+                count++
+            }
+        }
+        return Triple(bytes, count, selected.size)
+    }
+}
+
+class ChannelDownloaderViewModel : ViewModel() {
+
+    private val _state = MutableStateFlow<ChannelDownloaderState?>(null)
+    val state: StateFlow<ChannelDownloaderState?> = _state.asStateFlow()
+
+    private var measureJob: Job? = null
+
+    fun open(
+        url: String,
+        title: String,
+        isChannel: Boolean,
+        listKey: String,
+        initialItemsJson: String? = null,
+        queuedMarkers: List<QueuedTaskMarker> = emptyList()
+    ) {
+        val d = DownloadDefaults.current
+        val prev = _state.value
+        val sameList = prev != null && prev.listKey == listKey && listKey.isNotBlank()
+        val markerMap = indexMarkers(queuedMarkers)
+        val parsedItems = initialItemsJson?.let { parseCollectedItemsJson(it).second }.orEmpty()
+
+        val base = if (sameList && prev != null) {
+            prev.copy(
+                sourceUrl = url,
+                title = title.ifBlank { prev.title },
+                isChannel = isChannel,
+                items = if (parsedItems.isNotEmpty()) parsedItems else prev.items,
+                queuedMarkersByVid = markerMap,
+                pickerMode = null,
+                statusMessage = null
+            )
+        } else {
+            cancelMeasure()
+            ChannelDownloaderState(
+                sourceUrl = url,
+                title = title.ifBlank { if (isChannel) "Channel Videos" else "YouTube Playlist" },
+                isChannel = isChannel,
+                listKey = listKey,
+                resolutionHeight = d.resolutionHeight,
+                videoCodec = d.videoCodec,
+                audioCodec = d.audioCodec,
+                audioQuality = d.audioQuality,
+                addNumberPrefix = d.numberPrefix,
+                embedSubtitles = d.embedSubtitles,
+                saveSubtitleFile = d.saveSubtitleFile,
+                writeAutoSubtitles = d.writeAutoSubtitles,
+                subtitleLanguages = d.subtitleLanguages,
+                embedChapters = d.embedChapters,
+                items = parsedItems,
+                queuedMarkersByVid = markerMap
+            )
+        }
+        _state.value = base
+    }
+
+    fun applyCollectedItemsJson(json: String) {
+        val current = _state.value ?: return
+        val (key, parsed) = parseCollectedItemsJson(json)
+        if (parsed.isEmpty() && current.items.isNotEmpty() && key == current.listKey) return
+        val listChanged = key.isNotBlank() && current.listKey.isNotBlank() && key != current.listKey
+        val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
+            parseBatchRangeSpec(it, parsed.size).second
+        }
+        _state.value = current.copy(
+            listKey = key.ifBlank { current.listKey },
+            items = parsed,
+            rangeError = if (parsed.isNotEmpty()) rangeErr else null,
+            unpickedIds = if (listChanged) emptySet() else current.unpickedIds,
+            forcedIds = if (listChanged) emptySet() else current.forcedIds,
+            lastSkippedIds = if (listChanged) emptyList() else current.lastSkippedIds
+        )
+    }
+
+    fun updateQueuedMarkers(markers: List<QueuedTaskMarker>) {
+        val current = _state.value ?: return
+        _state.value = current.copy(queuedMarkersByVid = indexMarkers(markers))
+    }
+
+    fun dismiss() {
+        cancelMeasure()
+        _state.value = null
+    }
+
+    fun selectTab(isAudio: Boolean) {
+        updateQuality { it.copy(isAudioOnlyTab = isAudio) }
+    }
+
+    fun selectResolution(height: Int) {
+        updateQuality { it.copy(resolutionHeight = height) }
+    }
+
+    fun selectVideoCodec(codec: String) {
+        updateQuality { it.copy(videoCodec = codec) }
+    }
+
+    fun selectAudioCodec(codec: String) {
+        updateQuality { it.copy(audioCodec = codec) }
+    }
+
+    fun selectAudioQuality(quality: String) {
+        updateQuality { it.copy(audioQuality = quality) }
+    }
+
+    private inline fun updateQuality(transform: (ChannelDownloaderState) -> ChannelDownloaderState) {
+        val current = _state.value ?: return
+        val next = transform(current)
+        if (next.qualitySignature != current.qualitySignature) {
+            cancelMeasure()
+            _state.value = next.copy(
+                measureSignature = next.qualitySignature,
+                measuredBytesByVid = emptyMap(),
+                measureDone = 0,
+                measureTotal = 0,
+                measureUnknown = 0,
+                measureError = null,
+                statusMessage = null
+            )
+        } else {
+            _state.value = next
+        }
+    }
+
+    fun updateRange(raw: String) {
+        val current = _state.value ?: return
+        val trimmed = raw.trim()
+        val err = when {
+            trimmed.isEmpty() || current.items.isEmpty() -> null
+            else -> parseBatchRangeSpec(trimmed, current.items.size).second
+        }
+        _state.value = current.copy(rangeText = raw, rangeError = err, statusMessage = null)
+    }
+
+    fun updateMinMinutes(raw: String) {
+        val current = _state.value ?: return
+        _state.value = current.copy(minMinutesText = raw.filter { it.isDigit() || it == '.' }, statusMessage = null)
+    }
+
+    fun updateMaxMinutes(raw: String) {
+        val current = _state.value ?: return
+        _state.value = current.copy(maxMinutesText = raw.filter { it.isDigit() || it == '.' }, statusMessage = null)
+    }
+
+    fun toggleNumberPrefix(enabled: Boolean) {
+        _state.value = _state.value?.copy(addNumberPrefix = enabled)
+    }
+
+    fun toggleAutoScroll(enabled: Boolean) {
+        _state.value = _state.value?.copy(autoScroll = enabled)
+    }
+
+    fun toggleSkipAlreadyQueued(enabled: Boolean) {
+        _state.value = _state.value?.copy(skipAlreadyQueued = enabled)
+    }
+
+    fun toggleEmbedSubtitles(enabled: Boolean) {
+        val current = _state.value ?: return
+        _state.value = current.copy(
+            embedSubtitles = enabled,
+            saveSubtitleFile = if (enabled) false else current.saveSubtitleFile
+        )
+    }
+
+    fun toggleSaveSubtitleFile(enabled: Boolean) {
+        val current = _state.value ?: return
+        _state.value = current.copy(
+            saveSubtitleFile = enabled,
+            embedSubtitles = if (enabled) false else current.embedSubtitles
+        )
+    }
+
+    fun toggleSubtitleAutoFallback(enabled: Boolean) {
+        val current = _state.value ?: return
+        _state.value = current.copy(
+            writeAutoSubtitles = enabled,
+            subtitleLanguages = if (enabled) SubtitleTracks.ENGLISH_SUB_LANGS else "en"
+        )
+    }
+
+    fun toggleEmbedChapters(enabled: Boolean) {
+        _state.value = _state.value?.copy(embedChapters = enabled)
+    }
+
+    fun selectDownloadFolder(folder: String) {
+        _state.value = _state.value?.copy(selectedDownloadFolder = folder)
+    }
+
+    // ---- Auto-scroll progress from YouTubeJsBridge ----
+
+    fun beginAutoScroll(targetCount: Int, action: PendingScrollAction) {
+        val current = _state.value ?: return
+        _state.value = current.copy(
+            isScrolling = true,
+            scrollLoadedCount = current.items.size,
+            scrollTargetCount = targetCount,
+            pendingScrollAction = action,
+            statusMessage = null
+        )
+    }
+
+    /** Returns the [PendingScrollAction] to run now when auto-scroll completes cleanly. */
+    fun onAutoScrollProgress(
+        loaded: Int,
+        need: Int,
+        done: Boolean,
+        reason: String,
+        itemsJson: String
+    ): PendingScrollAction {
+        val current = _state.value ?: return PendingScrollAction.NONE
+        val parsed = if (itemsJson.isNotBlank()) parseCollectedItemsJson(itemsJson).second else current.items
+        val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() && parsed.isNotEmpty() }?.let {
+            parseBatchRangeSpec(it, parsed.size).second
+        }
+        val actionToFire = if (done && reason != "stopped" && reason != "left_page") {
+            current.pendingScrollAction
+        } else {
+            PendingScrollAction.NONE
+        }
+        val status = when {
+            !done -> null
+            reason == "left_page" -> "Stopped — you left the page."
+            reason == "stopped" -> "Stopped loading at ${parsed.size} videos."
+            else -> null
+        }
+        _state.value = current.copy(
+            items = parsed.ifEmpty { current.items },
+            rangeError = rangeErr,
+            isScrolling = !done,
+            scrollLoadedCount = loaded,
+            scrollTargetCount = need,
+            pendingScrollAction = if (done) PendingScrollAction.NONE else current.pendingScrollAction,
+            statusMessage = status ?: current.statusMessage
+        )
+        return actionToFire
+    }
+
+    // ---- Sub-picker (Choose videos / Skipped already queued) ----
+
+    fun openChoosePicker() {
+        val current = _state.value ?: return
+        _state.value = current.copy(
+            pickerMode = ChannelPickerMode.CHOOSE,
+            pickerSearch = "",
+            pickerSort = ChannelPickerSort.PAGE
+        )
+    }
+
+    fun openSkippedPicker() {
+        val current = _state.value ?: return
+        if (current.lastSkippedIds.isEmpty()) return
+        _state.value = current.copy(
+            pickerMode = ChannelPickerMode.SKIPPED,
+            pickerSearch = "",
+            pickerSort = ChannelPickerSort.PAGE,
+            skippedSelection = emptySet()
+        )
+    }
+
+    fun closePicker() {
+        val current = _state.value ?: return
+        _state.value = current.copy(pickerMode = null, pickerSearch = "")
+    }
+
+    fun updatePickerSearch(raw: String) {
+        _state.value = _state.value?.copy(pickerSearch = raw)
+    }
+
+    fun selectPickerSort(sort: ChannelPickerSort) {
+        _state.value = _state.value?.copy(pickerSort = sort)
+    }
+
+    fun togglePickerItem(item: ChannelListVideoItem) {
+        val current = _state.value ?: return
+        if (current.pickerMode == ChannelPickerMode.SKIPPED) {
+            val next = current.skippedSelection.toMutableSet()
+            if (!next.add(item.videoId)) next.remove(item.videoId)
+            _state.value = current.copy(skippedSelection = next)
+            return
+        }
+        if (current.isOutsideDuration(item)) {
+            val next = current.forcedIds.toMutableSet()
+            if (!next.add(item.videoId)) next.remove(item.videoId)
+            _state.value = current.copy(forcedIds = next)
+        } else {
+            val next = current.unpickedIds.toMutableSet()
+            if (!next.add(item.videoId)) next.remove(item.videoId)
+            _state.value = current.copy(unpickedIds = next)
+        }
+    }
+
+    /** Matches 1DM's `pickBulk`: acts only on items matching search and passing the duration filter. */
+    fun bulkPickerAction(mode: String) {
+        val current = _state.value ?: return
+        val term = current.pickerSearch.trim().lowercase()
+        val eligible = if (current.pickerMode == ChannelPickerMode.SKIPPED) {
+            val skippedSet = current.lastSkippedIds.toSet()
+            current.items.filter { it.videoId in skippedSet && (term.isEmpty() || it.title.lowercase().contains(term)) }
+        } else {
+            current.rangedItems().filter {
+                !current.isOutsideDuration(it) && (term.isEmpty() || it.title.lowercase().contains(term))
+            }
+        }
+        if (current.pickerMode == ChannelPickerMode.SKIPPED) {
+            val next = current.skippedSelection.toMutableSet()
+            for (it in eligible) {
+                when (mode) {
+                    "all" -> next.add(it.videoId)
+                    "none" -> next.remove(it.videoId)
+                    "invert" -> if (!next.add(it.videoId)) next.remove(it.videoId)
+                }
+            }
+            _state.value = current.copy(skippedSelection = next)
+        } else {
+            val nextUnpicked = current.unpickedIds.toMutableSet()
+            for (it in eligible) {
+                val pickedNow = it.videoId !in nextUnpicked
+                val targetPicked = when (mode) {
+                    "all" -> true
+                    "none" -> false
+                    else -> !pickedNow
+                }
+                if (targetPicked) nextUnpicked.remove(it.videoId) else nextUnpicked.add(it.videoId)
+            }
+            _state.value = current.copy(unpickedIds = nextUnpicked)
+        }
+    }
+
+    // ---- Optional exact size measurement (3 staggered VisionOS workers) ----
+
+    fun toggleMeasureExactSizes() {
+        val current = _state.value ?: return
+        if (current.isMeasuring) {
+            cancelMeasure()
+            _state.value = _state.value?.copy(isMeasuring = false, measureError = "Stopped measuring.")
+            return
+        }
+        val targets = current.selectedItems()
+        if (targets.isEmpty()) return
+        val sig = current.qualitySignature
+        val isAudio = current.isAudioOnlyTab
+        val res = current.resolutionHeight
+        val vCodec = current.videoCodec
+        val aCodec = current.audioCodec
+        val aQual = current.audioQuality
+        val existingCache = if (current.measureSignature == sig) current.measuredBytesByVid else emptyMap()
+        val toFetch = targets.filterNot { existingCache.containsKey(it.videoId) }
+
+        if (toFetch.isEmpty()) {
+            _state.value = current.copy(
+                measureSignature = sig,
+                isMeasuring = false,
+                measureDone = targets.size,
+                measureTotal = targets.size,
+                measureError = null
+            )
+            return
+        }
+
+        _state.value = current.copy(
+            measureSignature = sig,
+            measuredBytesByVid = existingCache,
+            isMeasuring = true,
+            measureDone = targets.size - toFetch.size,
+            measureTotal = targets.size,
+            measureUnknown = 0,
+            measureError = null
+        )
+
+        measureJob = viewModelScope.launch {
+            val cacheMutex = Mutex()
+            val results = existingCache.toMutableMap()
+            val unknown = AtomicInteger(0)
+            val done = AtomicInteger(targets.size - toFetch.size)
+            val nextIdx = AtomicInteger(0)
+            val failures = AtomicInteger(0)
+            var activeVd: String? = InnerTubeFastClient.getCachedGoodVisionOsVisitorData()
+
+            try {
+                suspend fun ensureVisitorData(sampleVid: String): String? {
+                    activeVd?.let { return it }
+                    val fresh = InnerTubeFastClient.fetchFreshAnonymousVisitorData(sampleVid)
+                    if (!fresh.isNullOrBlank()) activeVd = fresh
+                    return activeVd
+                }
+
+                coroutineScope {
+                    val workers = (0 until 3).map { workerIdx ->
+                        async(Dispatchers.IO) {
+                            if (workerIdx > 0) delay(workerIdx * 450L)
+                            while (true) {
+                                val idx = nextIdx.getAndIncrement()
+                                if (idx >= toFetch.size) break
+                                val item = toFetch[idx]
+                                val vd = ensureVisitorData(item.videoId)
+                                val bytes = if (!vd.isNullOrBlank()) {
+                                    val outcome = InnerTubeFastClient.fetchVisionOsWithVisitorData(item.videoId, vd)
+                                    val json = outcome.json
+                                    if (json != null) {
+                                        computeExactBytesFromPlayerJson(json, isAudio, res, vCodec, aCodec, aQual)
+                                    } else {
+                                        failures.incrementAndGet()
+                                        null
+                                    }
+                                } else {
+                                    failures.incrementAndGet()
+                                    null
+                                }
+                                if (bytes != null && bytes > 0L) {
+                                    cacheMutex.withLock { results[item.videoId] = bytes }
+                                } else {
+                                    unknown.incrementAndGet()
+                                }
+                                val dCount = done.incrementAndGet()
+                                withContext(Dispatchers.Main.immediate) {
+                                    val snap = _state.value ?: return@withContext
+                                    if (snap.qualitySignature == sig) {
+                                        _state.value = snap.copy(
+                                            measuredBytesByVid = cacheMutex.withLock { results.toMap() },
+                                            measureDone = dCount,
+                                            measureUnknown = unknown.get()
+                                        )
+                                    }
+                                }
+                                delay(250L)
+                            }
+                        }
+                    }
+                    workers.awaitAll()
+                }
+                val snap = _state.value
+                if (snap != null && snap.qualitySignature == sig) {
+                    _state.value = snap.copy(
+                        isMeasuring = false,
+                        measureError = if (failures.get() > 0) "${failures.get()} could not be measured" else null
+                    )
+                }
+            } catch (_: CancellationException) {
+                // User cancelled or changed settings.
+            } catch (e: Exception) {
+                Timber.w(e, "ChannelDownloader: exact size estimate failed")
+                _state.value = _state.value?.copy(isMeasuring = false, measureError = e.message ?: "Measure failed")
+            }
+        }
+    }
+
+    private fun cancelMeasure() {
+        measureJob?.cancel()
+        measureJob = null
+    }
+
+    // ---- Queue builder ----
+
+    /**
+     * Builds the batch [DownloadRequestSpec] for either the current filtered selection
+     * (`onlyVideoIds == null`) or an explicit re-queue from the "See N skipped" picker.
+     */
+    fun buildQueueSpec(onlyVideoIds: Set<String>? = null): DownloadRequestSpec? {
+        val current = _state.value ?: return null
+        val isRequeue = onlyVideoIds != null
+        val candidateItems = if (isRequeue) {
+            current.items.filter { it.videoId in onlyVideoIds }
+        } else {
+            current.selectedItems()
+        }
+        if (candidateItems.isEmpty()) return null
+
+        val skippedIds = mutableListOf<String>()
+        val finalItems = if (!isRequeue && current.skipAlreadyQueued) {
+            candidateItems.filter { item ->
+                if (current.isAlreadyQueued(item.videoId)) {
+                    skippedIds.add(item.videoId)
+                    false
+                } else {
+                    true
+                }
+            }
+        } else {
+            candidateItems
+        }
+
+        if (!isRequeue) {
+            _state.value = current.copy(
+                lastSkippedIds = skippedIds,
+                statusMessage = when {
+                    finalItems.isEmpty() && skippedIds.isNotEmpty() ->
+                        "All ${skippedIds.size} selected video(s) are already queued or completed."
+                    skippedIds.isNotEmpty() ->
+                        "Queued ${finalItems.size} · skipped ${skippedIds.size} (already queued)"
+                    else ->
+                        "Queued ${finalItems.size} video(s)"
+                }
+            )
+        } else {
+            val remainingSkipped = current.lastSkippedIds.filterNot { it in onlyVideoIds }
+            _state.value = current.copy(
+                lastSkippedIds = remainingSkipped,
+                pickerMode = null,
+                skippedSelection = emptySet(),
+                statusMessage = "Re-queued ${finalItems.size} skipped video(s)"
+            )
+        }
+
+        if (finalItems.isEmpty()) return null
+
+        val isAudio = current.isAudioOnlyTab
+        val audioCap = batchAudioQualityToBitrateCap(current.audioQuality)
+        val audioBuilderCodec = scriptAudioCodecToBuilder(current.audioCodec)
+        val audioExt = if (current.audioCodec.equals(DownloadDefaults.AUDIO_CODEC_AAC, ignoreCase = true)) "m4a" else "opus"
+        val formatSelector = if (isAudio) {
+            FormatSelectorBuilder.buildAudioSelector(audioExt, audioCap)
+        } else {
+            FormatSelectorBuilder.buildVideoSelector(
+                current.resolutionHeight,
+                current.videoCodec,
+                audioBuilderCodec,
+                null,
+                audioCap
+            )
+        }
+        val batchItems = finalItems.mapIndexed { idx, item ->
+            val rawTitle = item.title
+            val title = if (current.addNumberPrefix) {
+                val prefix = String.format("%02d - ", idx + 1)
+                val stripped = rawTitle.replace(Regex("""^\d{1,3}\s*[-.]\s*"""), "")
+                "$prefix$stripped"
+            } else {
+                rawTitle
+            }
+            BatchPlaylistItem(
+                url = item.url,
+                title = title,
+                author = current.title,
+                durationSeconds = item.durationSeconds,
+                thumbnailUrl = item.thumbnailUrl,
+                isSelected = true
+            )
+        }
+        val mergeAudioExt = when {
+            isAudio -> null
+            current.audioCodec.equals(DownloadDefaults.AUDIO_CODEC_OPUS, ignoreCase = true) -> "opus"
+            current.audioCodec.equals(DownloadDefaults.AUDIO_CODEC_AAC, ignoreCase = true) -> "m4a"
+            else -> null
+        }
+        val wantsSubs = !isAudio && (current.embedSubtitles || current.saveSubtitleFile)
+        val estimateTotal = current.toBatchEstimate().totalBytes
+
+        return DownloadRequestSpec(
+            url = current.sourceUrl,
+            title = current.title,
+            author = current.title,
+            thumbnailUrl = finalItems.firstOrNull()?.thumbnailUrl,
+            mediaType = if (isAudio) "AUDIO" else "VIDEO",
+            targetHeight = if (isAudio) null else current.resolutionHeight,
+            formatSelector = formatSelector,
+            outputExtension = current.effectiveOutputContainer,
+            expectedSizeBytes = estimateTotal,
+            durationSeconds = 0L,
+            isBatch = true,
+            batchUrls = batchItems.map { it.url },
+            batchItems = batchItems,
+            embedSubtitles = if (isAudio) false else current.embedSubtitles,
+            embedChapters = if (isAudio) false else current.embedChapters,
+            subtitleLanguages = if (wantsSubs) SubtitleTracks.sanitizeYtDlpSubLanguages(current.subtitleLanguages) else null,
+            writeAutoSubtitles = current.writeAutoSubtitles,
+            saveSubtitleFile = if (isAudio) false else current.saveSubtitleFile,
+            downloadFolder = current.selectedDownloadFolder,
+            videoCodecPreference = if (isAudio) null else current.videoCodec,
+            mergeAudioExtension = mergeAudioExt,
+            mergeAudioBitrateKbps = audioCap,
+            allowDuplicates = isRequeue
+        )
+    }
+
+    override fun onCleared() {
+        cancelMeasure()
+        super.onCleared()
+    }
+
+    private fun indexMarkers(markers: List<QueuedTaskMarker>): Map<String, QueuedTaskMarker> {
+        val map = LinkedHashMap<String, QueuedTaskMarker>(markers.size)
+        for (m in markers) {
+            val vid = m.videoId?.takeIf { it.isNotBlank() }
+                ?: DualEngineMetadataResolver.extractVideoId(m.url)
+            if (!vid.isNullOrBlank()) {
+                val prev = map[vid]
+                if (prev == null || m.createdAt > prev.createdAt) {
+                    map[vid] = m
+                }
+            }
+        }
+        return map
+    }
+
+    private fun parseCollectedItemsJson(raw: String): Pair<String, List<ChannelListVideoItem>> {
+        return runCatching {
+            val root = JSONObject(raw)
+            val key = root.optString("key")
+            val arr = root.optJSONArray("items") ?: return key to emptyList()
+            val list = ArrayList<ChannelListVideoItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val vid = obj.optString("videoId").trim()
+                if (vid.isEmpty()) continue
+                val url = obj.optString("url").ifBlank { "https://www.youtube.com/watch?v=$vid" }
+                val idx = obj.optInt("index", list.size + 1)
+                val title = obj.optString("title").ifBlank { "Video $vid" }
+                val dur = obj.optLong("durationSeconds", 0L).coerceAtLeast(0L)
+                val thumb = obj.optString("thumbnailUrl").ifBlank { "https://i.ytimg.com/vi/$vid/default.jpg" }
+                list.add(ChannelListVideoItem(vid, url, idx, title, dur, thumb))
+            }
+            key to list
+        }.getOrElse { "" to emptyList() }
+    }
+
+    private fun computeExactBytesFromPlayerJson(
+        playerJson: JSONObject,
+        isAudioOnly: Boolean,
+        targetHeight: Int,
+        videoCodec: String,
+        audioCodec: String,
+        audioQuality: String
+    ): Long? {
+        val adaptive = playerJson.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+            ?: return null
+        data class RawFmt(
+            val isVideo: Boolean,
+            val height: Int,
+            val codec: String,
+            val bitrate: Long,
+            val contentLength: Long,
+            val defaultTrack: Boolean
+        )
+        val videos = mutableListOf<RawFmt>()
+        val audios = mutableListOf<RawFmt>()
+        for (i in 0 until adaptive.length()) {
+            val f = adaptive.optJSONObject(i) ?: continue
+            val mime = f.optString("mimeType").lowercase()
+            val clen = f.optString("contentLength").toLongOrNull() ?: 0L
+            val bitrate = f.optLong("bitrate", 0L)
+            if (mime.startsWith("video/")) {
+                val vCodec = when {
+                    mime.contains("av01") || mime.contains("av1") -> "AV1"
+                    mime.contains("vp9") || mime.contains("vp09") -> "VP9"
+                    else -> "H.264"
+                }
+                videos.add(RawFmt(true, f.optInt("height", 0), vCodec, bitrate, clen, false))
+            } else if (mime.startsWith("audio/")) {
+                val aCodec = when {
+                    mime.contains("opus") || mime.contains("webm") -> "Opus"
+                    else -> "AAC"
+                }
+                val isDefault = f.optJSONObject("audioTrack")?.optBoolean("audioIsDefault", false) ?: true
+                audios.add(RawFmt(false, 0, aCodec, bitrate, clen, isDefault))
+            }
+        }
+        fun pickAudio(): RawFmt? {
+            if (audios.isEmpty()) return null
+            val defaults = audios.filter { it.defaultTrack }.ifEmpty { audios }
+            val wanted = audioCodec.trim().uppercase()
+            val filtered = when (wanted) {
+                "OPUS", "WEBM" -> defaults.filter { it.codec == "Opus" }.ifEmpty { defaults }
+                "AAC", "M4A" -> defaults.filter { it.codec == "AAC" }.ifEmpty { defaults }
+                else -> defaults
+            }.sortedByDescending { it.bitrate }
+            return when (audioQuality.trim().lowercase()) {
+                "high" -> filtered.first()
+                "low" -> filtered.last()
+                "medium" -> filtered[filtered.size / 2]
+                else -> {
+                    val target = audioQuality.trim().toLongOrNull()?.times(1000L)
+                    if (target != null) filtered.minByOrNull { kotlin.math.abs(it.bitrate - target) } else filtered.first()
+                }
+            }
+        }
+        val aPick = pickAudio() ?: return null
+        if (isAudioOnly) return aPick.contentLength.takeIf { it > 0L }
+        val exactV = videos.filter { it.height == targetHeight && it.codec.equals(videoCodec, true) }
+            .maxByOrNull { it.bitrate }
+            ?: videos.filter { it.height == targetHeight }.maxByOrNull { it.bitrate }
+        val vPick = exactV ?: run {
+            val upper = videos.filter { it.height > targetHeight }.map { it.height }.distinct().sorted()
+            if (upper.isNotEmpty()) {
+                val tier = videos.filter { it.height == upper.first() }
+                tier.filter { it.codec.equals(videoCodec, true) }.maxByOrNull { it.bitrate }
+                    ?: tier.maxByOrNull { it.bitrate }
+            } else {
+                videos.filter { it.height < targetHeight }.maxByOrNull { it.height } ?: videos.firstOrNull()
+            }
+        } ?: return null
+        return if (vPick.contentLength > 0L && aPick.contentLength > 0L) {
+            vPick.contentLength + aPick.contentLength
+        } else null
+    }
+}

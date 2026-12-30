@@ -261,6 +261,8 @@ data class DownloadRequestSpec(
     val directAudioFormatId: String? = null,
     val directAudioContainer: String? = null,
     val directAudioCodec: String? = null,
+    /** When true, bypasses active-URL deduplication (used when re-queueing skipped items). */
+    val allowDuplicates: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
 

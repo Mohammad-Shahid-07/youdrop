@@ -699,6 +699,26 @@ fun SettingsScreen(
                         onSelect = { DownloadDefaults.setCardActionMode(context, it) }
                     )
 
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DefaultsSwitchRow(
+                        title = "Channel downloader",
+                        subtitle = "Show download button on channel Videos, Shorts & Live tabs with range, duration filter, video picker & auto-scroll",
+                        checked = downloadDefaults.channelDownloaderEnabled,
+                        onCheckedChange = { DownloadDefaults.setChannelDownloaderEnabled(context, it) }
+                    )
+
+                    if (downloadDefaults.channelDownloaderEnabled) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp)) {
+                            DefaultsSwitchRow(
+                                title = "Use same panel for playlists",
+                                subtitle = "Open the channel downloader panel on playlist pages instead of the standard playlist picker",
+                                checked = downloadDefaults.useChannelPanelForPlaylists,
+                                onCheckedChange = { DownloadDefaults.setUseChannelPanelForPlaylists(context, it) }
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "Subtitle tracks are embedded as a soft subtitle stream inside the merged file. yt-dlp handles subtitles as fallback when the direct caption fetch or native merge cannot run.",

@@ -28,7 +28,8 @@ class YouTubeJsBridge(
     private val onPayloadRefreshed: ((DownloadTriggerPayload) -> Unit)? = null,
     private val onUrlChanged: ((String, String) -> Unit)? = null,
     private val onQuickDownload: ((DownloadTriggerPayload) -> Unit)? = null,
-    private val onCardModeChanged: ((String) -> Unit)? = null
+    private val onCardModeChanged: ((String) -> Unit)? = null,
+    private val onBatchScrollProgress: ((Int, Int, Boolean, String, String) -> Unit)? = null
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -216,6 +217,15 @@ class YouTubeJsBridge(
      * Long-press on an injected card chip toggles quick <-> panel in the page. Native persists the
      * choice in DownloadDefaults so Settings and every future page load agree.
      */
+    @JavascriptInterface
+    fun onBatchScrollProgress(loaded: Int, need: Int, done: Boolean, reason: String?, itemsJson: String?) {
+        val safeReason = reason.orEmpty()
+        val safeItems = itemsJson.orEmpty()
+        mainHandler.post {
+            onBatchScrollProgress?.invoke(loaded, need, done, safeReason, safeItems)
+        }
+    }
+
     @JavascriptInterface
     fun onCardModeChanged(mode: String?) {
         val clean = mode?.trim()?.lowercase(java.util.Locale.US).orEmpty()

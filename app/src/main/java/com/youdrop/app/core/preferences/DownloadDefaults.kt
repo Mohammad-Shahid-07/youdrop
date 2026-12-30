@@ -35,7 +35,11 @@ data class DownloadDefaultsData(
     /** Show the compact native quick-download button on video/playlist pages. */
     val showQuickButton: Boolean = true,
     /** Injected card chip action: QUICK (defaults), PANEL (quality picker) or OFF. */
-    val cardActionMode: String = "QUICK"
+    val cardActionMode: String = "QUICK",
+    /** Show a Download button on channel Videos/Shorts/Live tabs opening the channel batch panel. */
+    val channelDownloaderEnabled: Boolean = false,
+    /** When channel downloader is enabled, reuse its full panel for playlist pages too. */
+    val useChannelPanelForPlaylists: Boolean = false
 ) {
     /** yt-dlp `--sub-langs` value derived from the preference (exact English codes, no wildcards). */
     val subtitleLanguages: String
@@ -68,6 +72,8 @@ object DownloadDefaults {
     private const val KEY_NUMBER_PREFIX = "number_prefix"
     private const val KEY_SHOW_QUICK_BUTTON = "show_quick_button"
     private const val KEY_CARD_ACTION_MODE = "card_action_mode"
+    private const val KEY_CHANNEL_DOWNLOADER_ENABLED = "channel_downloader_enabled"
+    private const val KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS = "use_channel_panel_for_playlists"
 
     const val SUBTITLE_MODE_OFF = "OFF"
     const val SUBTITLE_MODE_EMBED = "EMBED"
@@ -159,6 +165,8 @@ object DownloadDefaults {
     fun setNumberPrefix(context: Context, enabled: Boolean) = update(context, KEY_NUMBER_PREFIX, enabled)
     fun setShowQuickButton(context: Context, enabled: Boolean) = update(context, KEY_SHOW_QUICK_BUTTON, enabled)
     fun setCardActionMode(context: Context, mode: String) = update(context, KEY_CARD_ACTION_MODE, mode)
+    fun setChannelDownloaderEnabled(context: Context, enabled: Boolean) = update(context, KEY_CHANNEL_DOWNLOADER_ENABLED, enabled)
+    fun setUseChannelPanelForPlaylists(context: Context, enabled: Boolean) = update(context, KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, enabled)
 
     private fun update(context: Context, key: String, value: Any) {
         val appContext = context.applicationContext
@@ -200,7 +208,9 @@ object DownloadDefaults {
             embedChapters = prefs.getBoolean(KEY_EMBED_CHAPTERS, d.embedChapters),
             numberPrefix = prefs.getBoolean(KEY_NUMBER_PREFIX, d.numberPrefix),
             showQuickButton = prefs.getBoolean(KEY_SHOW_QUICK_BUTTON, d.showQuickButton),
-            cardActionMode = cardActionMode
+            cardActionMode = cardActionMode,
+            channelDownloaderEnabled = prefs.getBoolean(KEY_CHANNEL_DOWNLOADER_ENABLED, d.channelDownloaderEnabled),
+            useChannelPanelForPlaylists = prefs.getBoolean(KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, d.useChannelPanelForPlaylists)
         )
     }
 }

@@ -7,6 +7,15 @@ import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
+/** Lightweight marker used to detect already-queued/completed videos and populate the skipped picker. */
+data class QueuedTaskMarker(
+    val url: String,
+    val videoId: String?,
+    val title: String,
+    val status: TaskStatus,
+    val createdAt: Long
+)
+
 @Dao
 interface DownloadDao {
 
@@ -37,6 +46,10 @@ interface DownloadDao {
     /** URLs currently pending/downloading, used to skip duplicate queue entries. */
     @Query("SELECT url FROM download_tasks WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
     suspend fun getActiveUrls(): List<String>
+
+    /** Active, paused, and completed tasks used by the channel/playlist duplicate check & skipped picker. */
+    @Query("SELECT url, videoId, title, status, createdAt FROM download_tasks WHERE status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING', 'PAUSED', 'COMPLETED')")
+    suspend fun getQueuedMarkers(): List<QueuedTaskMarker>
 
     @Query("SELECT COUNT(*) FROM download_tasks WHERE url = :url AND status IN ('PENDING', 'DOWNLOADING', 'MERGING', 'EXPANDING')")
     suspend fun countActiveByUrl(url: String): Int

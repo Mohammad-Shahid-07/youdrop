@@ -90,6 +90,14 @@ object FastDirectDownloader {
         val summary: String
     )
 
+    data class AudioMetadata(
+        val title: String?,
+        val artist: String?,
+        val sourceUrl: String?,
+        val thumbnailUrl: String?,
+        val videoId: String?
+    )
+
     /**
      * Builds the request for one CDN stream using either minimal UA-only headers or exact v1
      * headers (User-Agent + Referer + Origin + WebView Cookie), whichever passed the tail probe.
@@ -190,6 +198,7 @@ object FastDirectDownloader {
         concurrency: Int = PARALLEL_CONNECTIONS,
         headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
         tailVerified: Boolean = false,
+        audioMetadata: AudioMetadata? = null,
         onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (
             percent: Int,
@@ -286,13 +295,34 @@ object FastDirectDownloader {
                     error("Could not replace existing output file ${outputFile.name}")
                 }
                 val isOpusTarget = outputFile.extension.equals("opus", ignoreCase = true)
+                val targetExtLower = outputFile.extension.lowercase()
                 val sourceLooksWebm = (singleSource?.container?.equals("webm", ignoreCase = true) == true) ||
                     containerFromUrl(singleUrl) == "webm"
+                val jpegBytes = if (audioMetadata != null && targetExtLower in setOf("opus", "m4a", "webm")) {
+                    kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                        com.youdrop.app.core.storage.ThumbnailStore.loadJpegBytes(
+                            audioMetadata.thumbnailUrl,
+                            audioMetadata.videoId
+                        )
+                    }
+                } else null
                 if (isOpusTarget && sourceLooksWebm) {
                     val remuxed = File(parentDir, "${outputFile.nameWithoutExtension}.remux.opus")
                     runCatching { remuxed.delete() }
-                    onDiag("remuxing WebM/Opus -> Ogg .opus via FFmpeg -vn -c:a copy")
-                    val remuxOk = remuxWebmOpusToOgg(partialFile, remuxed)
+                    var remuxOk = false
+                    if (audioMetadata != null) {
+                        onDiag("remuxing WebM/Opus -> Ogg .opus with tags (cover=${if (jpegBytes != null) "${jpegBytes.size}B" else "none"})")
+                        remuxOk = remuxWebmOpusToOgg(partialFile, remuxed, audioMetadata, jpegBytes)
+                        if (!remuxOk) {
+                            onDiag("tagged opus remux failed; retrying plain -vn -c:a copy")
+                            runCatching { remuxed.delete() }
+                        }
+                    } else {
+                        onDiag("remuxing WebM/Opus -> Ogg .opus via FFmpeg -vn -c:a copy")
+                    }
+                    if (!remuxOk) {
+                        remuxOk = remuxWebmOpusToOgg(partialFile, remuxed, null, null)
+                    }
                     if (!remuxOk) {
                         error("FFmpeg could not remux WebM/Opus stream to .opus")
                     }
@@ -301,6 +331,25 @@ object FastDirectDownloader {
                         remuxed.delete()
                     }
                     runCatching { partialFile.delete() }
+                } else if (audioMetadata != null && targetExtLower in setOf("m4a", "webm")) {
+                    val tagged = File(parentDir, "${outputFile.nameWithoutExtension}.tagged.$targetExtLower")
+                    runCatching { tagged.delete() }
+                    val tagOk = tagAudioFileBestEffort(partialFile, tagged, targetExtLower, audioMetadata, jpegBytes)
+                    if (tagOk) {
+                        onDiag("embedded metadata/cover into .$targetExtLower (cover=${if (jpegBytes != null) "${jpegBytes.size}B" else "none"})")
+                        if (!tagged.renameTo(outputFile)) {
+                            tagged.copyTo(outputFile, overwrite = true)
+                            tagged.delete()
+                        }
+                        runCatching { partialFile.delete() }
+                    } else {
+                        onDiag("audio metadata/cover embed skipped for .$targetExtLower; keeping clean original stream")
+                        runCatching { tagged.delete() }
+                        if (!partialFile.renameTo(outputFile)) {
+                            partialFile.copyTo(outputFile, overwrite = true)
+                            partialFile.delete()
+                        }
+                    }
                 } else if (!partialFile.renameTo(outputFile)) {
                     partialFile.copyTo(outputFile, overwrite = true)
                     partialFile.delete()
@@ -1304,62 +1353,279 @@ object FastDirectDownloader {
     }
 
     /** Lossless stream-copy remux from YouTube's WebM/Opus container into a valid Ogg `.opus` file. */
-    private fun remuxWebmOpusToOgg(inputFile: File, outputFile: File): Boolean {
+    private fun remuxWebmOpusToOgg(
+        inputFile: File,
+        outputFile: File,
+        metadata: AudioMetadata? = null,
+        jpegBytes: ByteArray? = null
+    ): Boolean {
+        var metaFile: File? = null
         return runCatching {
-            val nativeDir = com.youdrop.app.App.instance.applicationInfo.nativeLibraryDir
-            val ffmpegBin = File(nativeDir, "libffmpeg.so")
-            if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) {
-                Timber.w("FastDirectDownloader: libffmpeg.so missing for opus remux at %s", ffmpegBin.absolutePath)
+            val ffmpegBin = resolveFFmpegBin() ?: run {
+                Timber.w("FastDirectDownloader: libffmpeg.so missing for opus remux")
                 return@runCatching false
             }
-            val command = listOf(
-                ffmpegBin.absolutePath,
-                "-y",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-i", inputFile.absolutePath,
-                "-vn",
-                "-c:a", "copy",
-                "-f", "opus",
-                outputFile.absolutePath
-            )
-            val process = ProcessBuilder(command).apply {
-                val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }
-                val ldPaths = SubtitleEmbedder.resolveFFmpegLibDirs(com.youdrop.app.App.instance, ffmpegBin)
-                environment()["LD_LIBRARY_PATH"] = (ldPaths + listOfNotNull(existing))
-                    .distinct()
-                    .joinToString(File.pathSeparator)
-                redirectErrorStream(true)
-            }.start()
-            val drainThread = kotlin.concurrent.thread(isDaemon = true, name = "fast-opus-remux-drain") {
-                try {
-                    process.inputStream.bufferedReader().useLines { lines ->
-                        lines.forEach { line -> Timber.v("FFmpeg opus remux: %s", line) }
-                    }
-                } catch (_: Exception) {}
+            if (metadata != null) {
+                metaFile = writeFfMetadataFile(
+                    dir = outputFile.parentFile ?: inputFile.parentFile ?: com.youdrop.app.App.instance.cacheDir,
+                    metadata = metadata,
+                    opusCoverJpeg = jpegBytes
+                )
             }
-            val finished = process.waitFor(5, TimeUnit.MINUTES)
-            if (!finished) {
-                process.destroyForcibly()
-                runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
-                drainThread.interrupt()
-                return@runCatching false
+            val command = buildList {
+                add(ffmpegBin.absolutePath)
+                add("-y")
+                add("-hide_banner")
+                add("-loglevel")
+                add("error")
+                add("-i")
+                add(inputFile.absolutePath)
+                metaFile?.let {
+                    add("-f")
+                    add("ffmetadata")
+                    add("-i")
+                    add(it.absolutePath)
+                    add("-map")
+                    add("0:a:0")
+                    add("-map_metadata")
+                    add("1")
+                    add("-map_metadata:s:a:0")
+                    add("1")
+                }
+                add("-vn")
+                add("-c:a")
+                add("copy")
+                add("-f")
+                add("opus")
+                add(outputFile.absolutePath)
             }
-            drainThread.join(500)
-            val exitCode = process.exitValue()
-            val success = exitCode == 0 && outputFile.exists() && outputFile.length() > 0L
-            if (!success) {
-                Timber.w("FastDirectDownloader: FFmpeg opus remux failed (exit=%d)", exitCode)
-            }
-            success
+            runFFmpegCommand(ffmpegBin, command, "fast-opus-remux-drain", outputFile)
         }.getOrElse { e ->
             Timber.w(e, "FastDirectDownloader: FFmpeg opus remux failed")
             false
         }.also { ok ->
+            runCatching { metaFile?.delete() }
             if (!ok) {
                 runCatching { outputFile.delete() }
             }
         }
+    }
+
+    /** Best-effort FFmpeg stream-copy tag/cover embedder for `.m4a` and `.webm` audio-only files. */
+    private fun tagAudioFileBestEffort(
+        inputFile: File,
+        outputFile: File,
+        extLower: String,
+        metadata: AudioMetadata,
+        jpegBytes: ByteArray?
+    ): Boolean {
+        val ffmpegBin = resolveFFmpegBin() ?: return false
+        val workDir = outputFile.parentFile ?: inputFile.parentFile ?: com.youdrop.app.App.instance.cacheDir
+        var metaFile: File? = null
+        var coverFile: File? = null
+        return try {
+            metaFile = writeFfMetadataFile(workDir, metadata, opusCoverJpeg = null)
+            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                coverFile = File(workDir, ".youdrop-cover-${System.nanoTime()}.jpg").apply {
+                    writeBytes(jpegBytes)
+                }
+            }
+            if (extLower == "m4a") {
+                val cmdWithCover = buildList {
+                    add(ffmpegBin.absolutePath)
+                    add("-y")
+                    add("-hide_banner")
+                    add("-loglevel")
+                    add("error")
+                    add("-i")
+                    add(inputFile.absolutePath)
+                    if (coverFile != null) {
+                        add("-i")
+                        add(coverFile!!.absolutePath)
+                    }
+                    add("-f")
+                    add("ffmetadata")
+                    add("-i")
+                    add(metaFile!!.absolutePath)
+                    add("-map")
+                    add("0:a:0")
+                    if (coverFile != null) {
+                        add("-map")
+                        add("1:v:0")
+                        add("-c:v")
+                        add("copy")
+                        add("-disposition:v:0")
+                        add("attached_pic")
+                        add("-map_metadata")
+                        add("2")
+                    } else {
+                        add("-map_metadata")
+                        add("1")
+                    }
+                    add("-c:a")
+                    add("copy")
+                    add("-movflags")
+                    add("+faststart")
+                    add(outputFile.absolutePath)
+                }
+                if (runFFmpegCommand(ffmpegBin, cmdWithCover, "fast-m4a-tag-drain", outputFile)) return true
+                if (coverFile != null) {
+                    runCatching { outputFile.delete() }
+                    val cmdMetaOnly = listOf(
+                        ffmpegBin.absolutePath, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", inputFile.absolutePath,
+                        "-f", "ffmetadata", "-i", metaFile!!.absolutePath,
+                        "-map", "0:a:0", "-map_metadata", "1",
+                        "-c:a", "copy", "-movflags", "+faststart",
+                        outputFile.absolutePath
+                    )
+                    return runFFmpegCommand(ffmpegBin, cmdMetaOnly, "fast-m4a-meta-drain", outputFile)
+                }
+                false
+            } else {
+                // WebM (Matroska): metadata tags + optional attached JPEG (safe fallback to metadata-only).
+                val cmdWithAttach = buildList {
+                    add(ffmpegBin.absolutePath)
+                    add("-y")
+                    add("-hide_banner")
+                    add("-loglevel")
+                    add("error")
+                    add("-i")
+                    add(inputFile.absolutePath)
+                    add("-f")
+                    add("ffmetadata")
+                    add("-i")
+                    add(metaFile!!.absolutePath)
+                    add("-map")
+                    add("0:a:0")
+                    add("-map_metadata")
+                    add("1")
+                    add("-c:a")
+                    add("copy")
+                    if (coverFile != null) {
+                        add("-attach")
+                        add(coverFile!!.absolutePath)
+                        add("-metadata:s:t")
+                        add("mimetype=image/jpeg")
+                        add("-metadata:s:t")
+                        add("filename=cover.jpg")
+                    }
+                    add(outputFile.absolutePath)
+                }
+                if (runFFmpegCommand(ffmpegBin, cmdWithAttach, "fast-webm-tag-drain", outputFile)) return true
+                if (coverFile != null) {
+                    runCatching { outputFile.delete() }
+                    val cmdMetaOnly = listOf(
+                        ffmpegBin.absolutePath, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", inputFile.absolutePath,
+                        "-f", "ffmetadata", "-i", metaFile!!.absolutePath,
+                        "-map", "0:a:0", "-map_metadata", "1",
+                        "-c:a", "copy",
+                        outputFile.absolutePath
+                    )
+                    return runFFmpegCommand(ffmpegBin, cmdMetaOnly, "fast-webm-meta-drain", outputFile)
+                }
+                false
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "FastDirectDownloader: best-effort audio tagging failed for .%s", extLower)
+            runCatching { outputFile.delete() }
+            false
+        } finally {
+            runCatching { metaFile?.delete() }
+            runCatching { coverFile?.delete() }
+        }
+    }
+
+    private fun resolveFFmpegBin(): File? {
+        val nativeDir = com.youdrop.app.App.instance.applicationInfo.nativeLibraryDir
+        val bin = File(nativeDir, "libffmpeg.so")
+        return bin.takeIf { it.exists() && it.canExecute() }
+    }
+
+    private fun runFFmpegCommand(
+        ffmpegBin: File,
+        command: List<String>,
+        drainThreadName: String,
+        outputFile: File
+    ): Boolean {
+        val process = ProcessBuilder(command).apply {
+            val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }
+            val ldPaths = SubtitleEmbedder.resolveFFmpegLibDirs(com.youdrop.app.App.instance, ffmpegBin)
+            environment()["LD_LIBRARY_PATH"] = (ldPaths + listOfNotNull(existing))
+                .distinct()
+                .joinToString(File.pathSeparator)
+            redirectErrorStream(true)
+        }.start()
+        val drainThread = kotlin.concurrent.thread(isDaemon = true, name = drainThreadName) {
+            try {
+                process.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line -> Timber.v("FFmpeg: %s", line) }
+                }
+            } catch (_: Exception) {}
+        }
+        val finished = process.waitFor(5, TimeUnit.MINUTES)
+        if (!finished) {
+            process.destroyForcibly()
+            runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
+            drainThread.interrupt()
+            runCatching { outputFile.delete() }
+            return false
+        }
+        drainThread.join(500)
+        val ok = process.exitValue() == 0 && outputFile.exists() && outputFile.length() > 0L
+        if (!ok) {
+            Timber.w("FastDirectDownloader: FFmpeg command failed (exit=%d)", process.exitValue())
+            runCatching { outputFile.delete() }
+        }
+        return ok
+    }
+
+    private fun writeFfMetadataFile(
+        dir: File,
+        metadata: AudioMetadata,
+        opusCoverJpeg: ByteArray?
+    ): File {
+        fun esc(value: String): String = value
+            .replace("\r", "")
+            .replace("\\", "\\\\")
+            .replace("=", "\\=")
+            .replace(";", "\\;")
+            .replace("#", "\\#")
+            .replace("\n", "\\\n")
+        val content = buildString {
+            append(";FFMETADATA1\n")
+            metadata.title?.trim()?.takeIf { it.isNotEmpty() }?.let { append("title=").append(esc(it)).append('\n') }
+            metadata.artist?.trim()?.takeIf { it.isNotEmpty() }?.let { append("artist=").append(esc(it)).append('\n') }
+            metadata.sourceUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { append("comment=").append(esc(it)).append('\n') }
+            if (opusCoverJpeg != null && opusCoverJpeg.isNotEmpty()) {
+                append("METADATA_BLOCK_PICTURE=").append(buildFlacPictureBlockBase64(opusCoverJpeg)).append('\n')
+            }
+        }
+        return File(dir, ".youdrop-meta-${System.nanoTime()}.txt").apply {
+            writeText(content, Charsets.UTF_8)
+        }
+    }
+
+    /** Encodes a JPEG image into a base64 FLAC PICTURE block (RFC 7845 / Ogg Opus cover art). */
+    private fun buildFlacPictureBlockBase64(jpegBytes: ByteArray): String {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { android.graphics.BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) }
+        val mime = "image/jpeg".toByteArray(Charsets.US_ASCII)
+        val baos = java.io.ByteArrayOutputStream(32 + mime.size + jpegBytes.size)
+        java.io.DataOutputStream(baos).use { out ->
+            out.writeInt(3) // Picture type: Cover (front)
+            out.writeInt(mime.size)
+            out.write(mime)
+            out.writeInt(0) // Description length
+            out.writeInt(opts.outWidth.coerceAtLeast(0))
+            out.writeInt(opts.outHeight.coerceAtLeast(0))
+            out.writeInt(24) // Color depth
+            out.writeInt(0) // Indexed colors
+            out.writeInt(jpegBytes.size)
+            out.write(jpegBytes)
+        }
+        return android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
     }
 
     /**

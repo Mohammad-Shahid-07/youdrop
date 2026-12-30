@@ -57,6 +57,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.youdrop.app.core.extractor.AudioQualityOption
 import com.youdrop.app.core.extractor.DownloadRequestSpec
+import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.ResolvedMediaInfo
 import com.youdrop.app.core.extractor.VideoQualityOption
 import com.youdrop.app.core.extractor.formatBytes
@@ -141,6 +143,7 @@ fun QualityPickerBottomSheet(
                             onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
                             onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
                             onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
+                            onBatchRangeChanged = { raw -> viewModel.updateBatchRange(raw) },
                             onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
                             onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
                             onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
@@ -173,10 +176,10 @@ fun QualityPickerBottomSheet(
  * One selectable chip. [key] is the value handed back to the view model, [title] is what the user
  * reads. Keeping them as named fields makes the two impossible to swap at a call site.
  */
-private data class SelectionChip(val key: String?, val title: String)
+internal data class SelectionChip(val key: String?, val title: String)
 
 @Composable
-private fun SelectionChipRow(
+internal fun SelectionChipRow(
     label: String,
     options: List<SelectionChip>,
     selectedKey: String?,
@@ -318,6 +321,7 @@ fun SuccessContentView(
     onAudioSelected: (String) -> Unit,
     onToggleBatchItem: (String) -> Unit,
     onToggleSelectAll: (Boolean) -> Unit,
+    onBatchRangeChanged: (String) -> Unit,
     onToggleNumberPrefix: (Boolean) -> Unit,
     onToggleCutSponsor: (Boolean) -> Unit,
     onToggleEmbedSubtitles: (Boolean) -> Unit,
@@ -346,10 +350,9 @@ fun SuccessContentView(
     } else emptyList()
 
     val totalSelectedDurationSec = if (isBatch) {
-        selectedPlaylistItems.sumOf { it.durationSeconds }.takeIf { it > 0 }
-            ?: (state.selectedBatchUrls.size.toLong() * (info.durationSeconds.takeIf { it > 0 } ?: 240L))
+        resolveBatchDurationSeconds(selectedPlaylistItems, state.orderedBatchItems)
     } else {
-        info.durationSeconds.takeIf { it > 0 } ?: 240L
+        info.durationSeconds.takeIf { it > 0 } ?: 180L
     }
 
     fun calculateVideoSizeText(height: Int): String {
@@ -361,14 +364,7 @@ fun SuccessContentView(
             if (match != null && match.estimatedTotalBytes > 0L) {
                 return match.formattedSize
             }
-            val estBitrate = when {
-                height >= 2160 -> 15_000_000L
-                height >= 1440 -> 8_000_000L
-                height >= 1080 -> 4_000_000L
-                height >= 720 -> 2_000_000L
-                height >= 480 -> 1_000_000L
-                else -> 500_000L
-            }
+            val estBitrate = FormatSelectorBuilder.estimateVideoBitrateBps(height, null)
             val estBytes = (estBitrate * totalSelectedDurationSec) / 8L
             return formatBytes(estBytes)
         } else {
@@ -789,9 +785,10 @@ fun SuccessContentView(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = buildString {
-                            append("Every video: ")
+                            append("Total (${state.selectedBatchUrls.size} videos): ")
                             if (batchEstimate.videoBytes > 0L) append("Video ${formatBytes(batchEstimate.videoBytes)} + ")
-                            append(batchAudioLabel)
+                            append("Audio ($batchAudioLabel)")
+                            if (batchEstimate.audioBytes > 0L) append(" ${formatBytes(batchEstimate.audioBytes)}")
                             if (batchEstimate.totalBytes > 0L) append(" = ${formatBytes(batchEstimate.totalBytes)}")
                             append(" · saved as ${state.effectiveOutputContainer.uppercase()}")
                         },
@@ -850,7 +847,38 @@ fun SuccessContentView(
 
         // 4. Batch Playlist Selection & Drag Reordering (if batch mode)
         if (isBatch) {
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedTextField(
+                value = state.batchRangeText,
+                onValueChange = onBatchRangeChanged,
+                singleLine = true,
+                label = { Text("Video range", fontSize = 11.sp) },
+                placeholder = {
+                    Text(
+                        "e.g. 1, 1-5, 1, 3, 5-8 (blank = all)",
+                        fontSize = 12.sp,
+                        color = theme.textMuted
+                    )
+                },
+                isError = state.batchRangeError != null,
+                supportingText = state.batchRangeError?.let { err ->
+                    { Text(err, fontSize = 10.sp) }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = accent.color,
+                    unfocusedBorderColor = theme.dividerColor.copy(alpha = 0.7f),
+                    focusedLabelColor = accent.color,
+                    unfocusedLabelColor = theme.textSecondary,
+                    focusedTextColor = theme.textPrimary,
+                    unfocusedTextColor = theme.textPrimary,
+                    cursorColor = accent.color
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             // Playlist Controls Header
             Row(
@@ -1350,7 +1378,7 @@ fun SuccessContentView(
  * and a muted subtitle that both ellipsize instead of reflowing.
  */
 @Composable
-private fun DownloadCtaButton(
+internal fun DownloadCtaButton(
     title: String,
     subtitle: String,
     enabled: Boolean,

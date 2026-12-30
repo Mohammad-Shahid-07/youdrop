@@ -947,24 +947,32 @@ object YouTubeJsScripts {
         'ytm-compact-channel-renderer',
         'ytm-playlist-video-renderer',
         'ytm-playlist-panel-video-renderer',
+        'ytm-media-item',
+        'ytm-compact-media-item',
+        'ytm-lockup-view-model',
+        'yt-lockup-view-model',
         'ytm-reel-item-renderer',
         'ytm-shorts-lockup-view-model',
         'ytm-radio-renderer',
         'ytd-rich-item-renderer',
         'ytd-video-renderer',
+        'ytd-grid-video-renderer',
         'ytd-compact-video-renderer',
-        'ytd-playlist-video-renderer'
+        'ytd-playlist-video-renderer',
+        'ytd-playlist-panel-video-renderer'
     ].join(',');
 
     function getTopCard(node) {
         if (!node || !node.closest) return null;
         var top = node.closest('ytm-rich-item-renderer, ytd-rich-item-renderer');
         if (top) return top;
-        top = node.closest('ytm-video-with-context-renderer, ytd-video-renderer');
+        top = node.closest('ytm-video-with-context-renderer, ytd-video-renderer, ytd-grid-video-renderer');
         if (top) return top;
         top = node.closest('ytm-compact-video-renderer, ytm-compact-playlist-renderer, ytd-compact-video-renderer');
         if (top) return top;
-        top = node.closest('ytm-playlist-video-renderer, ytm-playlist-panel-video-renderer, ytd-playlist-video-renderer');
+        top = node.closest('ytm-playlist-video-renderer, ytm-playlist-panel-video-renderer, ytd-playlist-video-renderer, ytd-playlist-panel-video-renderer');
+        if (top) return top;
+        top = node.closest('ytm-lockup-view-model, yt-lockup-view-model, ytm-compact-media-item, ytm-media-item');
         if (top) return top;
         top = node.closest('ytm-reel-item-renderer, ytm-shorts-lockup-view-model');
         if (top) return top;
@@ -1066,6 +1074,222 @@ object YouTubeJsScripts {
     window.__youdropGetPlaylistVideos = getPlaylistVideosFromPage;
 
     // =========================================================================
+    // SECTION: Channel & Playlist live DOM collector + auto-scroll (1DM parity)
+    // =========================================================================
+    var VG_ITEM_LINKS = 'a[href*="/watch?v="], a[href*="/shorts/"]';
+    var VG_LIST_CARD = 'ytd-playlist-video-renderer,ytd-playlist-panel-video-renderer,ytd-rich-item-renderer,ytd-grid-video-renderer,ytd-video-renderer,ytm-playlist-video-renderer,ytm-video-with-context-renderer,ytm-compact-video-renderer,ytm-rich-item-renderer,ytm-reel-item-renderer,ytm-media-item,yt-lockup-view-model,ytm-lockup-view-model,ytm-shorts-lockup-view-model';
+    var VG_DUR_RE = /^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})$/;
+    var vgScrollState = { running: false, cancelled: false, wake: null };
+
+    function vgListKey() {
+        var path = window.location.pathname || '';
+        if (path.indexOf('/playlist') !== -1 || (window.location.search || '').indexOf('list=') !== -1) {
+            return path + (window.location.search || '');
+        }
+        return path;
+    }
+
+    function vgVidOfLink(a) {
+        try {
+            var u = new URL(a.href, window.location.origin);
+            if (u.pathname === '/watch') return u.searchParams.get('v') || '';
+            var sm = /^\/shorts\/([\w-]{11})/.exec(u.pathname);
+            return sm ? sm[1] : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function vgCleanListTitle(t) {
+        return String(t || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/\s*(?:No|[\d.,]+\s?[KMB]?)\s*views?.*$/i, '')
+            .replace(/\s*(?:Streamed |Premiered )?\d+\s*(?:second|minute|hour|day|week|month|year)s?\s*ago.*$/i, '')
+            .trim();
+    }
+
+    function vgCollectListItems() {
+        var links = document.querySelectorAll(VG_ITEM_LINKS);
+        var seen = {};
+        var byVid = {};
+        var order = [];
+
+        for (var i = 0; i < links.length; i++) {
+            var a = links[i];
+            if (!a || a.closest('[hidden]') || a.closest('[data-youdrop-host]')) continue;
+            var vid = vgVidOfLink(a);
+            if (!vid) continue;
+            var item = byVid[vid];
+            if (!item) {
+                item = {
+                    videoId: vid,
+                    url: 'https://www.youtube.com/watch?v=' + vid,
+                    index: order.length + 1,
+                    title: '',
+                    durationSeconds: 0,
+                    thumbnailUrl: 'https://i.ytimg.com/vi/' + vid + '/default.jpg',
+                    _t1: false,
+                    _durDone: false
+                };
+                byVid[vid] = item;
+                seen[vid] = true;
+                order.push(item);
+            }
+            var card = a.closest(VG_LIST_CARD) || (a.parentElement && a.parentElement.parentElement);
+            if (!item._t1 && card) {
+                var h = card.querySelector('h3,h4,[role="heading"],#video-title,[class*="headline"]');
+                var ht = h ? String(h.textContent || '').replace(/\s+/g, ' ').trim() : '';
+                if (ht && ht.length < 200) {
+                    item.title = ht;
+                    item._t1 = true;
+                }
+            }
+            if (!item._t1) {
+                var rawText = vgCleanListTitle(a.getAttribute('title') || a.textContent || a.getAttribute('aria-label') || '');
+                if (rawText.length > item.title.length && rawText.length < 200) {
+                    item.title = rawText;
+                }
+            }
+            if (!item._durDone && card) {
+                var nodes = card.querySelectorAll('span,div,p');
+                for (var j = 0; j < nodes.length; j++) {
+                    var n = nodes[j];
+                    if (n.firstElementChild) continue;
+                    var tx = String(n.textContent || '').trim();
+                    if (!tx || tx.length > 9) continue;
+                    var mm = VG_DUR_RE.exec(tx);
+                    if (mm) {
+                        item.durationSeconds = ((parseInt(mm[1], 10) || 0) * 3600) + (parseInt(mm[2], 10) * 60) + parseInt(mm[3], 10);
+                        item._durDone = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Preserve exact DOM order (respects YouTube's Latest / Popular / Oldest sort selection).
+        var clean = [];
+        for (var k = 0; k < order.length; k++) {
+            var it = order[k];
+            clean.push({
+                videoId: it.videoId,
+                url: it.url,
+                index: k + 1,
+                title: it.title || ('Video ' + it.videoId),
+                durationSeconds: it.durationSeconds || 0,
+                thumbnailUrl: it.thumbnailUrl
+            });
+        }
+        return { key: vgListKey(), items: clean };
+    }
+
+    window.__youdropCollectListItemsJson = function() {
+        try {
+            return JSON.stringify(vgCollectListItems());
+        } catch (e) {
+            return JSON.stringify({ key: vgListKey(), items: [] });
+        }
+    };
+
+    window.__youdropStopAutoScroll = function() {
+        vgScrollState.cancelled = true;
+        if (vgScrollState.wake) {
+            try { vgScrollState.wake(); } catch (e) {}
+        }
+    };
+
+    window.__youdropStartAutoScroll = function(needCount) {
+        if (vgScrollState.running) return;
+        var need = (typeof needCount === 'number' && needCount > 0) ? needCount : Infinity;
+        var startKey = vgListKey();
+        var startTime = Date.now();
+        var scroller = document.scrollingElement || document.documentElement;
+        vgScrollState.running = true;
+        vgScrollState.cancelled = false;
+
+        function report(loaded, done, reason, itemsObj) {
+            if (window.YouDropBridge && window.YouDropBridge.onBatchScrollProgress) {
+                try {
+                    var jsonStr = itemsObj ? JSON.stringify(itemsObj) : '';
+                    window.YouDropBridge.onBatchScrollProgress(
+                        loaded,
+                        isFinite(need) ? need : 0,
+                        done,
+                        reason || '',
+                        jsonStr
+                    );
+                } catch (e) {}
+            }
+        }
+
+        function countLinks() {
+            return document.querySelectorAll(VG_ITEM_LINKS).length;
+        }
+
+        function waitGrowth(prevCount, timeoutMs) {
+            return new Promise(function(resolve) {
+                var finished = false;
+                var queued = false;
+                var timer = null;
+                var obs = null;
+                function finish() {
+                    if (finished) return;
+                    finished = true;
+                    if (vgScrollState.wake === finish) vgScrollState.wake = null;
+                    if (timer) clearTimeout(timer);
+                    if (obs) try { obs.disconnect(); } catch (e) {}
+                    resolve();
+                }
+                obs = new MutationObserver(function() {
+                    if (queued) return;
+                    queued = true;
+                    setTimeout(function() {
+                        queued = false;
+                        if (countLinks() > prevCount) finish();
+                    }, 120);
+                });
+                try { obs.observe(document.body, { childList: true, subtree: true }); } catch (e) {}
+                timer = setTimeout(finish, timeoutMs);
+                vgScrollState.wake = finish;
+            });
+        }
+
+        (async function() {
+            var quiet = 0;
+            var scrolled = false;
+            var reason = 'done';
+            try {
+                for (var i = 0; i < 2000 && quiet < 2 && !vgScrollState.cancelled && (Date.now() - startTime) < 10 * 60000; i++) {
+                    if (vgListKey() !== startKey) {
+                        reason = 'left_page';
+                        vgScrollState.cancelled = true;
+                        break;
+                    }
+                    var snap = vgCollectListItems();
+                    var have = snap.items.length;
+                    report(have, false, '', snap);
+                    if (have >= need) break;
+                    var prevCount = countLinks();
+                    window.scrollTo(0, scroller.scrollHeight);
+                    scrolled = true;
+                    await waitGrowth(prevCount, 1500);
+                    if (countLinks() > prevCount) quiet = 0; else quiet++;
+                }
+                if (vgScrollState.cancelled && reason === 'done') reason = 'stopped';
+            } catch (e) {
+                reason = 'error';
+            } finally {
+                if (scrolled) try { window.scrollTo(0, 0); } catch (e) {}
+                var finalSnap = vgCollectListItems();
+                vgScrollState.running = false;
+                vgScrollState.wake = null;
+                report(finalSnap.items.length, true, reason, finalSnap);
+            }
+        })();
+    };
+
+    // =========================================================================
     // SECTION: Theme-aware button styling (explicit colors, no page CSS variables)
     // =========================================================================
     // Page CSS variables (--yt-spec-*) proved unreliable in shadow-DOM contexts and left
@@ -1139,7 +1363,7 @@ object YouTubeJsScripts {
 
         var anchor = menuContainer;
         var parent = anchor ? anchor.parentNode : null;
-        for (var depth = 0; anchor && parent && parent !== topCard && depth < 4; depth++) {
+        for (var depth = 0; anchor && parent && parent !== topCard && depth < 7; depth++) {
             if (vgIsRowContainer(parent)) {
                 return { target: parent, before: anchor };
             }
@@ -1149,8 +1373,9 @@ object YouTubeJsScripts {
 
         var candidates = topCard.querySelectorAll(
             '.media-item-info, .media-item-details, .compact-media-item-metadata, ' +
-            '.slim-video-information-title-and-actions, ' +
-            '[class*="MediaItemMetadata"], [class*="media-item-details"]'
+            '.slim-video-information-title-and-actions, .playlist-video-details, .video-info, ' +
+            '.yt-lockup-metadata-view-model-wiz, .yt-lockup-metadata-view-model, ' +
+            '[class*="MediaItemMetadata"], [class*="media-item-details"], [class*="media-item-info"], [class*="lockup-metadata"]'
         );
         for (var i = 0; i < candidates.length; i++) {
             if (vgIsRowContainer(candidates[i])) {
@@ -1329,9 +1554,12 @@ object YouTubeJsScripts {
             vgQfab = document.createElement('div');
             vgQfab.id = 'idmyt-qfab';
             vgQfab.setAttribute('role', 'button');
-            vgQfab.setAttribute('aria-label', 'Download this video (one tap)');
             (document.body || document.documentElement).appendChild(vgQfab);
         }
+        vgQfab.setAttribute(
+            'aria-label',
+            vgCardMode === 'panel' ? 'Open download panel for this video' : 'Download this video (one tap)'
+        );
         if (vgQfab.dataset.v !== vid) {
             vgQfab.dataset.v = vid;
         }
@@ -1351,15 +1579,11 @@ object YouTubeJsScripts {
         return false;
     }
 
-    function vgQuickPageDownload(vid) {
-        if (!vid || vgCardBusy[vid]) return;
-        if (vgQueuedArm(vid)) return;
-        if (!window.YouDropBridge || !window.YouDropBridge.onQuickDownloadClicked) {
-            showToast('Quick download is unavailable');
-            return;
-        }
-        var title = (document.title || '').replace(/\s*-\s*YouTube\s*$/, '').trim() || 'YouTube Media';
+    function vgQfabAction(vid) {
+        if (!vid) return;
+        // Always target the opened video itself — never a YouTube Mix / playlist list= param.
         var url = 'https://www.youtube.com/watch?v=' + vid;
+        var title = (document.title || '').replace(/\s*-\s*YouTube\s*$/, '').trim() || 'YouTube Media';
         var json = '';
         try {
             var cand = readPlayerResponseFromPage(vid);
@@ -1370,6 +1594,41 @@ object YouTubeJsScripts {
             var v = document.querySelector('video.html5-main-video') || document.querySelector('video');
             if (v && isFinite(v.duration) && v.duration > 0) dur = Math.round(v.duration);
         } catch (e) {}
+
+        // Obey global quick / panel mode (synced with card buttons and long-press toggle).
+        if (vgCardMode === 'panel') {
+            if (!window.YouDropBridge || !window.YouDropBridge.onDownloadClicked) {
+                showToast('Download panel is unavailable');
+                return;
+            }
+            ensurePoTokensMinted(vid);
+            reportPoDiagnostics(true);
+            try {
+                window.YouDropBridge.onDownloadClicked(url, 'VIDEO', title, json, dur, '');
+            } catch (e) {
+                showToast('Could not open download panel');
+                return;
+            }
+            if (window.__youdropFetchDirectPlayerJson) {
+                window.__youdropFetchDirectPlayerJson(vid).then(function(res) {
+                    var freshJson = res ? JSON.stringify(res) : '';
+                    if (freshJson && freshJson !== json &&
+                        window.YouDropBridge && window.YouDropBridge.onDownloadPayloadRefreshed) {
+                        try {
+                            window.YouDropBridge.onDownloadPayloadRefreshed(url, 'VIDEO', title, freshJson, dur, '');
+                        } catch (err) {}
+                    }
+                }).catch(function() {});
+            }
+            return;
+        }
+
+        if (vgCardBusy[vid]) return;
+        if (vgQueuedArm(vid)) return;
+        if (!window.YouDropBridge || !window.YouDropBridge.onQuickDownloadClicked) {
+            showToast('Quick download is unavailable');
+            return;
+        }
         vgCardBusy[vid] = true;
         vgPaintVid(vid);
         ensurePoTokensMinted(vid);
@@ -1390,31 +1649,99 @@ object YouTubeJsScripts {
             return null;
         }
     }
-    var vgQfabBlockTypes = ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup'];
+    var vgQfabPressTimer = null, vgQfabPressFired = false, vgQfabMoved = false;
+    var vgQfabStartX = 0, vgQfabStartY = 0, vgQfabLastTapAt = 0;
+    function vgQfabCancelPress() {
+        if (vgQfabPressTimer) {
+            clearTimeout(vgQfabPressTimer);
+            vgQfabPressTimer = null;
+        }
+    }
+    function vgQfabTriggerLongPress() {
+        vgQfabCancelPress();
+        if (vgQfabPressFired || vgQfabMoved || vgCardMode === 'off') return;
+        vgQfabPressFired = true;
+        vgSetCardMode(vgCardMode === 'quick' ? 'panel' : 'quick', true);
+    }
+    function vgQfabOnDown(e) {
+        if (!vgQfabTarget(e) || vgCardMode === 'off') return;
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (vgQfabPressTimer) return;
+        vgQfabPressFired = false;
+        vgQfabMoved = false;
+        var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
+        vgQfabStartX = pt.clientX || 0;
+        vgQfabStartY = pt.clientY || 0;
+        vgQfabPressTimer = setTimeout(vgQfabTriggerLongPress, 500);
+    }
+    function vgQfabOnMove(e) {
+        if (!vgQfabPressTimer) return;
+        var pt = (e.touches && e.touches[0]) ? e.touches[0] : e;
+        var cx = pt.clientX || 0, cy = pt.clientY || 0;
+        if (Math.abs(cx - vgQfabStartX) > 20 || Math.abs(cy - vgQfabStartY) > 20) {
+            vgQfabMoved = true;
+            vgQfabCancelPress();
+        }
+    }
+    function vgQfabHandleTap(b) {
+        if (!b || !b.dataset.v) return;
+        var now = Date.now();
+        if (now - vgQfabLastTapAt < 450) return;
+        vgQfabLastTapAt = now;
+        vgQfabAction(b.dataset.v);
+    }
+    window.addEventListener('pointerdown', vgQfabOnDown, true);
+    window.addEventListener('touchstart', vgQfabOnDown, { capture: true, passive: true });
+    window.addEventListener('mousedown', vgQfabOnDown, true);
+    window.addEventListener('pointermove', vgQfabOnMove, true);
+    window.addEventListener('touchmove', vgQfabOnMove, { capture: true, passive: true });
+    var vgQfabBlockTypes = ['pointerup', 'pointercancel', 'mouseup'];
     for (var vgQi = 0; vgQi < vgQfabBlockTypes.length; vgQi++) {
         window.addEventListener(vgQfabBlockTypes[vgQi], function(e) {
             if (vgQfabTarget(e)) {
                 e.stopPropagation();
                 e.stopImmediatePropagation();
+                vgQfabCancelPress();
+            } else {
+                vgQfabCancelPress();
             }
         }, true);
     }
+    // Android WebView suppresses synthetic click when touchend calls preventDefault(),
+    // so invoke vgQfabHandleTap directly on touchend and deduplicate any trailing click.
     window.addEventListener('touchend', function(e) {
-        if (vgQfabTarget(e)) {
-            e.preventDefault();
-            e.stopPropagation();
+        var b = vgQfabTarget(e);
+        if (!b) {
+            vgQfabCancelPress();
+            return;
         }
+        var wasFired = vgQfabPressFired;
+        var wasMoved = vgQfabMoved;
+        vgQfabCancelPress();
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        vgQfabPressFired = false;
+        vgQfabMoved = false;
+        if (!wasFired && !wasMoved) vgQfabHandleTap(b);
     }, true);
     window.addEventListener('contextmenu', function(e) {
-        if (vgQfabTarget(e)) e.preventDefault();
+        if (!vgQfabTarget(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!vgQfabMoved) vgQfabTriggerLongPress();
     }, true);
     window.addEventListener('click', function(e) {
         var b = vgQfabTarget(e);
         if (!b) return;
+        var wasFired = vgQfabPressFired;
+        vgQfabCancelPress();
+        vgQfabPressFired = false;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        if (b.dataset.v) vgQuickPageDownload(b.dataset.v);
+        if (!wasFired) vgQfabHandleTap(b);
     }, true);
 
     // Native result callback for an injected card chip / quick button quick download.

@@ -97,6 +97,36 @@ object ThumbnailStore {
         loadBitmap(url, videoId)
     }
 
+    /**
+     * Returns JPEG bytes for embedding as audio cover art without extra network calls when the
+     * thumbnail is already cached on disk. Re-encodes non-JPEG cached images to JPEG quality 90.
+     */
+    suspend fun loadJpegBytes(url: String?, videoId: String? = null): ByteArray? = withContext(Dispatchers.IO) {
+        val candidates = candidateUrls(url, videoId)
+        val key = candidates.firstOrNull() ?: return@withContext null
+        val dir = cacheDir() ?: return@withContext null
+        val diskFile = File(dir, diskName(key))
+
+        fun isJpeg(bytes: ByteArray): Boolean =
+            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+
+        if (diskFile.isFile && diskFile.length() in 1L..MAX_IMAGE_BYTES) {
+            val cached = runCatching { diskFile.readBytes() }.getOrNull()
+            if (cached != null && isJpeg(cached)) return@withContext cached
+        }
+
+        val bitmap = loadBitmap(url, videoId) ?: return@withContext null
+        if (diskFile.isFile && diskFile.length() in 1L..MAX_IMAGE_BYTES) {
+            val cached = runCatching { diskFile.readBytes() }.getOrNull()
+            if (cached != null && isJpeg(cached)) return@withContext cached
+        }
+
+        runCatching {
+            val out = java.io.ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)) out.toByteArray() else null
+        }.getOrNull()?.takeIf { it.isNotEmpty() && it.size <= MAX_IMAGE_BYTES }
+    }
+
     private suspend fun loadInternal(key: String, candidates: List<String>): Bitmap? {
         val dir = cacheDir() ?: return null
         val diskFile = File(dir, diskName(key))

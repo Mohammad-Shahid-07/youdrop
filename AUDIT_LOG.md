@@ -3700,3 +3700,90 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Polish: bumped `maxFreshAttempts` from `3` → `5` in `DirectStreamRefresher.kt` and `DownloadEngineExecutor.kt` so cold cache misses have higher odds of landing an uncapped `VISITOR_DATA`.
 - Removed temporary detached worktree `D:\Web-Dev\react-native\vid_grab-v1-probe-tmp`.
 - Follow-up noted by user: native audio-only downloads skip embedded thumbnail & metadata tags (unlike `yt-dlp`'s `--embed-metadata --embed-thumbnail --convert-thumbnails jpg`); planned as next focused change.
+
+---
+
+## December 30, 2026: Native Audio-Only Metadata & Cover-Art Embedding
+
+### 1. Context
+
+- After restoring native `VISIONOS` for all formats (`3c005bc`), the user noticed native audio-only downloads lacked the embedded thumbnail and metadata tags that `yt-dlp` writes (`--embed-metadata --embed-thumbnail --convert-thumbnails jpg`).
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/storage/ThumbnailStore.kt`**:
+  - Added `loadJpegBytes(url, videoId)` reusing cached `hqdefault.jpg` bytes directly from disk (re-encoding to JPEG quality `90` only when non-JPEG).
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Added `AudioMetadata` (`title`, `artist`, `sourceUrl`, `thumbnailUrl`, `videoId`) and `writeFfMetadataFile` (escaped `;FFMETADATA1`, zero CLI arg-length risk).
+  - For `.opus`: embeds `title`, `artist`, `comment`, and RFC 7845 `METADATA_BLOCK_PICTURE` (base64 FLAC PICTURE block, `Cover (front)`) during the **same** FFmpeg `-vn -c:a copy -f opus` remux pass (`-map_metadata 1 -map_metadata:s:a:0 1`), falling back cleanly to plain remux if tagged remux fails.
+  - For `.m4a` / `.webm`: best-effort FFmpeg stream-copy tagging (`.m4a` `attached_pic`, `.webm` `-attach`) with automatic metadata-only and clean-original fallbacks so downloads never fail.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Passes `audioMetadata` into `FastDirectDownloader.downloadFast` when `task.isAudioOnly` is `true`.
+
+---
+
+## December 30, 2026: Fix Video-Page Quick Button, Global Mode Toggle, Channel/Playlist Chips & Playlist Range Box
+
+### 1. Context
+
+- User confirmed `1DM v4.6.2` rotated on `1/5` and hit `cached-vd` down to `517ms`.
+- On YouDrop `v2`, user reported `#idmyt-qfab` didn't work on video pages, wanted it to always target the opened single video (ignoring YouTube Mix `list=` while leaving the red native FAB unchanged), wanted long-press mode toggle (`quick` ↔ `panel`) global across `#idmyt-qfab` and cards, wanted inline card download buttons on channels & playlists matching the 1DM script, and requested a playlist range input box (`1`, `1-5`, `1, 3, 5-8`, blank = all).
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**:
+  - Fixed `#idmyt-qfab` touch bug (`touchend` called `e.preventDefault()` without running the action, cancelling synthetic `click` on Android WebView).
+  - Updated `#idmyt-qfab` to always target `https://www.youtube.com/watch?v=<vid>` (`VIDEO`, ignoring `list=`), follow global `vgCardMode` (`quick` = one-tap download, `panel` = open single-video picker with refresh), and support `500ms` long-press mode toggle synced globally.
+  - Added channel/playlist card container selectors (`ytm-media-item`, `ytm-compact-media-item`, `ytm-lockup-view-model`, `yt-lockup-view-model`, `ytd-grid-video-renderer`, `ytd-playlist-panel-video-renderer`) and deeper row placement (`depth < 7` + lockup/playlist metadata rows) without touching `PAGE_CHROME_CONTAINERS`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`**:
+  - Added `batchRangeText`, `batchRangeError`, `updateBatchRange(raw)`, and `parseBatchRange(...)` (`1`, `1-5`, `1, 3, 5-8`, blank = all); clears range text when checkboxes/Select All/reorder are changed manually.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Added compact theme-matched `OutlinedTextField` (`Video range`) right below audio bitrate and above `Playlist Videos (X/Y)` on both Video and Audio playlist tabs.
+
+---
+
+## December 30, 2026: Fix High Playlist Size Estimation & Duration Fallback
+
+### 1. Root Cause
+
+- `estimateBatchSize` (`QualityPickerViewModel.kt`) ignored `videoCodec` (`H.264` vs `VP9` vs `AV1`), collapsed `144p`–`360p` into a flat `500 kbps` estimate, and used high upper tiers (`15M / 8M / 4M / 2M / 1M`).
+- `batchAudioTargetKbps` assumed `160 kbps` for `high` Opus (vs ~`130 kbps` for YouTube Opus `251`), `100 kbps` for `medium` (a `<=100k` cap picks ~`70 kbps` Opus `250`), and omitted `AV1` from Opus auto-detection.
+- `QualityPickerBottomSheet.kt` and `QualityPickerViewModel.kt` fell back to `selectedCount * info.durationSeconds` when selected items had `durationSeconds == 0`, even though `PlaylistOrChannel.durationSeconds` is already the *sum* of all initially selected items (potential N² inflation), and defaulted missing durations to `240s`.
+- `QualityPickerBottomSheet.kt` labeled the *total* playlist estimate as `"Every video: "`, and `QueueRepository.estimateItemBytes` ignored video codec and audio bitrate on queued batch cards.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/extractor/FormatSelectorBuilder.kt`**:
+  - Added shared `estimateVideoBitrateBps(height, videoCodec)` (`12M / 6M / 2.5M / 1.2M / 650k / 350k / 190k / 90k` H.264 baseline × `0.68` VP9 / `0.55` AV1).
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`**:
+  - Added `resolveBatchDurationSeconds(selectedItems, allItems)` filling only missing item durations with the average known duration (or `180s` when none are known).
+  - Updated `batchAudioTargetKbps` (including `AV1` Opus preference; `high` `130k`/`128k`, `medium` `70k`/`96k`) and `estimateBatchSize` to delegate to `FormatSelectorBuilder.estimateVideoBitrateBps`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Switched duration and single-video fallback bitrate to the shared helpers and changed `"Every video: "` to `"Total (N videos): ... + Audio (...) ... = ..."`.
+- **`app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt`**:
+  - Updated `estimateItemBytes` and its 3 batch call sites to use `FormatSelectorBuilder.estimateVideoBitrateBps`, audio codec/bitrate, and `180s` fallback.
+
+---
+
+## December 30, 2026: Channel Downloader Panel & Optional Playlist Reuse (1DM Parity)
+
+### 1. Context
+
+- User requested a **Channel downloader** Settings toggle showing a download button on channel `Videos`, `Shorts`, and `Live` tabs (following YouTube's live page sort order) with all 1DM userscript batch options except standalone subtitle download, `Reset sizes & links`, and `Clear queued & subs`, styled in the app's theme with our `Video | Audio` tab, subtitles/chapters options, active+completed duplicate detection with a skipped re-queue picker, instant estimate + optional exact-size measurement, and a nested **Use same panel for playlists** toggle.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/preferences/DownloadDefaults.kt`** & **`app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`**:
+  - Added `channelDownloaderEnabled` (default `false`) and nested `useChannelPanelForPlaylists` (default `false`, shown inside the Channel downloader setting when enabled).
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`**, **`FormatModels.kt`**, **`QueueRepository.kt`**:
+  - Added `QueuedTaskMarker` / `getQueuedMarkers()` covering active, paused, and completed tasks.
+  - Added `DownloadRequestSpec.allowDuplicates` (default `false`) so re-queueing from the skipped picker bypasses active-URL dedupe.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**, **`YouTubeJsBridge.kt`**, **`BrowserViewModel.kt`**:
+  - Added `isChannelMediaTab()` matching channel `/videos`, `/shorts`, and `/streams` tabs.
+  - Added live DOM-order collector (`__youdropCollectListItemsJson`) and cancellable auto-scroll (`__youdropStartAutoScroll` / `__youdropStopAutoScroll` + `onBatchScrollProgress`).
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`** & **`QualityPickerBottomSheet.kt`**:
+  - Exposed shared `SelectionChip`, `SelectionChipRow`, `DownloadCtaButton` as `internal`, and extracted `parseBatchRangeSpec` (adding open-ended `5-` support) and `batchRangeNeededCount`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`** & **`ChannelDownloaderSheet.kt`** (new):
+  - App-styled sheet with `Video | Audio` tabs, resolution grid, video/audio codec & bitrate chips, range (`1`, `1-50`, `5-`, `1, 3, 5-8`), min/max duration filter (live streams `0s` never excluded), prefix numbering, auto-scroll, skip already queued (active + completed), `Choose videos…` dialog (search, `Select all` / `Deselect all` / `Invert`, sort `Page order` / `Shortest` / `Longest`, duration-filter override), `See N skipped (already queued)…` re-queue picker, instant codec-aware estimate + optional 3-worker VisionOS `Estimate exact sizes`, folder picker, and collapsible subtitles/chapters Advanced Options.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - Wired FAB visibility (channel media tabs when enabled) and opens `ChannelDownloaderSheet` on channel tabs and `/playlist` pages when the nested toggle is enabled.

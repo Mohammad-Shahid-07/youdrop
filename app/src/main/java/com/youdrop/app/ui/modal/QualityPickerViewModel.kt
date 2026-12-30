@@ -44,6 +44,8 @@ sealed interface QualityPickerUiState {
         val enableAria2cTurbo: Boolean = false,
         val selectedBatchUrls: Set<String> = emptySet(),
         val orderedBatchItems: List<BatchPlaylistItem> = emptyList(),
+        val batchRangeText: String = "",
+        val batchRangeError: String? = null,
         val addNumberPrefix: Boolean = false,
         val cutSponsor: Boolean = false,
         val embedSubtitles: Boolean = true,
@@ -357,7 +359,11 @@ class QualityPickerViewModel : ViewModel() {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
         val updated = current.selectedBatchUrls.toMutableSet()
         if (updated.contains(url)) updated.remove(url) else updated.add(url)
-        _uiState.value = current.copy(selectedBatchUrls = updated)
+        _uiState.value = current.copy(
+            selectedBatchUrls = updated,
+            batchRangeText = "",
+            batchRangeError = null
+        )
     }
 
     fun toggleSelectAllBatch(selectAll: Boolean) {
@@ -366,8 +372,44 @@ class QualityPickerViewModel : ViewModel() {
             current.orderedBatchItems.map { it.url }.toSet()
         } else emptySet()
 
-        _uiState.value = current.copy(selectedBatchUrls = if (selectAll) allUrls else emptySet())
+        _uiState.value = current.copy(
+            selectedBatchUrls = if (selectAll) allUrls else emptySet(),
+            batchRangeText = "",
+            batchRangeError = null
+        )
     }
+
+    /**
+     * Parses playlist range syntax (`1`, `1-5`, `1, 3, 5-8`; blank = all) and applies it
+     * directly to [QualityPickerUiState.Success.selectedBatchUrls].
+     */
+    fun updateBatchRange(raw: String) {
+        val current = _uiState.value as? QualityPickerUiState.Success ?: return
+        val items = current.orderedBatchItems
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.value = current.copy(
+                selectedBatchUrls = items.map { it.url }.toSet(),
+                batchRangeText = raw,
+                batchRangeError = null
+            )
+            return
+        }
+        val (indices, err) = parseBatchRange(trimmed, items.size)
+        if (err != null || indices == null) {
+            _uiState.value = current.copy(batchRangeText = raw, batchRangeError = err)
+            return
+        }
+        val selected = indices.mapNotNull { idx -> items.getOrNull(idx - 1)?.url }.toSet()
+        _uiState.value = current.copy(
+            selectedBatchUrls = selected,
+            batchRangeText = raw,
+            batchRangeError = null
+        )
+    }
+
+    internal fun parseBatchRange(input: String, maxIndex: Int): Pair<Set<Int>?, String?> =
+        parseBatchRangeSpec(input, maxIndex)
 
     fun toggleNumberPrefix(enabled: Boolean) {
         val current = _uiState.value as? QualityPickerUiState.Success ?: return
@@ -380,7 +422,11 @@ class QualityPickerViewModel : ViewModel() {
         if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return
         val item = list.removeAt(fromIndex)
         list.add(toIndex, item)
-        _uiState.value = current.copy(orderedBatchItems = list)
+        _uiState.value = current.copy(
+            orderedBatchItems = list,
+            batchRangeText = "",
+            batchRangeError = null
+        )
     }
 
     fun moveBatchItemUp(index: Int) {
@@ -510,10 +556,9 @@ class QualityPickerViewModel : ViewModel() {
         } else emptyList()
 
         val totalSelectedDuration = if (isBatch) {
-            rawSelectedItems.sumOf { it.durationSeconds }.takeIf { it > 0 }
-                ?: (rawSelectedItems.size.toLong() * (info.durationSeconds.takeIf { it > 0 } ?: 240L))
+            resolveBatchDurationSeconds(rawSelectedItems, state.orderedBatchItems)
         } else {
-            info.durationSeconds.takeIf { it > 0 } ?: 240L
+            info.durationSeconds.takeIf { it > 0 } ?: 180L
         }
 
         val selectedSize = if (!isBatch) {
@@ -870,10 +915,38 @@ internal fun batchAudioQualityToBitrateCap(quality: String): Int? {
 /** Estimated audio bitrate used by the picker's playlist size estimate. */
 internal fun batchAudioTargetKbps(videoCodec: String, audioCodec: String, audioQuality: String): Int {
     val codecNorm = audioCodec.trim().uppercase()
+    val videoNorm = videoCodec.trim().uppercase()
     val preferredOpus = codecNorm == "OPUS" || codecNorm == "WEBM" ||
-        (codecNorm != "AAC" && codecNorm != "M4A" && videoCodec.equals("VP9", ignoreCase = true))
-    return batchAudioQualityToBitrateCap(audioQuality)
-        ?: (if (preferredOpus) 160 else 128)
+        (codecNorm != "AAC" && codecNorm != "M4A" &&
+            (videoNorm.contains("VP9") || videoNorm.contains("AV1")))
+    return when (audioQuality.trim().lowercase()) {
+        "high" -> if (preferredOpus) 130 else 128
+        "128" -> 128
+        // A <=100k cap in yt-dlp selects Opus 250 (~68-70 kbps) or AAC ~96 kbps.
+        "medium" -> if (preferredOpus) 70 else 96
+        "70" -> 70
+        "low" -> 48
+        else -> audioQuality.trim().toIntOrNull() ?: if (preferredOpus) 130 else 128
+    }
+}
+
+/**
+ * Total selected runtime in seconds for a playlist/channel. Fills only items whose duration is
+ * missing (0) with the average known duration across the playlist (or 180s if none are known),
+ * avoiding the N^2 blowup of multiplying by `PlaylistOrChannel.durationSeconds` (already a sum).
+ */
+internal fun resolveBatchDurationSeconds(
+    selectedItems: List<BatchPlaylistItem>,
+    allItems: List<BatchPlaylistItem>
+): Long {
+    if (selectedItems.isEmpty()) return 0L
+    val knownDurations = allItems.mapNotNull { it.durationSeconds.takeIf { d -> d > 0L } }
+    val avgKnown = if (knownDurations.isNotEmpty()) {
+        (knownDurations.sum() / knownDurations.size).coerceAtLeast(1L)
+    } else {
+        180L
+    }
+    return selectedItems.sumOf { it.durationSeconds.takeIf { d -> d > 0L } ?: avgKnown }
 }
 
 /**
@@ -898,6 +971,64 @@ internal fun resolveBatchContainer(videoCodec: String, audioCodec: String): Stri
     }
 }
 
+/**
+ * Parses playlist/channel range syntax (`1`, `1-50`, `5-`, `1, 3, 5-8`).
+ * Returns a 1-based set of selected indices or a human-readable validation error.
+ */
+internal fun parseBatchRangeSpec(input: String, maxIndex: Int): Pair<Set<Int>?, String?> {
+    if (maxIndex <= 0) return null to "No videos loaded yet"
+    val out = linkedSetOf<Int>()
+    val parts = input.split(',')
+    for (rawPart in parts) {
+        val token = rawPart.trim()
+        if (token.isEmpty()) continue
+        val normalized = token.replace('\u2013', '-')
+        if (normalized.contains('-')) {
+            val bounds = normalized.split('-')
+            if (bounds.size != 2 || bounds[0].isBlank()) {
+                return null to "Use 1, 1-50, 5-, or 1, 3, 5-8"
+            }
+            val start = bounds[0].trim().toIntOrNull()
+            val end = if (bounds[1].isBlank()) maxIndex else bounds[1].trim().toIntOrNull()
+            if (start == null || end == null || start > end) {
+                return null to "Invalid range: $token"
+            }
+            if (start < 1 || end > maxIndex) {
+                return null to "Enter numbers from 1 to $maxIndex"
+            }
+            for (i in start..end) out.add(i)
+        } else {
+            val num = normalized.toIntOrNull() ?: return null to "Use 1, 1-50, 5-, or 1, 3, 5-8"
+            if (num < 1 || num > maxIndex) {
+                return null to "Enter numbers from 1 to $maxIndex"
+            }
+            out.add(num)
+        }
+    }
+    return if (out.isEmpty()) null to "Use 1, 1-50, 5-, or 1, 3, 5-8" else out to null
+}
+
+/** How many videos must be loaded from the page to satisfy [input]; 0 = load all (blank or open-ended). */
+internal fun batchRangeNeededCount(input: String): Int {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty()) return 0
+    var maxNeeded = 0
+    for (rawPart in trimmed.split(',')) {
+        val token = rawPart.trim().replace('\u2013', '-')
+        if (token.isEmpty()) continue
+        if (token.contains('-')) {
+            val bounds = token.split('-')
+            if (bounds.size == 2 && bounds[1].isBlank()) return 0
+            val end = bounds.getOrNull(1)?.trim()?.toIntOrNull() ?: return 0
+            if (end > maxNeeded) maxNeeded = end
+        } else {
+            val n = token.toIntOrNull() ?: return 0
+            if (n > maxNeeded) maxNeeded = n
+        }
+    }
+    return maxNeeded.coerceAtLeast(0)
+}
+
 /** Split estimate so the picker can show `video + audio = total` for a whole playlist. */
 internal data class BatchSizeEstimate(val videoBytes: Long, val audioBytes: Long) {
     val totalBytes: Long get() = videoBytes + audioBytes
@@ -916,14 +1047,7 @@ internal fun estimateBatchSize(
     audioQuality: String
 ): BatchSizeEstimate {
     if (durationSeconds <= 0L) return BatchSizeEstimate(0L, 0L)
-    val videoBps = when {
-        height >= 2160 -> 15_000_000L
-        height >= 1440 -> 8_000_000L
-        height >= 1080 -> 4_000_000L
-        height >= 720 -> 2_000_000L
-        height >= 480 -> 1_000_000L
-        else -> 500_000L
-    }
+    val videoBps = FormatSelectorBuilder.estimateVideoBitrateBps(height, videoCodec)
     val audioKbps = batchAudioTargetKbps(videoCodec, audioCodec, audioQuality)
     return BatchSizeEstimate(
         videoBytes = (videoBps * durationSeconds) / 8L,

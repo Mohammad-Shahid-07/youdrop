@@ -782,6 +782,15 @@ object DownloadEngineExecutor {
                             concurrency = downloadConcurrency,
                             headerMode = selectedHeaderMode,
                             tailVerified = tailVerified,
+                            audioMetadata = if (task.isAudioOnly) {
+                                FastDirectDownloader.AudioMetadata(
+                                    title = task.title,
+                                    artist = task.author,
+                                    sourceUrl = cleanUrl,
+                                    thumbnailUrl = task.thumbnailUrl,
+                                    videoId = videoId ?: task.videoId
+                                )
+                            } else null,
                             onDiag = { line -> diag("fast", line) }
                         ) { pct, downloaded, total, speedBytesPerSec, activeConnections, segmentCsv ->
                             if (!firstByteLogged && downloaded > 0L) {

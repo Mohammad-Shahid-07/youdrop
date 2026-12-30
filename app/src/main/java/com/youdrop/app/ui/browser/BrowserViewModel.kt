@@ -70,9 +70,23 @@ class BrowserViewModel : ViewModel() {
         return when {
             url.contains("/watch") || url.contains("/shorts/") || url.contains("youtu.be/") -> "VIDEO"
             url.contains("list=") || url.contains("/playlist") -> "PLAYLIST"
-            url.contains("/@") || url.contains("/channel/") || url.contains("/c/") -> "CHANNEL"
+            url.contains("/@") || url.contains("/channel/") || url.contains("/c/") || url.contains("/user/") -> "CHANNEL"
             else -> "PAGE"
         }
+    }
+
+    /**
+     * True on channel Videos, Shorts, or Live (`/streams`) tabs — matching the 1DM userscript's
+     * `onChannel()` rule so channel root Home pages stay excluded.
+     */
+    fun isChannelMediaTab(url: String): Boolean {
+        val path = runCatching { android.net.Uri.parse(url).path.orEmpty() }.getOrDefault("")
+        return CHANNEL_MEDIA_TAB_REGEX.matches(path)
+    }
+
+    companion object {
+        private val CHANNEL_MEDIA_TAB_REGEX =
+            Regex("^/(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/(?:videos|shorts|streams)/?$", RegexOption.IGNORE_CASE)
     }
 
     /**

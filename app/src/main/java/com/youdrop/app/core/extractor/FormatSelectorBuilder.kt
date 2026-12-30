@@ -103,6 +103,30 @@ object FormatSelectorBuilder {
     }
 
     /**
+     * Codec- and resolution-aware average YouTube VOD video bitrate (bps) for pre-download
+     * estimates when exact stream `contentLength` is unavailable (playlists, channels, presets).
+     */
+    fun estimateVideoBitrateBps(height: Int, videoCodec: String?): Long {
+        val h264BaselineBps = when {
+            height >= 2160 -> 12_000_000L
+            height >= 1440 -> 6_000_000L
+            height >= 1080 -> 2_500_000L
+            height >= 720 -> 1_200_000L
+            height >= 480 -> 650_000L
+            height >= 360 -> 350_000L
+            height >= 240 -> 190_000L
+            else -> 90_000L
+        }
+        val codecNorm = videoCodec.orEmpty().trim().uppercase()
+        val codecFactor = when {
+            codecNorm.contains("AV1") || codecNorm.contains("AV01") -> 0.55
+            codecNorm.contains("VP9") || codecNorm.contains("VP09") -> 0.68
+            else -> 1.0
+        }
+        return (h264BaselineBps * codecFactor).toLong().coerceAtLeast(32_000L)
+    }
+
+    /**
      * Standard 2026 resolution presets for Tier 3 fallback and default displays.
      */
     fun buildStandardPresets(estimatedDurationSec: Long = 0L): Pair<List<VideoQualityOption>, List<AudioQualityOption>> {

@@ -101,9 +101,13 @@ import com.youdrop.app.core.webview.AdBlockEngine
 import com.youdrop.app.core.webview.YouTubeJsBridge
 import com.youdrop.app.core.webview.YouTubeJsScripts
 import com.youdrop.app.ui.downloads.DownloadsScreen
+import com.youdrop.app.ui.modal.ChannelDownloaderSheet
+import com.youdrop.app.ui.modal.ChannelDownloaderViewModel
+import com.youdrop.app.ui.modal.PendingScrollAction
 import com.youdrop.app.ui.modal.QualityPickerBottomSheet
 import com.youdrop.app.ui.modal.QualityPickerUiState
 import com.youdrop.app.ui.modal.QualityPickerViewModel
+import com.youdrop.app.ui.modal.batchRangeNeededCount
 import com.youdrop.app.ui.settings.SettingsScreen
 import com.youdrop.app.ui.theme.AppTheme
 import kotlinx.coroutines.launch
@@ -142,7 +146,8 @@ fun YouTubeBrowserScreen(
     initialSharedUrl: String? = null,
     onSharedUrlConsumed: () -> Unit = {},
     browserViewModel: BrowserViewModel = viewModel(),
-    qualityPickerViewModel: QualityPickerViewModel = viewModel()
+    qualityPickerViewModel: QualityPickerViewModel = viewModel(),
+    channelDownloaderViewModel: ChannelDownloaderViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val theme = AppTheme.colors
@@ -171,6 +176,7 @@ fun YouTubeBrowserScreen(
     val sessionTokens by browserViewModel.sessionTokens.collectAsState()
     val pendingDownload by browserViewModel.pendingDownload.collectAsState()
     val qualityPickerUiState by qualityPickerViewModel.uiState.collectAsState()
+    val channelDownloaderState by channelDownloaderViewModel.state.collectAsState()
     val activeTasks by queueRepository.activeTasks.collectAsState(initial = emptyList())
     val allTasks by queueRepository.allTasks.collectAsState(initial = emptyList())
     val downloadDefaults by DownloadDefaults.defaults.collectAsState()
@@ -315,6 +321,53 @@ fun YouTubeBrowserScreen(
         }
     }
 
+    /** Opens the channel-style batch sheet using the live DOM order of the current page. */
+    fun openChannelDownloader(url: String, title: String, isChannel: Boolean) {
+        val view = webViewInstance
+        view?.evaluateJavascript(
+            "document.querySelectorAll('video').forEach(function(v) { try { v.pause(); } catch(e){} });",
+            null
+        )
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull()
+        val path = uri?.path.orEmpty()
+        val listKey = if (!isChannel && (path.contains("/playlist") || uri?.getQueryParameter("list") != null)) {
+            path + (uri?.encodedQuery?.let { "?$it" } ?: "")
+        } else path
+        scope.launch {
+            val markers = queueRepository.getQueuedMarkers()
+            channelDownloaderViewModel.open(
+                url = url,
+                title = title,
+                isChannel = isChannel,
+                listKey = listKey,
+                queuedMarkers = markers
+            )
+            view?.evaluateJavascript(
+                "window.__youdropCollectListItemsJson ? window.__youdropCollectListItemsJson() : ''",
+                { raw ->
+                    val unwrapped = runCatching {
+                        org.json.JSONTokener(raw ?: "\"\"").nextValue()?.toString().orEmpty()
+                    }.getOrDefault("")
+                    if (unwrapped.isNotBlank()) {
+                        channelDownloaderViewModel.applyCollectedItemsJson(unwrapped)
+                    }
+                }
+            )
+        }
+    }
+
+    /** Queues the current ChannelDownloader selection; keeps the sheet open if items were skipped. */
+    fun enqueueChannelSelection() {
+        val spec = channelDownloaderViewModel.buildQueueSpec(onlyVideoIds = null)
+        if (spec != null) {
+            enqueueSpecWithPermissions(spec)
+            val remainingSkipped = channelDownloaderViewModel.state.value?.lastSkippedIds.orEmpty()
+            if (remainingSkipped.isEmpty()) {
+                channelDownloaderViewModel.dismiss()
+            }
+        }
+    }
+
     /** Injects the main script plus the current card/quick configuration after each navigation. */
     fun injectYouDropScripts(view: WebView?) {
         if (view == null) return
@@ -368,12 +421,13 @@ fun YouTubeBrowserScreen(
                 )
             },
             floatingActionButton = {
-            // The native FAB is only for media we can actually download. Channel pages are
-            // excluded until channel downloads exist; their video cards keep the in-page chip.
+            // Show the native FAB on videos, playlists, and (when enabled) channel Videos/Shorts/Live tabs.
             val currentType = browserViewModel.classifyUrl(currentUrl)
+            val isChannelTab = downloadDefaults.channelDownloaderEnabled &&
+                browserViewModel.isChannelMediaTab(currentUrl)
             AnimatedVisibility(
                 visible = currentNavScreen == BrowserNavScreen.BROWSER &&
-                    (currentType == "VIDEO" || currentType == "PLAYLIST"),
+                    (currentType == "VIDEO" || currentType == "PLAYLIST" || isChannelTab),
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
@@ -382,6 +436,17 @@ fun YouTubeBrowserScreen(
                         val liveUrl = webViewInstance?.url ?: currentUrl
                         val liveTitle = webViewInstance?.title ?: pageTitle
                         val isPlaylist = liveUrl.contains("/playlist") || liveUrl.contains("list=")
+                        val isPlaylistPage = liveUrl.contains("/playlist")
+                        val liveIsChannelTab = downloadDefaults.channelDownloaderEnabled &&
+                            browserViewModel.isChannelMediaTab(liveUrl)
+                        if (liveIsChannelTab) {
+                            openChannelDownloader(liveUrl, liveTitle, isChannel = true)
+                            return@FloatingActionButton
+                        }
+                        if (isPlaylistPage && downloadDefaults.channelDownloaderEnabled && downloadDefaults.useChannelPanelForPlaylists) {
+                            openChannelDownloader(liveUrl, liveTitle, isChannel = false)
+                            return@FloatingActionButton
+                        }
                         val targetVid = if (isPlaylist) null else com.youdrop.app.core.extractor.DualEngineMetadataResolver.extractVideoId(liveUrl)
 
                         // Pause video playback immediately
@@ -566,6 +631,16 @@ fun YouTubeBrowserScreen(
                                     else -> "Card buttons: one-tap download"
                                 }
                                 android.widget.Toast.makeText(context, label, android.widget.Toast.LENGTH_SHORT).show()
+                            },
+                            onBatchScrollProgress = { loaded, need, done, reason, itemsJson ->
+                                val action = channelDownloaderViewModel.onAutoScrollProgress(loaded, need, done, reason, itemsJson)
+                                if (done) {
+                                    when (action) {
+                                        PendingScrollAction.QUEUE -> enqueueChannelSelection()
+                                        PendingScrollAction.OPEN_PICKER -> channelDownloaderViewModel.openChoosePicker()
+                                        PendingScrollAction.NONE -> Unit
+                                    }
+                                }
                             }
                         )
                         addJavascriptInterface(jsBridge, "YouDropBridge")
@@ -676,6 +751,57 @@ fun YouTubeBrowserScreen(
                     browserViewModel.dismissDownloadTrigger()
                 }
             )
+
+            // Channel / Playlist batch downloader sheet (1DM parity, app theme)
+            if (channelDownloaderState != null) {
+                ChannelDownloaderSheet(
+                    viewModel = channelDownloaderViewModel,
+                    onQueueRequested = { cur ->
+                        if (cur.autoScroll && !cur.isScrolling) {
+                            val need = batchRangeNeededCount(cur.rangeText)
+                            if (need == 0 || cur.items.size < need) {
+                                channelDownloaderViewModel.beginAutoScroll(need, PendingScrollAction.QUEUE)
+                                webViewInstance?.evaluateJavascript(
+                                    "if(window.__youdropStartAutoScroll) window.__youdropStartAutoScroll($need);",
+                                    null
+                                )
+                            } else {
+                                enqueueChannelSelection()
+                            }
+                        } else {
+                            enqueueChannelSelection()
+                        }
+                    },
+                    onOpenPickerRequested = { cur ->
+                        val need = batchRangeNeededCount(cur.rangeText)
+                        val needsScroll = cur.autoScroll && (need == 0 || cur.items.size < need)
+                        if (needsScroll) {
+                            channelDownloaderViewModel.beginAutoScroll(need, PendingScrollAction.OPEN_PICKER)
+                            webViewInstance?.evaluateJavascript(
+                                "if(window.__youdropStartAutoScroll) window.__youdropStartAutoScroll($need);",
+                                null
+                            )
+                        } else {
+                            channelDownloaderViewModel.openChoosePicker()
+                        }
+                    },
+                    onQueueSkippedSelected = { vids ->
+                        val spec = channelDownloaderViewModel.buildQueueSpec(onlyVideoIds = vids)
+                        if (spec != null) {
+                            enqueueSpecWithPermissions(spec)
+                        }
+                    },
+                    onStopScroll = {
+                        webViewInstance?.evaluateJavascript(
+                            "if(window.__youdropStopAutoScroll) window.__youdropStopAutoScroll();",
+                            null
+                        )
+                    },
+                    onDismiss = {
+                        browserViewModel.dismissDownloadTrigger()
+                    }
+                )
+            }
         }
     }
 
