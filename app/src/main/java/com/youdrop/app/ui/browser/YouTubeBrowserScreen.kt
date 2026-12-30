@@ -92,6 +92,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.youdrop.app.core.database.QueuedTaskMarker
+import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
 import com.youdrop.app.core.network.NetworkConstants
@@ -194,6 +196,26 @@ fun YouTubeBrowserScreen(
     }
     val queuedVideoIdsRef = remember { java.util.concurrent.atomic.AtomicReference<Set<String>>(emptySet()) }
     SideEffect { queuedVideoIdsRef.set(queuedVideoIds) }
+
+    // Keep the channel/playlist panel's already-queued markers live while it stays open.
+    val channelQueuedMarkers = remember(allTasks) {
+        allTasks.asSequence()
+            .filter {
+                it.status == TaskStatus.PENDING ||
+                    it.status == TaskStatus.DOWNLOADING ||
+                    it.status == TaskStatus.MERGING ||
+                    it.status == TaskStatus.EXPANDING ||
+                    it.status == TaskStatus.PAUSED ||
+                    it.status == TaskStatus.COMPLETED
+            }
+            .map { QueuedTaskMarker(it.url, it.videoId, it.title, it.status, it.createdAt) }
+            .toList()
+    }
+    LaunchedEffect(channelQueuedMarkers, channelDownloaderState != null) {
+        if (channelDownloaderState != null) {
+            channelDownloaderViewModel.updateQueuedMarkers(channelQueuedMarkers)
+        }
+    }
 
     // Auto-open shared links directly with download popup
     LaunchedEffect(initialSharedUrl) {

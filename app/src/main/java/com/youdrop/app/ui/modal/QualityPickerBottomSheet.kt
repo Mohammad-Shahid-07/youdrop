@@ -57,7 +57,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -849,32 +848,15 @@ fun SuccessContentView(
         if (isBatch) {
             Spacer(modifier = Modifier.height(12.dp))
 
-            OutlinedTextField(
+            RangeInputField(
                 value = state.batchRangeText,
                 onValueChange = onBatchRangeChanged,
-                singleLine = true,
-                label = { Text("Video range", fontSize = 11.sp) },
-                placeholder = {
-                    Text(
-                        "e.g. 1, 1-5, 1, 3, 5-8 (blank = all)",
-                        fontSize = 12.sp,
-                        color = theme.textMuted
-                    )
-                },
+                label = "Video range",
+                placeholder = "e.g. 1, 6, 1-5, blank for all",
+                accentColor = accent.color,
                 isError = state.batchRangeError != null,
-                supportingText = state.batchRangeError?.let { err ->
-                    { Text(err, fontSize = 10.sp) }
-                },
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent.color,
-                    unfocusedBorderColor = theme.dividerColor.copy(alpha = 0.7f),
-                    focusedLabelColor = accent.color,
-                    unfocusedLabelColor = theme.textSecondary,
-                    focusedTextColor = theme.textPrimary,
-                    unfocusedTextColor = theme.textPrimary,
-                    cursorColor = accent.color
-                ),
+                supportingText = state.batchRangeError,
+                supportingColor = theme.errorRed,
                 modifier = Modifier.fillMaxWidth()
             )
 

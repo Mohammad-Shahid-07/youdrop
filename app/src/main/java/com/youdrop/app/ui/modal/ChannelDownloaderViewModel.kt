@@ -173,21 +173,40 @@ data class ChannelDownloaderState(
     fun isOutsideDuration(item: ChannelListVideoItem): Boolean =
         durationLimits.active && durationLimits.excludes(item.durationSeconds)
 
-    fun isPicked(item: ChannelListVideoItem): Boolean =
-        if (isOutsideDuration(item)) item.videoId in forcedIds else item.videoId !in unpickedIds
+    /**
+     * Items excluded unless the user explicitly re-selects them: outside the duration filter,
+     * or already queued while "Skip already queued" is enabled.
+     */
+    fun isExcludedByDefault(item: ChannelListVideoItem): Boolean =
+        isOutsideDuration(item) || (skipAlreadyQueued && isAlreadyQueued(item.videoId))
 
+    fun isPicked(item: ChannelListVideoItem): Boolean =
+        if (isExcludedByDefault(item)) item.videoId in forcedIds else item.videoId !in unpickedIds
+
+    /** Items selected to download; already-queued items appear here only when re-selected by the user. */
     fun selectedItems(): List<ChannelListVideoItem> =
         rangedItems().filter { isPicked(it) }
 
-    /** Actual items that will be enqueued (excludes already-queued videos when Skip is checked). */
-    fun toDownloadItems(): List<ChannelListVideoItem> =
-        if (skipAlreadyQueued) selectedItems().filterNot { isAlreadyQueued(it.videoId) } else selectedItems()
+    /** Actual items that will be enqueued, matching the selection shown in the Choose videos picker. */
+    fun toDownloadItems(): List<ChannelListVideoItem> = selectedItems()
 
     fun isAlreadyQueued(videoId: String): Boolean =
         queuedMarkersByVid.containsKey(videoId)
 
-    fun skippedCountInSelection(): Int =
-        if (skipAlreadyQueued) selectedItems().count { isAlreadyQueued(it.videoId) } else 0
+    fun queuedInRangeCount(): Int =
+        rangedItems().count { isAlreadyQueued(it.videoId) }
+
+    /** Already-queued items that will be skipped because the user did not re-select them. */
+    fun skippedQueuedItems(): List<ChannelListVideoItem> =
+        if (!skipAlreadyQueued) {
+            emptyList()
+        } else {
+            rangedItems().filter {
+                isAlreadyQueued(it.videoId) && !isPicked(it) && !isOutsideDuration(it)
+            }
+        }
+
+    fun skippedCountInSelection(): Int = skippedQueuedItems().size
 
     fun outsideDurationCountInRange(): Int =
         if (durationLimits.active) rangedItems().count { isOutsideDuration(it) && it.videoId !in forcedIds } else 0
@@ -314,7 +333,9 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     fun updateQueuedMarkers(markers: List<QueuedTaskMarker>) {
         val current = _state.value ?: return
-        _state.value = current.copy(queuedMarkersByVid = indexMarkers(markers))
+        val next = indexMarkers(markers)
+        if (next == current.queuedMarkersByVid) return
+        _state.value = current.copy(queuedMarkersByVid = next)
     }
 
     fun dismiss() {
@@ -496,10 +517,8 @@ class ChannelDownloaderViewModel : ViewModel() {
         val current = _state.value ?: return
         val skippedIds = if (current.lastSkippedIds.isNotEmpty()) {
             current.lastSkippedIds
-        } else if (current.skipAlreadyQueued) {
-            current.selectedItems().filter { current.isAlreadyQueued(it.videoId) }.map { it.videoId }
         } else {
-            emptyList()
+            current.skippedQueuedItems().map { it.videoId }
         }
         if (skippedIds.isEmpty()) return
         _state.value = current.copy(
@@ -532,14 +551,20 @@ class ChannelDownloaderViewModel : ViewModel() {
             _state.value = current.copy(skippedSelection = next)
             return
         }
-        if (current.isOutsideDuration(item)) {
+        if (current.isExcludedByDefault(item)) {
             val next = current.forcedIds.toMutableSet()
             if (!next.add(item.videoId)) next.remove(item.videoId)
-            _state.value = current.copy(forcedIds = next)
+            _state.value = current.copy(
+                forcedIds = next,
+                unpickedIds = current.unpickedIds - item.videoId
+            )
         } else {
             val next = current.unpickedIds.toMutableSet()
             if (!next.add(item.videoId)) next.remove(item.videoId)
-            _state.value = current.copy(unpickedIds = next)
+            _state.value = current.copy(
+                unpickedIds = next,
+                forcedIds = current.forcedIds - item.videoId
+            )
         }
     }
 
@@ -567,16 +592,23 @@ class ChannelDownloaderViewModel : ViewModel() {
             _state.value = current.copy(skippedSelection = next)
         } else {
             val nextUnpicked = current.unpickedIds.toMutableSet()
+            val nextForced = current.forcedIds.toMutableSet()
             for (it in eligible) {
-                val pickedNow = it.videoId !in nextUnpicked
+                val pickedNow = current.isPicked(it)
                 val targetPicked = when (mode) {
                     "all" -> true
                     "none" -> false
                     else -> !pickedNow
                 }
-                if (targetPicked) nextUnpicked.remove(it.videoId) else nextUnpicked.add(it.videoId)
+                if (current.isExcludedByDefault(it)) {
+                    if (targetPicked) nextForced.add(it.videoId) else nextForced.remove(it.videoId)
+                    nextUnpicked.remove(it.videoId)
+                } else {
+                    if (targetPicked) nextUnpicked.remove(it.videoId) else nextUnpicked.add(it.videoId)
+                    nextForced.remove(it.videoId)
+                }
             }
-            _state.value = current.copy(unpickedIds = nextUnpicked)
+            _state.value = current.copy(unpickedIds = nextUnpicked, forcedIds = nextForced)
         }
     }
 
@@ -712,25 +744,15 @@ class ChannelDownloaderViewModel : ViewModel() {
     fun buildQueueSpec(onlyVideoIds: Set<String>? = null): DownloadRequestSpec? {
         val current = _state.value ?: return null
         val isRequeue = onlyVideoIds != null
-        val candidateItems = if (isRequeue) {
+        val finalItems = if (isRequeue) {
             current.items.filter { it.videoId in onlyVideoIds }
         } else {
             current.selectedItems()
         }
-        if (candidateItems.isEmpty()) return null
-
-        val skippedIds = mutableListOf<String>()
-        val finalItems = if (!isRequeue && current.skipAlreadyQueued) {
-            candidateItems.filter { item ->
-                if (current.isAlreadyQueued(item.videoId)) {
-                    skippedIds.add(item.videoId)
-                    false
-                } else {
-                    true
-                }
-            }
+        val skippedIds = if (!isRequeue && current.skipAlreadyQueued) {
+            current.skippedQueuedItems().map { it.videoId }
         } else {
-            candidateItems
+            emptyList()
         }
 
         if (!isRequeue) {
@@ -822,7 +844,7 @@ class ChannelDownloaderViewModel : ViewModel() {
             videoCodecPreference = if (isAudio) null else current.videoCodec,
             mergeAudioExtension = mergeAudioExt,
             mergeAudioBitrateKbps = audioCap,
-            allowDuplicates = isRequeue
+            allowDuplicates = isRequeue || finalItems.any { current.isAlreadyQueued(it.videoId) }
         )
     }
 

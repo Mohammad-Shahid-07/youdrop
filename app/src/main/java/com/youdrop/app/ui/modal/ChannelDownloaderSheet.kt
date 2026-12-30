@@ -3,13 +3,16 @@ package com.youdrop.app.ui.modal
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -42,7 +46,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -55,7 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -153,13 +158,12 @@ private fun ChannelDownloaderContent(
     val rangeNeedsAutoLoad = state.rangeNeedsAutoLoad()
     val batchEstimate = state.toBatchEstimate()
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
-    val queuedInSelection = selected.count { state.isAlreadyQueued(it.videoId) }
+    val queuedInRange = state.queuedInRangeCount()
+    val skippedQueuedCount = state.skippedQueuedItems().size
     val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
         state.lastSkippedIds.size
-    } else if (state.skipAlreadyQueued) {
-        queuedInSelection
     } else {
-        0
+        skippedQueuedCount
     }
     val outsideDuration = state.outsideDurationCountInRange()
     val hasMeasured = measuredCount > 0 && state.measureSignature == state.qualitySignature
@@ -353,33 +357,21 @@ private fun ChannelDownloaderContent(
             Spacer(modifier = Modifier.height(12.dp))
 
             // Range + Duration filter
-            OutlinedTextField(
+            RangeInputField(
                 value = state.rangeText,
                 onValueChange = viewModel::updateRange,
                 enabled = controlsEnabled,
-                singleLine = true,
-                label = { Text("Range", fontSize = 11.sp) },
-                placeholder = {
-                    Text(
-                        "e.g. 1-50, 5-, 1, 3, 5-8 (blank = all)",
-                        fontSize = 12.sp,
-                        color = theme.textMuted
-                    )
-                },
+                label = "Range",
+                placeholder = "e.g. 1, 6, 1-5, blank for all",
+                accentColor = accent.color,
                 isError = state.rangeError != null,
                 supportingText = when {
-                    state.rangeError != null -> ({ Text(state.rangeError, fontSize = 10.sp) })
-                    rangeNeedsAutoLoad -> ({
-                        Text(
-                            "${state.items.size} loaded — will auto-load up to $rangeNeed when you queue",
-                            fontSize = 10.sp,
-                            color = theme.textSecondary
-                        )
-                    })
+                    state.rangeError != null -> state.rangeError
+                    rangeNeedsAutoLoad ->
+                        "${state.items.size} loaded — will auto-load up to $rangeNeed when you queue"
                     else -> null
                 },
-                shape = RoundedCornerShape(12.dp),
-                colors = textFieldColors,
+                supportingColor = if (state.rangeError != null) theme.errorRed else theme.textSecondary,
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -479,7 +471,7 @@ private fun ChannelDownloaderContent(
                         )
                     } else {
                         Text(
-                            text = "${state.items.size} loaded · Selected ${selected.size} · Already queued $queuedInSelection · To download ${toDownload.size}",
+                            text = "${state.items.size} loaded · Selected ${toDownload.size} · Already queued $queuedInRange · To download ${toDownload.size}",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = theme.textPrimary
@@ -710,7 +702,8 @@ private fun ChannelDownloaderContent(
                     state.effectiveOutputContainer.uppercase()
                 ).joinToString(" · ")
                 state.rangeError != null -> state.rangeError
-                queuedInSelection > 0 && state.skipAlreadyQueued -> "All ${selected.size} selected are already queued"
+                skippedQueuedCount > 0 && state.skipAlreadyQueued ->
+                    "$skippedQueuedCount already queued · use Choose videos to re-download"
                 else -> "No matching videos loaded"
             }
             DownloadCtaButton(
@@ -820,6 +813,7 @@ private fun ChannelVideoPickerDialog(
         baseItems.count { state.isPicked(it) }
     }
     val dateFmt = remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
+    val outlineColor = theme.textSecondary.copy(alpha = 0.28f)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -827,99 +821,183 @@ private fun ChannelVideoPickerDialog(
     ) {
         Surface(
             color = theme.cardBg,
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(24.dp),
             modifier = Modifier
                 .fillMaxWidth(0.95f)
                 .fillMaxHeight(0.88f)
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+            ) {
+                // Header: title + selected pill + close
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(start = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (isSkippedMode) "Skipped (already queued)" else "Choose videos",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                        color = theme.textPrimary
-                    )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = theme.textSecondary)
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isSkippedMode) "Skipped (already queued)" else "Choose videos",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = theme.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(accent.color)
+                                .padding(horizontal = 9.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "$selectedCount of ${baseItems.size}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accent.text
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(44.dp)) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = theme.textSecondary,
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
-                OutlinedTextField(
+                // Search field (40dp)
+                BasicTextField(
                     value = state.pickerSearch,
                     onValueChange = onSearchChanged,
                     singleLine = true,
-                    placeholder = { Text("Search titles…", fontSize = 12.5.sp, color = theme.textMuted) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = theme.textSecondary, modifier = Modifier.size(18.dp)) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = accent.color,
-                        unfocusedBorderColor = theme.dividerColor.copy(alpha = 0.7f),
-                        focusedTextColor = theme.textPrimary,
-                        unfocusedTextColor = theme.textPrimary,
-                        cursorColor = accent.color
-                    ),
-                    modifier = Modifier.fillMaxWidth()
+                    textStyle = TextStyle(color = theme.textPrimary, fontSize = 14.sp),
+                    cursorBrush = SolidColor(accent.color),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp),
+                    decorationBox = { innerTextField ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .border(1.dp, outlineColor, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Search,
+                                contentDescription = null,
+                                tint = theme.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (state.pickerSearch.isEmpty()) {
+                                    Text("Search titles…", fontSize = 14.sp, color = theme.textSecondary)
+                                }
+                                innerTextField()
+                            }
+                        }
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     listOf("all" to "Select all", "none" to "Deselect all", "invert" to "Invert").forEach { (key, label) ->
                         OutlinedButton(
                             onClick = { onBulkAction(key) },
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, theme.dividerColor),
-                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f)
+                            border = BorderStroke(1.dp, outlineColor),
+                            contentPadding = PaddingValues(0.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = theme.textPrimary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
                         ) {
-                            Text(label, fontSize = 11.sp, color = theme.textPrimary, maxLines = 1)
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = theme.textPrimary,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
-                SelectionChipRow(
-                    label = "Order",
-                    options = listOf(
-                        SelectionChip(ChannelPickerSort.PAGE.name, "Page order"),
-                        SelectionChip(ChannelPickerSort.SHORTEST.name, "Shortest first"),
-                        SelectionChip(ChannelPickerSort.LONGEST.name, "Longest first")
-                    ),
-                    selectedKey = state.pickerSort.name,
-                    accentColor = accent.color,
-                    onSelected = { key ->
-                        ChannelPickerSort.entries.firstOrNull { it.name == key }?.let(onSortSelected)
+                // Segmented order control (40dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .background(theme.pillTrackBg, RoundedCornerShape(12.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(
+                        ChannelPickerSort.PAGE to "Page order",
+                        ChannelPickerSort.SHORTEST to "Shortest first",
+                        ChannelPickerSort.LONGEST to "Longest first"
+                    ).forEach { (sort, label) ->
+                        val selected = state.pickerSort == sort
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) accent.color.copy(alpha = 0.16f) else Color.Transparent)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) accent.color else Color.Transparent,
+                                    shape = RoundedCornerShape(9.dp)
+                                )
+                                .clickable { onSortSelected(sort) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) accent.color else theme.textPrimary,
+                                maxLines = 1
+                            )
+                        }
                     }
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Selected $selectedCount of ${baseItems.size}",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = theme.textSecondary
-                )
+                }
 
                 Spacer(modifier = Modifier.height(6.dp))
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .background(theme.pillTrackBg, RoundedCornerShape(12.dp)),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                        .background(theme.pillTrackBg, RoundedCornerShape(14.dp)),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 ) {
                     if (ordered.isEmpty()) {
                         item {
                             Box(
-                                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text("No videos match.", fontSize = 12.sp, color = theme.textMuted)
@@ -928,19 +1006,23 @@ private fun ChannelVideoPickerDialog(
                     } else {
                         items(ordered, key = { it.videoId }) { item ->
                             val isOutside = !isSkippedMode && state.isOutsideDuration(item)
+                            val isQueued = !isSkippedMode && state.isAlreadyQueued(item.videoId)
+                            val isQueuedSkipped = isQueued && state.skipAlreadyQueued
                             val checked = if (isSkippedMode) {
                                 item.videoId in state.skippedSelection
                             } else {
                                 state.isPicked(item)
                             }
                             val marker = state.queuedMarkersByVid[item.videoId]
+                            val dimmed = !isSkippedMode && (isOutside || isQueuedSkipped) && !checked
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .alpha(if (isOutside && !checked) 0.55f else 1f)
-                                    .clickable { onToggleItem(item) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .height(56.dp)
+                                    .alpha(if (dimmed) 0.55f else 1f)
+                                    .clickable { onToggleItem(item) },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Checkbox(
                                     checked = checked,
@@ -950,22 +1032,21 @@ private fun ChannelVideoPickerDialog(
                                         checkmarkColor = accent.text,
                                         uncheckedColor = theme.textSecondary
                                     ),
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
                                 AsyncThumbnailImage(
                                     url = item.thumbnailUrl,
                                     videoId = item.videoId,
                                     modifier = Modifier
-                                        .width(72.dp)
-                                        .height(42.dp)
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .width(80.dp)
+                                        .height(45.dp)
+                                        .clip(RoundedCornerShape(7.dp))
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = item.title,
-                                        fontSize = 12.sp,
+                                        fontSize = 13.sp,
+                                        lineHeight = 16.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
@@ -983,39 +1064,53 @@ private fun ChannelVideoPickerDialog(
                                         if (isSkippedMode && marker != null) {
                                             append(" · ${marker.status.name.lowercase(Locale.ROOT)} ${dateFmt.format(Date(marker.createdAt))}")
                                         }
+                                        if (isQueued) {
+                                            append(" · already queued")
+                                            marker?.let { append(" (${it.status.name.lowercase(Locale.ROOT)})") }
+                                        }
                                         if (isOutside) {
                                             append(" · outside duration filter (tick to include)")
                                         }
                                     }
-                                    Text(meta, fontSize = 10.sp, color = theme.textSecondary)
+                                    Text(
+                                        text = meta,
+                                        fontSize = 11.sp,
+                                        lineHeight = 14.sp,
+                                        color = theme.textSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                // Footer CTA (56dp row with 44dp button)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    if (isSkippedMode) {
-                        TextButton(onClick = onDismiss) {
-                            Text("Cancel", color = theme.textSecondary)
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
                     Button(
                         onClick = onPrimaryAction,
                         enabled = !isSkippedMode || selectedCount > 0,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accent.color,
-                            contentColor = accent.text
+                            contentColor = accent.text,
+                            disabledContainerColor = theme.dividerColor,
+                            disabledContentColor = theme.textMuted
                         ),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
                     ) {
                         Text(
                             text = if (isSkippedMode) "Queue selected ($selectedCount)" else "Done",
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }

@@ -3817,3 +3817,66 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
   - Triggered auto-scroll automatically when `rangeNeedsAutoLoad()` is true (even if `Auto-scroll` is unchecked) for both `Queue` and `Choose videos…`.
   - Called `clearDraftsOnPageRefresh()` on `onPageStarted` and `doUpdateVisitedHistory(isReload = true)`.
+
+---
+
+## December 30, 2026: Channel/Playlist Panel Already-Queued Picker Selection
+
+### 1. Context
+
+- User reported that in the Channel downloader panel (also used for playlists when the nested setting is enabled), already-queued videos still appeared selected inside `Choose videos…` even though `Skip already queued` would exclude them from download.
+- Requested behavior: already-queued videos start unselected and dimmed in `Choose videos…`; explicitly selecting one again downloads it even though it is already queued; the picker count and queue spec must reflect only videos that will actually be downloaded. The standard playlist download panel (`QualityPicker*`) was intentionally left unchanged.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`**:
+  - Added `isExcludedByDefault(item)` covering both duration-filter exclusions and already-queued videos when `skipAlreadyQueued` is enabled; `isPicked(item)` now routes both exclusion types through `forcedIds`.
+  - `selectedItems()` and `toDownloadItems()` now represent the actual download set; `skippedQueuedItems()`/`queuedInRangeCount()` drive the skipped picker and summary counts.
+  - `togglePickerItem()` and `bulkPickerAction()` update `forcedIds`/`unpickedIds` cleanly for queued and duration-excluded items.
+  - `buildQueueSpec()` no longer strips explicitly re-selected queued items and sets `allowDuplicates = true` whenever the final batch includes an already-queued video, so `QueueRepository` actually enqueues it instead of silently dropping it via active-URL dedupe.
+  - `updateQueuedMarkers()` skips redundant state writes when marker maps are unchanged.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - `Choose videos…` rows now dim unselected queued items, show `· already queued (status)` metadata, and derive selection counts from the actual download set.
+  - Summary line shows queued-in-range count; queue CTA fallback points users to `Choose videos…` to re-download queued items; skipped preview uses skipped-queued items.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - Mirrors `allTasks` (active, paused, completed) into `ChannelDownloaderViewModel.updateQueuedMarkers()` while the channel/playlist panel is open, keeping newly queued items unselected/dimmed if the sheet stays open.
+- **`app/src/test/java/com/youdrop/app/ui/modal/ChannelDownloaderStateTest.kt`** (new):
+  - Unit coverage for default queued exclusion, explicit re-selection, `Skip already queued` off, and queued + duration-filter interaction.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`.
+- No changes to `QualityPickerViewModel.kt` / `QualityPickerBottomSheet.kt` (standard playlist panel untouched); `image_resizer.html` left untouched.
+
+---
+
+## December 30, 2026: Compact Range Input & Choose Videos Redesign
+
+### 1. Context
+
+- User reported the range field rendered the long hint text inside the box for both the standard playlist picker and the channel panel/picker. Requested fix: a short syntax placeholder inside with the label floating on the border.
+- User requested the channel panel `Choose videos` picker be redesigned to match the `ChooseVideos.dc.html` artboard in the supplied zip (card design artboard explicitly ignored).
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/modal/RangeInputField.kt`** (new):
+  - Shared compact range field with a persistent floating label on the top border and a short placeholder (`1-50, 5-, 1, 3, 5-8`) inside the empty input; supports disabled/error/focus states and optional supporting text.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Replaced the standard playlist picker range `OutlinedTextField` with `RangeInputField` (`Video range`, sheet background, error supporting text). No other standard panel behavior changed.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - Replaced the channel panel range `OutlinedTextField` with `RangeInputField` (`Range`, card background, auto-load supporting text).
+  - Redesigned `ChannelVideoPickerDialog` to match the zip `Choose videos` artboard: 18sp title + accent `selected of total` pill + 44dp close, 40dp search box, 3-column 40dp Select all/Deselect all/Invert buttons, 40dp segmented order control, `#101014` rounded list container with 56dp rows (20dp checkbox, 80x45 radius-7 thumbnail, 13sp/16sp two-line title, 11sp/14sp `#index · duration` meta), and a 56dp footer with a full-width 44dp accent CTA. Existing queued/duration dimming, search, sort, skipped mode and selection callbacks preserved.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`.
+- `image_resizer.html` left untouched.
+
+### Follow-up: Range Input Reverted to Original Appearance
+
+- Reverted the compact range field styling back to the earlier Material3 `OutlinedTextField` look and original texts: `Range` with `e.g. 1-50, 5-, 1, 3, 5-8 (blank = all)` in the channel panel, and `Video range` with `e.g. 1, 1-5, 1, 3, 5-8 (blank = all)` in the standard playlist picker.
+- Kept the implementation shared: `RangeInputField.kt` now wraps the original `OutlinedTextField` configuration (floating label, placeholder, colors, supporting text) and both panels call it with their original strings.
+
+### Follow-up: Range Placeholder Update
+
+- Updated the range placeholder in both pickers (standard playlist picker and channel panel/picker) to `e.g. 1, 6, 1-5, blank for all`.
