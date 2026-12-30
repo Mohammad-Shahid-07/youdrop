@@ -79,22 +79,96 @@ object FastDirectDownloader {
             .build()
     }
 
+    enum class StreamHeaderMode {
+        MINIMAL,
+        V1_COOKIES
+    }
+
+    data class TailProbeResult(
+        val allowed: Boolean,
+        val headerMode: StreamHeaderMode,
+        val summary: String
+    )
+
     /**
-     * Builds the request for one CDN stream using the exact client that minted its URL.
-     *
-     * googlevideo binds signatures to the requesting client, so the User-Agent and
-     * `X-YouTube-Client-*` headers must match. WebView cookies are deliberately not attached:
-     * they belong to the browser session, not to VISIONOS/IOS/ANDROID player requests, and sending
-     * them to googlevideo was part of the old 403 behaviour.
+     * Builds the request for one CDN stream using either minimal UA-only headers or exact v1
+     * headers (User-Agent + Referer + Origin + WebView Cookie), whichever passed the tail probe.
      */
     private fun createStreamRequestBuilder(
         url: String,
-        source: DirectStreamSource? = null
+        source: DirectStreamSource? = null,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES
     ): Request.Builder {
         val builder = Request.Builder().url(url)
-        InnerTubeFastClient.streamHeaders(url, source?.clientKey, source?.visitorData)
-            .forEach { (name, value) -> builder.addHeader(name, value) }
+        val headers = when (headerMode) {
+            StreamHeaderMode.MINIMAL -> InnerTubeFastClient.minimalStreamHeaders(url, source?.clientKey)
+            StreamHeaderMode.V1_COOKIES -> InnerTubeFastClient.v1StreamHeaders(url)
+        }
+        headers.forEach { (name, value) -> builder.addHeader(name, value) }
         return builder
+    }
+
+    /**
+     * Fast (< 500ms) parallel 1 KB tail-byte probe comparing minimal UA-only headers vs exact v1
+     * headers (UA + Referer + Origin + Cookie). Catches YouTube's ~31% non-JS cutoff immediately
+     * before transferring any media bytes, and selects the header set that passes HTTP 206.
+     */
+    suspend fun probeTailAccess(
+        videoUrl: String?,
+        audioUrl: String?,
+        videoClientKey: String?,
+        audioClientKey: String?
+    ): TailProbeResult = coroutineScope {
+        val started = System.currentTimeMillis()
+        fun tailRange(url: String): String? {
+            val clen = Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: return null
+            if (clen <= 2048L) return null
+            return "bytes=${clen - 1024L}-${clen - 1L}"
+        }
+        suspend fun checkOne(url: String, clientKey: String?, mode: StreamHeaderMode): Int {
+            val range = tailRange(url) ?: return 206
+            val headers = when (mode) {
+                StreamHeaderMode.MINIMAL -> InnerTubeFastClient.minimalStreamHeaders(url, clientKey)
+                StreamHeaderMode.V1_COOKIES -> InnerTubeFastClient.v1StreamHeaders(url)
+            }
+            return runCatching {
+                val req = Request.Builder().url(url).apply {
+                    headers.forEach { (k, v) -> addHeader(k, v) }
+                    addHeader("Range", range)
+                }.build()
+                probeHttpClient.newCall(req).execute().use { it.code }
+            }.getOrDefault(-1)
+        }
+
+        val vMinJob = videoUrl?.let { async(Dispatchers.IO) { checkOne(it, videoClientKey, StreamHeaderMode.MINIMAL) } }
+        val vV1Job = videoUrl?.let { async(Dispatchers.IO) { checkOne(it, videoClientKey, StreamHeaderMode.V1_COOKIES) } }
+        val aMinJob = audioUrl?.let { async(Dispatchers.IO) { checkOne(it, audioClientKey, StreamHeaderMode.MINIMAL) } }
+        val aV1Job = audioUrl?.let { async(Dispatchers.IO) { checkOne(it, audioClientKey, StreamHeaderMode.V1_COOKIES) } }
+
+        val vMin = vMinJob?.await()
+        val vV1 = vV1Job?.await()
+        val aMin = aMinJob?.await()
+        val aV1 = aV1Job?.await()
+
+        val minOk = (vMin == null || vMin == 206) && (aMin == null || aMin == 206)
+        val v1Ok = (vV1 == null || vV1 == 206) && (aV1 == null || aV1 == 206)
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(0L)
+        fun fmt(code: Int?): String = when (code) {
+            null -> "-"
+            -1 -> "err"
+            else -> code.toString()
+        }
+        val (allowed, mode) = when {
+            minOk -> true to StreamHeaderMode.MINIMAL
+            v1Ok -> true to StreamHeaderMode.V1_COOKIES
+            else -> false to StreamHeaderMode.V1_COOKIES
+        }
+        val pickLabel = if (!allowed) "reject" else mode.name.lowercase()
+        TailProbeResult(
+            allowed = allowed,
+            headerMode = mode,
+            summary = "vMin=${fmt(vMin)} vV1=${fmt(vV1)} aMin=${fmt(aMin)} aV1=${fmt(aV1)} pick=$pickLabel elapsed=${elapsed}ms"
+        )
     }
 
     /**
@@ -114,6 +188,8 @@ object FastDirectDownloader {
         videoSource: DirectStreamSource? = null,
         audioSource: DirectStreamSource? = null,
         concurrency: Int = PARALLEL_CONNECTIONS,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
+        tailVerified: Boolean = false,
         onDiag: suspend (String) -> Unit = {},
         onProgress: suspend (
             percent: Int,
@@ -140,7 +216,7 @@ object FastDirectDownloader {
             if (videoUrl.isNullOrBlank() || audioUrl.isNullOrBlank()) {
                 val singleUrl = if (!videoUrl.isNullOrBlank()) videoUrl else (audioUrl ?: error("No direct URL provided"))
                 val singleSource = if (!videoUrl.isNullOrBlank()) videoSource else audioSource
-                val totalBytes = fetchContentLength(singleUrl, singleSource)
+                val totalBytes = fetchContentLength(singleUrl, singleSource, headerMode)
                 val downloadedAtomic = AtomicLong(0L)
                 val activeConns = AtomicInteger(0)
 
@@ -175,6 +251,8 @@ object FastDirectDownloader {
                     stateFile = stateFile,
                     totalBytes = totalBytes,
                     parallelCount = parallelCount,
+                    headerMode = headerMode,
+                    tailVerified = tailVerified,
                     activeConns = activeConns,
                     onSegmentProgress = { segIndex, fraction ->
                         if (segIndex in segmentFractions.indices) {
@@ -207,7 +285,23 @@ object FastDirectDownloader {
                 if (outputFile.exists() && !outputFile.delete()) {
                     error("Could not replace existing output file ${outputFile.name}")
                 }
-                if (!partialFile.renameTo(outputFile)) {
+                val isOpusTarget = outputFile.extension.equals("opus", ignoreCase = true)
+                val sourceLooksWebm = (singleSource?.container?.equals("webm", ignoreCase = true) == true) ||
+                    containerFromUrl(singleUrl) == "webm"
+                if (isOpusTarget && sourceLooksWebm) {
+                    val remuxed = File(parentDir, "${outputFile.nameWithoutExtension}.remux.opus")
+                    runCatching { remuxed.delete() }
+                    onDiag("remuxing WebM/Opus -> Ogg .opus via FFmpeg -vn -c:a copy")
+                    val remuxOk = remuxWebmOpusToOgg(partialFile, remuxed)
+                    if (!remuxOk) {
+                        error("FFmpeg could not remux WebM/Opus stream to .opus")
+                    }
+                    if (!remuxed.renameTo(outputFile)) {
+                        remuxed.copyTo(outputFile, overwrite = true)
+                        remuxed.delete()
+                    }
+                    runCatching { partialFile.delete() }
+                } else if (!partialFile.renameTo(outputFile)) {
                     partialFile.copyTo(outputFile, overwrite = true)
                     partialFile.delete()
                 }
@@ -229,8 +323,8 @@ object FastDirectDownloader {
             val partialFile = File(parentDir, outputFile.name + ".part")
 
             val (videoSize, audioSize) = coroutineScope {
-                val vJob = async { fetchContentLength(videoUrl, videoSource) }
-                val aJob = async { fetchContentLength(audioUrl, audioSource) }
+                val vJob = async { fetchContentLength(videoUrl, videoSource, headerMode) }
+                val aJob = async { fetchContentLength(audioUrl, audioSource, headerMode) }
                 vJob.await() to aJob.await()
             }
             val combinedTotal = (videoSize.takeIf { it > 0 } ?: 0L) + (audioSize.takeIf { it > 0 } ?: 0L)
@@ -267,6 +361,8 @@ object FastDirectDownloader {
                     stateFile = videoStateFile,
                     totalBytes = videoSize,
                     parallelCount = if (parallelCount == 1) 1 else videoSockets,
+                    headerMode = headerMode,
+                    tailVerified = tailVerified,
                     activeConns = activeConns,
                     onSegmentProgress = { idx, frac ->
                         if (idx in segmentFractions.indices) segmentFractions[idx] = frac
@@ -293,6 +389,8 @@ object FastDirectDownloader {
                     stateFile = audioStateFile,
                     totalBytes = audioSize,
                     parallelCount = if (parallelCount == 1) 1 else audioSockets,
+                    headerMode = headerMode,
+                    tailVerified = tailVerified,
                     activeConns = activeConns,
                     onSegmentProgress = { idx, frac ->
                         val slot = if (parallelCount == 1) 0 else videoSockets + idx
@@ -380,6 +478,8 @@ object FastDirectDownloader {
         stateFile: File,
         totalBytes: Long,
         parallelCount: Int = PARALLEL_CONNECTIONS,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
+        tailVerified: Boolean = false,
         activeConns: AtomicInteger,
         onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
         onResumedBytes: (Long) -> Unit = {},
@@ -417,6 +517,7 @@ object FastDirectDownloader {
                     source = source,
                     targetFile = targetFile,
                     knownTotalBytes = 0L,
+                    headerMode = headerMode,
                     onResumedBytes = onResumedBytes,
                     onSegmentProgress = onSegmentProgress,
                     onDiag = onDiag,
@@ -428,7 +529,9 @@ object FastDirectDownloader {
             }
             return@coroutineScope
         }
-        if (isNonWebPoYouTube && !hasSavedSegmentState) {
+        // Only downgrade to sequential 512 KB chunks when the tail probe was NOT verified at HTTP 206.
+        // When the tail probe passes (matching v1), use fast parallel bounded Range sockets (6+2).
+        if (!tailVerified && isNonWebPoYouTube && !hasSavedSegmentState) {
             activeConns.incrementAndGet()
             try {
                 downloadFixedChunksResumable(
@@ -438,6 +541,7 @@ object FastDirectDownloader {
                     targetFile = targetFile,
                     knownTotalBytes = effectiveTotal,
                     chunkSizeBytes = YOUTUBE_SAFE_CHUNK_BYTES,
+                    headerMode = headerMode,
                     onResumedBytes = onResumedBytes,
                     onSegmentProgress = onSegmentProgress,
                     onDiag = onDiag,
@@ -515,7 +619,10 @@ object FastDirectDownloader {
                                 targetFile = targetFile,
                                 startByte = from,
                                 endByte = segment.end,
-                                expectedBytes = segment.end - from + 1L
+                                expectedBytes = segment.end - from + 1L,
+                                headerMode = headerMode,
+                                segmentIndex = index,
+                                onDiag = onDiag
                             ) { bytesRead ->
                                 resume.recordBytes(index, bytesRead)
                                 onSegmentProgress(index, resume.fraction(index))
@@ -548,6 +655,7 @@ object FastDirectDownloader {
         targetFile: File,
         knownTotalBytes: Long,
         chunkSizeBytes: Long,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
         onResumedBytes: (Long) -> Unit = {},
         onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
         onDiag: suspend (String) -> Unit,
@@ -597,7 +705,7 @@ object FastDirectDownloader {
                 }
                 val chunkStart = offset
                 val chunkEnd = minOf(chunkStart + chunkSizeBytes - 1L, knownTotalBytes - 1L)
-                val req = createStreamRequestBuilder(url, source)
+                val req = createStreamRequestBuilder(url, source, headerMode)
                     .addHeader("Range", "bytes=$chunkStart-$chunkEnd")
                     .build()
                 try {
@@ -670,6 +778,7 @@ object FastDirectDownloader {
         source: DirectStreamSource?,
         targetFile: File,
         knownTotalBytes: Long = 0L,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
         onResumedBytes: (Long) -> Unit = {},
         onSegmentProgress: (Int, Float) -> Unit = { _, _ -> },
         onDiag: suspend (String) -> Unit,
@@ -713,7 +822,7 @@ object FastDirectDownloader {
                 onSegmentProgress(0, 1f)
                 return
             }
-            val reqBuilder = createStreamRequestBuilder(url, source)
+            val reqBuilder = createStreamRequestBuilder(url, source, headerMode)
             if (startByte > 0L) reqBuilder.addHeader("Range", "bytes=$startByte-")
             try {
                 streamHttpClient.newCall(reqBuilder.build()).execute().use { response ->
@@ -808,6 +917,9 @@ object FastDirectDownloader {
         startByte: Long,
         endByte: Long,
         expectedBytes: Long = -1L,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
+        segmentIndex: Int = -1,
+        onDiag: suspend (String) -> Unit = {},
         onBytesRead: (Long) -> Unit
     ) {
         val isRangeRequest = endByte >= startByte
@@ -827,6 +939,9 @@ object FastDirectDownloader {
                     startByte = startByte + written,
                     endByte = endByte,
                     isRangeRequest = isRangeRequest,
+                    headerMode = headerMode,
+                    segmentIndex = segmentIndex,
+                    onDiag = onDiag,
                     onBytesRead = onBytesRead
                 )
                 break
@@ -865,16 +980,20 @@ object FastDirectDownloader {
         startByte: Long,
         endByte: Long,
         isRangeRequest: Boolean,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES,
+        segmentIndex: Int = -1,
+        onDiag: suspend (String) -> Unit = {},
         onBytesRead: (Long) -> Unit
     ): Long {
-        val reqBuilder = createStreamRequestBuilder(url, source)
+        val reqBuilder = createStreamRequestBuilder(url, source, headerMode)
         if (isRangeRequest) {
             reqBuilder.addHeader("Range", "bytes=$startByte-$endByte")
         }
 
         streamHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+            onDiag("seg#$segmentIndex bytes=$startByte-$endByte -> HTTP ${response.code} proto=${response.protocol} hdr=${headerMode.name.lowercase()}")
             if (response.code == 403 || response.code == 410) {
-                throw StreamUrlDeadException("Stream URL rejected (HTTP ${response.code})")
+                throw StreamUrlDeadException("Stream URL rejected (HTTP ${response.code}) at seg#$segmentIndex $startByte-$endByte")
             }
             if (!response.isSuccessful) {
                 Timber.e("FastDirectDownloader: HTTP %d for url: %s", response.code, url)
@@ -999,13 +1118,17 @@ object FastDirectDownloader {
         "$flags ${results.joinToString(" ")}"
     }
 
-    private fun fetchContentLength(url: String, source: DirectStreamSource? = null): Long {
+    private fun fetchContentLength(
+        url: String,
+        source: DirectStreamSource? = null,
+        headerMode: StreamHeaderMode = StreamHeaderMode.V1_COOKIES
+    ): Long {
         // 1. Check if 'clen=' parameter is already in the googlevideo.com URL (0ms network cost)
         Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
             if (it > 0L) return it
         }
         // 2. Otherwise request 1 byte with Range: bytes=0-0
-        val req = createStreamRequestBuilder(url, source)
+        val req = createStreamRequestBuilder(url, source, headerMode)
             .addHeader("Range", "bytes=0-0")
             .build()
         return runCatching {
@@ -1172,6 +1295,65 @@ object FastDirectDownloader {
             success
         }.getOrElse { e ->
             Timber.w(e, "FastDirectDownloader: FFmpeg mux failed")
+            false
+        }.also { ok ->
+            if (!ok) {
+                runCatching { outputFile.delete() }
+            }
+        }
+    }
+
+    /** Lossless stream-copy remux from YouTube's WebM/Opus container into a valid Ogg `.opus` file. */
+    private fun remuxWebmOpusToOgg(inputFile: File, outputFile: File): Boolean {
+        return runCatching {
+            val nativeDir = com.youdrop.app.App.instance.applicationInfo.nativeLibraryDir
+            val ffmpegBin = File(nativeDir, "libffmpeg.so")
+            if (!ffmpegBin.exists() || !ffmpegBin.canExecute()) {
+                Timber.w("FastDirectDownloader: libffmpeg.so missing for opus remux at %s", ffmpegBin.absolutePath)
+                return@runCatching false
+            }
+            val command = listOf(
+                ffmpegBin.absolutePath,
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", inputFile.absolutePath,
+                "-vn",
+                "-c:a", "copy",
+                "-f", "opus",
+                outputFile.absolutePath
+            )
+            val process = ProcessBuilder(command).apply {
+                val existing = environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }
+                val ldPaths = SubtitleEmbedder.resolveFFmpegLibDirs(com.youdrop.app.App.instance, ffmpegBin)
+                environment()["LD_LIBRARY_PATH"] = (ldPaths + listOfNotNull(existing))
+                    .distinct()
+                    .joinToString(File.pathSeparator)
+                redirectErrorStream(true)
+            }.start()
+            val drainThread = kotlin.concurrent.thread(isDaemon = true, name = "fast-opus-remux-drain") {
+                try {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line -> Timber.v("FFmpeg opus remux: %s", line) }
+                    }
+                } catch (_: Exception) {}
+            }
+            val finished = process.waitFor(5, TimeUnit.MINUTES)
+            if (!finished) {
+                process.destroyForcibly()
+                runCatching { process.waitFor(200, TimeUnit.MILLISECONDS) }
+                drainThread.interrupt()
+                return@runCatching false
+            }
+            drainThread.join(500)
+            val exitCode = process.exitValue()
+            val success = exitCode == 0 && outputFile.exists() && outputFile.length() > 0L
+            if (!success) {
+                Timber.w("FastDirectDownloader: FFmpeg opus remux failed (exit=%d)", exitCode)
+            }
+            success
+        }.getOrElse { e ->
+            Timber.w(e, "FastDirectDownloader: FFmpeg opus remux failed")
             false
         }.also { ok ->
             if (!ok) {

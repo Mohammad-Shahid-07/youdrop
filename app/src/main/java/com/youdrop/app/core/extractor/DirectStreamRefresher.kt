@@ -53,6 +53,111 @@ object DirectStreamRefresher {
         skipClients: Set<String> = emptySet()
     ): RefreshedStreams {
         val outcome = InnerTubeFastClient.fetchPlayerResponseDetailed(videoId, skipClients)
+        return buildFromOutcome(
+            videoId = videoId,
+            outcome = outcome,
+            preferredVideoFormatId = preferredVideoFormatId,
+            preferredAudioFormatId = preferredAudioFormatId,
+            targetHeight = targetHeight,
+            audioOnly = audioOnly,
+            preferredVideoCodec = preferredVideoCodec,
+            preferredAudioContainer = preferredAudioContainer,
+            preferredAudioBitrateKbps = preferredAudioBitrateKbps,
+            preferredOutputContainer = preferredOutputContainer,
+            preferredAudioTrackId = preferredAudioTrackId
+        )
+    }
+
+    /**
+     * Resolves an uncapped anonymous `VISIONOS` stream pair when the WebView's persisted
+     * `VISITOR_DATA` lands in YouTube's range-gated `403` bucket. Tries the cached known-good
+     * `visitorData` first (evicting it if rejected), then up to [maxFreshAttempts] fresh
+     * anonymous `m.youtube.com` `VISITOR_DATA` tokens. Never mutates [WebViewSessionManager].
+     */
+    suspend fun resolveUncappedVisionOs(
+        videoId: String,
+        preferredVideoFormatId: String?,
+        preferredAudioFormatId: String?,
+        targetHeight: Int?,
+        audioOnly: Boolean,
+        isDirectMuxed: Boolean,
+        preferredVideoCodec: String?,
+        preferredAudioContainer: String?,
+        preferredAudioBitrateKbps: Int?,
+        preferredOutputContainer: String? = null,
+        preferredAudioTrackId: String? = null,
+        failedVisitorData: String? = null,
+        maxFreshAttempts: Int = 5,
+        onDiag: suspend (String) -> Unit = {},
+        tailCheck: suspend (video: DirectStreamSource?, audio: DirectStreamSource?) -> com.youdrop.app.core.engine.FastDirectDownloader.TailProbeResult
+    ): Pair<RefreshedStreams, com.youdrop.app.core.engine.FastDirectDownloader.TailProbeResult>? {
+        suspend fun tryCandidate(label: String, vd: String, saveOnSuccess: Boolean): Pair<RefreshedStreams, com.youdrop.app.core.engine.FastDirectDownloader.TailProbeResult>? {
+            val outcome = InnerTubeFastClient.fetchVisionOsWithVisitorData(videoId, vd)
+            val refreshed = buildFromOutcome(
+                videoId = videoId,
+                outcome = outcome,
+                preferredVideoFormatId = preferredVideoFormatId,
+                preferredAudioFormatId = preferredAudioFormatId,
+                targetHeight = targetHeight,
+                audioOnly = audioOnly,
+                preferredVideoCodec = preferredVideoCodec,
+                preferredAudioContainer = preferredAudioContainer,
+                preferredAudioBitrateKbps = preferredAudioBitrateKbps,
+                preferredOutputContainer = preferredOutputContainer,
+                preferredAudioTrackId = preferredAudioTrackId
+            )
+            val checkVideo = if (audioOnly) null else refreshed.video
+            val checkAudio = if (!audioOnly && isDirectMuxed) null else refreshed.audio
+            val hasNeeded = when {
+                audioOnly -> checkAudio != null
+                isDirectMuxed -> checkVideo != null
+                else -> checkVideo != null && checkAudio != null
+            }
+            if (!hasNeeded) {
+                onDiag("$label vdLen:${vd.length} -> missing matching format (${refreshed.note})")
+                return null
+            }
+            val probe = tailCheck(checkVideo, checkAudio)
+            if (probe.allowed) {
+                if (saveOnSuccess) InnerTubeFastClient.setCachedGoodVisionOsVisitorData(vd)
+                onDiag("$label vdLen:${vd.length} ${probe.summary} -> OK${if (saveOnSuccess) " (cached)" else ""}")
+                return refreshed to probe
+            }
+            onDiag("$label vdLen:${vd.length} ${probe.summary} -> rejected")
+            return null
+        }
+
+        val cached = InnerTubeFastClient.getCachedGoodVisionOsVisitorData()
+        if (!cached.isNullOrBlank() && cached != failedVisitorData) {
+            tryCandidate("source=cache", cached, saveOnSuccess = false)?.let { return it }
+            InnerTubeFastClient.clearCachedGoodVisionOsVisitorData()
+            onDiag("source=cache evicted after 403")
+        }
+
+        for (attempt in 1..maxFreshAttempts) {
+            val freshVd = InnerTubeFastClient.fetchFreshAnonymousVisitorData(videoId)
+            if (freshVd.isNullOrBlank()) {
+                onDiag("attempt=$attempt/$maxFreshAttempts -> no anonymous visitorData")
+                continue
+            }
+            tryCandidate("attempt=$attempt/$maxFreshAttempts", freshVd, saveOnSuccess = true)?.let { return it }
+        }
+        return null
+    }
+
+    private fun buildFromOutcome(
+        videoId: String,
+        outcome: InnerTubeFastClient.PlayerFetchOutcome,
+        preferredVideoFormatId: String?,
+        preferredAudioFormatId: String?,
+        targetHeight: Int?,
+        audioOnly: Boolean,
+        preferredVideoCodec: String?,
+        preferredAudioContainer: String?,
+        preferredAudioBitrateKbps: Int?,
+        preferredOutputContainer: String? = null,
+        preferredAudioTrackId: String? = null
+    ): RefreshedStreams {
         val root = outcome.json
         val attempts = outcome.attempts
         if (root == null) {

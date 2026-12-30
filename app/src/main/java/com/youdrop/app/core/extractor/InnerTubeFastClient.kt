@@ -106,7 +106,7 @@ object InnerTubeFastClient {
         referer = "https://m.youtube.com/"
     )
 
-    // Matches yt-dlp's `_base.py` visionos config: JS-less, no cookies, no WebPO token.
+    // Exact v1/main VISIONOS profile (verified working on 100% full downloads in 1.txt-3.txt).
     private val visionOsProfile = ClientProfile(
         key = "VISIONOS",
         clientName = "VISIONOS",
@@ -117,7 +117,7 @@ object InnerTubeFastClient {
         deviceModel = "RealityDevice17,1",
         osName = "visionOS",
         osVersion = "26.5.23O471",
-        supportsWebCookies = false
+        supportsWebCookies = true
     )
 
     private val iosProfile = ClientProfile(
@@ -129,7 +129,8 @@ object InnerTubeFastClient {
         deviceMake = "Apple",
         deviceModel = "iPhone16,2",
         osName = "iPhone",
-        osVersion = "18.3.2.22D82"
+        osVersion = "18.3.2.22D82",
+        supportsWebCookies = false
     )
 
     private val androidProfile = ClientProfile(
@@ -140,7 +141,8 @@ object InnerTubeFastClient {
         clientNumberHeader = "3",
         androidSdkVersion = 35,
         osName = "Android",
-        osVersion = "15"
+        osVersion = "15",
+        supportsWebCookies = false
     )
 
     private val androidVrProfile = ClientProfile(
@@ -153,11 +155,12 @@ object InnerTubeFastClient {
         deviceModel = "Quest 3",
         osName = "Android",
         osVersion = "14",
-        androidSdkVersion = 34
+        androidSdkVersion = 34,
+        supportsWebCookies = false
     )
 
-    /** VISIONOS first (1DM contract), then MWEB (true WebPO client), then mobile fallbacks. */
-    private val clientStrategies = listOf(visionOsProfile, mwebProfile, iosProfile, androidProfile, androidVrProfile)
+    /** Exact v1/main client order: IOS -> ANDROID -> VISIONOS -> ANDROID_VR. */
+    private val clientStrategies = listOf(iosProfile, androidProfile, visionOsProfile, androidVrProfile)
 
     private fun captureTokensFromInnerTubeJson(json: JSONObject, clientKey: String) {
         com.youdrop.app.core.webview.WebViewSessionManager.captureTokensFromPlayerJson(
@@ -186,27 +189,193 @@ object InnerTubeFastClient {
         return profileForKey(clientParam)
     }
 
-    fun streamHeaders(url: String?, clientKey: String?, visitorData: String? = null): Map<String, String> {
-        val profile = profileForStreamUrl(url, clientKey)
-        // Non-WebPO clients (VISIONOS / IOS / ANDROID / ANDROID_VR) match yt-dlp by sending only
-        // the client User-Agent to googlevideo; extra browser headers can trigger HTTP 403.
-        if (!profile.supportsWebCookies) {
-            return linkedMapOf("User-Agent" to profile.userAgent)
-        }
+    /** Minimal User-Agent-only headers (used by tail-probe comparison against v1 headers). */
+    fun minimalStreamHeaders(url: String?, clientKey: String?): Map<String, String> =
+        linkedMapOf("User-Agent" to profileForStreamUrl(url, clientKey).userAgent)
+
+    /** Exact v1/main googlevideo header set: User-Agent, Referer, Origin, and WebView Cookie. */
+    fun v1StreamHeaders(url: String?): Map<String, String> {
+        val raw = url.orEmpty()
+        val isMweb = raw.contains("c=MWEB") || raw.contains("c=WEB")
+        val ua = if (isMweb) NetworkConstants.activeUserAgent else VISIONOS_USER_AGENT
+        val referer = if (isMweb) "https://m.youtube.com/" else "https://www.youtube.com/"
+        val origin = if (isMweb) "https://m.youtube.com" else "https://www.youtube.com"
         val headers = linkedMapOf(
-            "User-Agent" to profile.userAgent,
-            "X-YouTube-Client-Name" to profile.clientNumberHeader,
-            "X-YouTube-Client-Version" to profile.clientVersion
+            "User-Agent" to ua,
+            "Referer" to referer,
+            "Origin" to origin
         )
-        val visitor = visitorData?.takeIf { it.isNotBlank() } ?: WebViewSessionManager.currentVisitorData
-        if (!visitor.isNullOrBlank()) headers["X-Goog-Visitor-Id"] = visitor
-        profile.origin?.let { headers["Origin"] = it }
-        profile.referer?.let { headers["Referer"] = it }
+        val cookies = try {
+            CookieManager.getInstance().getCookie("https://m.youtube.com")
+                ?: CookieManager.getInstance().getCookie("https://www.youtube.com")
+        } catch (_: Exception) {
+            null
+        }
+        if (!cookies.isNullOrBlank()) {
+            headers["Cookie"] = cookies
+        }
         return headers
+    }
+
+    fun streamHeaders(url: String?, clientKey: String?, visitorData: String? = null): Map<String, String> {
+        return v1StreamHeaders(url)
     }
 
     suspend fun fetchPlayerResponse(videoId: String): JSONObject? =
         fetchPlayerResponseDetailed(videoId).json
+
+    private const val VISIONOS_CACHE_PREFS = "youdrop_visionos_cache"
+    private const val KEY_GOOD_VISIONOS_VD = "good_visitor_data"
+    private val visitorDataRegex = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
+
+    @Volatile
+    private var cachedGoodVisionOsVisitorData: String? = null
+
+    @Volatile
+    private var visionOsCacheLoaded: Boolean = false
+
+    fun getCachedGoodVisionOsVisitorData(): String? {
+        if (!visionOsCacheLoaded) {
+            visionOsCacheLoaded = true
+            cachedGoodVisionOsVisitorData = runCatching {
+                App.instance
+                    .getSharedPreferences(VISIONOS_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+                    .getString(KEY_GOOD_VISIONOS_VD, null)
+                    ?.takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+        return cachedGoodVisionOsVisitorData
+    }
+
+    fun setCachedGoodVisionOsVisitorData(visitorData: String) {
+        if (visitorData.isBlank()) return
+        visionOsCacheLoaded = true
+        cachedGoodVisionOsVisitorData = visitorData
+        runCatching {
+            App.instance
+                .getSharedPreferences(VISIONOS_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_GOOD_VISIONOS_VD, visitorData)
+                .apply()
+        }
+    }
+
+    fun clearCachedGoodVisionOsVisitorData() {
+        visionOsCacheLoaded = true
+        cachedGoodVisionOsVisitorData = null
+        runCatching {
+            App.instance
+                .getSharedPreferences(VISIONOS_CACHE_PREFS, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_GOOD_VISIONOS_VD)
+                .apply()
+        }
+    }
+
+    /**
+     * Fetches a fresh anonymous `VISITOR_DATA` value from `m.youtube.com` without cookies.
+     * Kept strictly separate from [WebViewSessionManager] so the user's browser session and
+     * `yt-dlp` arguments are never modified.
+     */
+    suspend fun fetchFreshAnonymousVisitorData(videoId: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("https://m.youtube.com/watch?v=$videoId")
+                .header("User-Agent", NetworkConstants.activeUserAgent)
+                .get()
+                .build()
+            fastHttpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use null
+                val html = res.body?.string().orEmpty()
+                visitorDataRegex.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Calls InnerTube `VISIONOS` with an explicit anonymous [visitorData] (no cookies, no PO token)
+     * so `VISIONOS` can obtain uncapped direct streams independently of the WebView's bucket.
+     */
+    suspend fun fetchVisionOsWithVisitorData(
+        videoId: String,
+        visitorData: String
+    ): PlayerFetchOutcome = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        val config = visionOsProfile
+        try {
+            val payload = buildRequestPayload(videoId, config, poToken = null, visitorData = visitorData)
+            val req = Request.Builder()
+                .url(INNERTUBE_PLAYER_URL)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("User-Agent", config.userAgent)
+                .header("Content-Type", "application/json")
+                .header("X-YouTube-Client-Name", config.clientNumberHeader)
+                .header("X-YouTube-Client-Version", config.clientVersion)
+                .header("X-Goog-Visitor-Id", visitorData)
+                .build()
+            fastHttpClient.newCall(req).execute().use { response ->
+                val elapsed = System.currentTimeMillis() - started
+                if (!response.isSuccessful) {
+                    return@withContext PlayerFetchOutcome(
+                        json = null,
+                        clientKey = config.key,
+                        attempts = listOf(
+                            ClientAttempt(config.key, response.code, null, "http-error", elapsed, hasPoToken = false).toLogLine()
+                        ),
+                        elapsedMs = elapsed
+                    )
+                }
+                val bodyStr = response.body?.string().orEmpty()
+                if (bodyStr.isBlank()) {
+                    return@withContext PlayerFetchOutcome(
+                        json = null,
+                        clientKey = config.key,
+                        attempts = listOf(
+                            ClientAttempt(config.key, response.code, null, "empty-body", elapsed, hasPoToken = false).toLogLine()
+                        ),
+                        elapsedMs = elapsed
+                    )
+                }
+                val json = JSONObject(bodyStr)
+                val status = json.optJSONObject("playabilityStatus")?.optString("status")
+                val formatInfo = analyzeDirectFormats(json)
+                if (status != "OK" || !formatInfo.first || !formatInfo.second) {
+                    val reason = when {
+                        status != "OK" -> "playability-${status ?: "unknown"}"
+                        !formatInfo.first && !formatInfo.second -> "no-direct-formats"
+                        !formatInfo.first -> "no-direct-video"
+                        else -> "no-direct-audio"
+                    }
+                    return@withContext PlayerFetchOutcome(
+                        json = null,
+                        clientKey = config.key,
+                        attempts = listOf(
+                            ClientAttempt(config.key, response.code, status, reason, elapsed, formatInfo.first, formatInfo.second, hasPoToken = false).toLogLine()
+                        ),
+                        elapsedMs = elapsed
+                    )
+                }
+                PlayerFetchOutcome(
+                    json = json,
+                    clientKey = config.key,
+                    attempts = listOf(
+                        ClientAttempt(config.key, response.code, status, "success", elapsed, true, true, hasPoToken = false, success = true).toLogLine()
+                    ),
+                    elapsedMs = elapsed
+                )
+            }
+        } catch (e: Exception) {
+            val elapsed = System.currentTimeMillis() - started
+            PlayerFetchOutcome(
+                json = null,
+                clientKey = config.key,
+                attempts = listOf(
+                    ClientAttempt(config.key, null, null, "exception:${e.javaClass.simpleName}", elapsed, hasPoToken = false).toLogLine()
+                ),
+                elapsedMs = elapsed
+            )
+        }
+    }
 
     /**
      * Fetches a player response and returns a per-client diagnostic trail even when every client
@@ -231,26 +400,24 @@ object InnerTubeFastClient {
         for (config in clientStrategies) {
             if (config.key in normalizedSkip) continue
             val attemptStart = System.currentTimeMillis()
-            val sendPoForClient = config.key == "MWEB" || config.key == "WEB"
-            val effectivePo = if (sendPoForClient) poToken else null
+            // Exact v1/main rule: only clients with supportsWebCookies (VISIONOS) attach Cookie & poToken.
+            val effectivePo = if (config.supportsWebCookies) poToken else null
             val clientHasPo = !effectivePo.isNullOrBlank()
             try {
                 val payload = buildRequestPayload(videoId, config, effectivePo, visitorData)
                 val requestBuilder = Request.Builder()
                     .url(INNERTUBE_PLAYER_URL)
                     .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .header("Content-Type", "application/json")
                     .header("User-Agent", config.userAgent)
+                    .header("Content-Type", "application/json")
                     .header("X-YouTube-Client-Name", config.clientNumberHeader)
                     .header("X-YouTube-Client-Version", config.clientVersion)
 
-                if (config.supportsWebCookies && !visitorData.isNullOrBlank()) {
+                if (!visitorData.isNullOrBlank()) {
                     requestBuilder.header("X-Goog-Visitor-Id", visitorData)
                 }
-                config.origin?.let { requestBuilder.header("Origin", it) }
-                config.referer?.let { requestBuilder.header("Referer", it) }
 
-                // Only WebPO session-aware clients (MWEB / WEB) carry WebView cookies.
+                // CRITICAL: NEVER attach MWEB browser cookies to ANDROID or IOS mobile clients.
                 if (config.supportsWebCookies && !webCookies.isNullOrBlank()) {
                     requestBuilder.header("Cookie", webCookies)
                 }
@@ -599,9 +766,8 @@ object InnerTubeFastClient {
             put("racyCheckOk", true)
         }
 
-        // Every native/Fast strategy sends the captured PO Token. The user confirmed that
-        // omitting it is what turns otherwise valid googlevideo URLs into HTTP 403 responses.
-        if (!poToken.isNullOrBlank()) {
+        // Exact v1/main rule: attach poToken only when config.supportsWebCookies is true.
+        if (config.supportsWebCookies && !poToken.isNullOrBlank()) {
             root.put("serviceIntegrityDimensions", JSONObject().put("poToken", poToken))
         }
 

@@ -694,7 +694,7 @@ object YouTubeJsScripts {
             };
             if (visitor) client.visitorData = visitor;
 
-            var bodyPayload = {
+            var body = JSON.stringify({
                 videoId: wantedVid,
                 context: { client: client },
                 playbackContext: {
@@ -702,11 +702,7 @@ object YouTubeJsScripts {
                         html5Preference: 'HTML5_PREF_WANTS'
                     }
                 }
-            };
-            if (lastCapturedPoToken) {
-                bodyPayload.serviceIntegrityDimensions = { poToken: lastCapturedPoToken };
-            }
-            var body = JSON.stringify(bodyPayload);
+            });
 
             var resp = await window.fetch('/youtubei/v1/player?prettyPrint=false', {
                 method: 'POST',

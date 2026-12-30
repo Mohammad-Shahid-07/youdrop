@@ -425,11 +425,11 @@ object DownloadEngineExecutor {
                 cleanUrl.contains("youtu.be") ||
                 cleanUrl.contains("youtube-nocookie.com")
 
-            // Audio-only native downloads are only valid for raw stream copies into .m4a (MP4/AAC)
-            // and .webm (WebM/Opus). MP3/AAC/Opus/FLAC need yt-dlp remuxing/transcoding. Never let a
-            // native engine substitute a raw stream for those extensions.
+            // Audio-only native downloads support .m4a (MP4/AAC), .webm (WebM/Opus), and .opus
+            // (WebM/Opus remuxed losslessly to Ogg .opus via FFmpeg -vn -c:a copy -f opus).
+            // MP3/AAC/FLAC still require yt-dlp transcoding.
             val outputExtLower = task.outputExt.lowercase()
-            val nativeAudioCompatible = !task.isAudioOnly || outputExtLower in setOf("m4a", "webm")
+            val nativeAudioCompatible = !task.isAudioOnly || outputExtLower in setOf("m4a", "webm", "opus")
 
             // =================================================================
             // STAGE 0: Native direct engines (VISIONOS/InnerTube URLs + FastDirect FFmpeg mux)
@@ -446,12 +446,14 @@ object DownloadEngineExecutor {
             // always fetched and embedded AFTER media finishes downloading and merging (matching
             // the userscript's fast timedtext path), so subtitles can never delay media startup,
             // trigger HTTP 429 before media, or cause a media download to fail.
+            // Match v1/main: VISIONOS direct streams do not require a pre-captured PO Token (1.txt-3.txt
+            // succeeded with poToken=no). Eligibility is checked by a <500ms tail-byte probe below so
+            // videos that reject the tail skip straight to yt-dlp without wasting transfer time.
             val wantsChapters = task.embedChapters
             val requiresYtDlpExtras = wantsChapters
-            var nativeAllowed = (!isYouTube || hasPoToken) && !requiresYtDlpExtras
+            var nativeAllowed = !requiresYtDlpExtras
             var nativeSkipReason = when {
                 requiresYtDlpExtras -> "chapter embedding requires yt-dlp"
-                isYouTube && !hasPoToken -> "no PO token"
                 else -> "native unavailable"
             }
             val requestedVideoCodec = task.videoCodecPreference
@@ -483,21 +485,6 @@ object DownloadEngineExecutor {
                     codec = task.directAudioCodec,
                     isYouTube = isYouTube
                 )
-            }
-
-            // Non-WebPO YouTube clients (VISIONOS/IOS/ANDROID/ANDROID_VR) stop with HTTP 403 past
-            // ~30.9% of both video and audio without tv_samsung's JS-solved challenge (debug (8).txt),
-            // and MWEB returns ciphered formats only. Go straight to yt-dlp for those so we never
-            // burn ~11s before starting yt-dlp; keep native engines for non-YouTube / WebPO URLs.
-            val candidateUrl = directVideoSource?.url ?: directAudioSource?.url
-            val candidateClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
-            val candidateIsWebPo = candidateUrl != null &&
-                com.youdrop.app.core.extractor.InnerTubeFastClient
-                    .profileForStreamUrl(candidateUrl, candidateClient)
-                    .supportsWebCookies
-            if (isYouTube && nativeAllowed && !candidateIsWebPo) {
-                nativeAllowed = false
-                nativeSkipReason = "client=${candidateClient ?: "none"} hits 403 past ~31%; skipping to yt-dlp"
             }
 
             // Read the resume marker: a yt-dlp resume never uses native stream URLs.
@@ -562,7 +549,7 @@ object DownloadEngineExecutor {
                     val source = directAudioSource!!
                     val ok = when (outputExtLower) {
                         "m4a" -> source.container == "mp4"
-                        "webm" -> source.container == "webm"
+                        "webm", "opus" -> source.container == "webm"
                         else -> false
                     }
                     return if (ok) null else "audio source container=${source.container} is not valid for .$outputExtLower"
@@ -679,6 +666,7 @@ object DownloadEngineExecutor {
 
             // Fast parallel segmented engine.
             var firstByteLogged = false
+            var tailRejected = false
             val attemptFastDirect: suspend () -> File? = {
                 val precheck = if (!nativeAllowed) nativeSkipReason else exactMatchReason()
                 if (precheck != null) {
@@ -697,6 +685,80 @@ object DownloadEngineExecutor {
                             onDiag = { line -> diag("fast", line) }
                         )
                     }
+                    var selectedHeaderMode = FastDirectDownloader.StreamHeaderMode.V1_COOKIES
+                    var tailVerified = !isYouTube
+                    if (isYouTube) {
+                        val vUrl = if (task.isAudioOnly) null else directVideoSource?.url
+                        val aUrl = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource?.url
+                        val probe = FastDirectDownloader.probeTailAccess(
+                            videoUrl = vUrl,
+                            audioUrl = aUrl,
+                            videoClientKey = directVideoSource?.clientKey,
+                            audioClientKey = directAudioSource?.clientKey
+                        )
+                        diag(
+                            "fast",
+                            "tail-probe client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"} ${probe.summary}"
+                        )
+                        if (probe.allowed) {
+                            selectedHeaderMode = probe.headerMode
+                            tailVerified = true
+                        } else if (!videoId.isNullOrBlank()) {
+                            // WebView's VISITOR_DATA is in YouTube's range-gated 403 bucket.
+                            // Try cached good anonymous VISIONOS visitorData first, then up to 3
+                            // fresh anonymous m.youtube.com visitorData tokens (isolated from WebView).
+                            val rotated = runCatching {
+                                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                                    DirectStreamRefresher.resolveUncappedVisionOs(
+                                        videoId = videoId,
+                                        preferredVideoFormatId = task.directVideoFormatId,
+                                        preferredAudioFormatId = task.directAudioFormatId,
+                                        targetHeight = task.targetHeight,
+                                        audioOnly = task.isAudioOnly,
+                                        isDirectMuxed = task.isDirectMuxed,
+                                        preferredVideoCodec = requestedVideoCodec,
+                                        preferredAudioContainer = requestedAudioContainer,
+                                        preferredAudioBitrateKbps = task.mergeAudioBitrateKbps,
+                                        preferredOutputContainer = outputExtLower,
+                                        preferredAudioTrackId = task.mergeAudioTrackId,
+                                        failedVisitorData = WebViewSessionManager.currentVisitorData,
+                                        maxFreshAttempts = 5,
+                                        onDiag = { line -> diag("vd-rotate", line) }
+                                    ) { candVideo, candAudio ->
+                                        FastDirectDownloader.probeTailAccess(
+                                            videoUrl = candVideo?.url,
+                                            audioUrl = candAudio?.url,
+                                            videoClientKey = candVideo?.clientKey,
+                                            audioClientKey = candAudio?.clientKey
+                                        )
+                                    }
+                                }
+                            }.getOrNull()
+                            if (rotated != null) {
+                                val (refreshed, verifiedProbe) = rotated
+                                if (!task.isAudioOnly) directVideoSource = refreshed.video
+                                directAudioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else refreshed.audio
+                                val matchErr = exactMatchReason()
+                                if (matchErr == null) {
+                                    selectedHeaderMode = verifiedProbe.headerMode
+                                    tailVerified = true
+                                    diag("fast", "vd-rotate ready headerMode=${selectedHeaderMode.name.lowercase()} ${refreshed.note}")
+                                } else {
+                                    tailRejected = true
+                                    diag("fast", "vd-rotate skipped: $matchErr")
+                                }
+                            } else {
+                                tailRejected = true
+                                diag("fast", "skipped: tail probe 403 and no uncapped VISIONOS visitorData found; going straight to yt-dlp")
+                            }
+                        } else {
+                            tailRejected = true
+                            diag("fast", "skipped: tail probe returned non-206 and videoId missing; going straight to yt-dlp")
+                        }
+                    }
+                    if (tailRejected) {
+                        null
+                    } else {
                     val sanitizedTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
                     val directOutputFile = File(workDir, "$sanitizedTitle.${task.outputExt}")
                     val fastStarted = System.currentTimeMillis()
@@ -705,7 +767,8 @@ object DownloadEngineExecutor {
                         markActiveEngine(workDir, RESUME_ENGINE_FAST)
                         diag(
                             "fast",
-                            "start concurrency=$downloadConcurrency client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"} " +
+                            "start concurrency=$downloadConcurrency headerMode=${selectedHeaderMode.name.lowercase()} " +
+                                "client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"} " +
                                 "videoItag=${task.directVideoFormatId ?: "-"} audioItag=${task.directAudioFormatId ?: "-"}"
                         )
 
@@ -717,6 +780,8 @@ object DownloadEngineExecutor {
                             videoSource = if (task.isAudioOnly) null else directVideoSource,
                             audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
                             concurrency = downloadConcurrency,
+                            headerMode = selectedHeaderMode,
+                            tailVerified = tailVerified,
                             onDiag = { line -> diag("fast", line) }
                         ) { pct, downloaded, total, speedBytesPerSec, activeConnections, segmentCsv ->
                             if (!firstByteLogged && downloaded > 0L) {
@@ -748,22 +813,10 @@ object DownloadEngineExecutor {
                         var fastResult = runFast()
                         var failure = fastResult.exceptionOrNull()
                         if (failure != null && isDeadStreamFailure(failure)) {
-                            val probeClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
-                            val probeParts = mutableListOf<String>()
-                            if (!task.isAudioOnly) {
-                                directVideoSource?.url?.let { vUrl ->
-                                    runCatching { FastDirectDownloader.probeRejectedStream(vUrl, probeClient, "vid") }
-                                        .getOrNull()?.let { probeParts += it }
-                                }
-                            }
-                            if (task.isAudioOnly || !task.isDirectMuxed) {
-                                directAudioSource?.url?.let { aUrl ->
-                                    runCatching { FastDirectDownloader.probeRejectedStream(aUrl, probeClient, "aud") }
-                                        .getOrNull()?.let { probeParts += it }
-                                }
-                            }
-                            if (probeParts.isNotEmpty()) {
-                                diag("fast", "403-probe client=${probeClient ?: "-"} ${probeParts.joinToString(" ")}")
+                            tailRejected = true
+                            if ((directVideoSource?.clientKey ?: directAudioSource?.clientKey).equals("VISIONOS", ignoreCase = true)) {
+                                com.youdrop.app.core.extractor.InnerTubeFastClient.clearCachedGoodVisionOsVisitorData()
+                                diag("vd-rotate", "evicted cached visitorData after mid-transfer 403/410")
                             }
                         }
                         val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
@@ -830,12 +883,14 @@ object DownloadEngineExecutor {
                         Timber.w(e, "DownloadEngine [Direct/Fast] failed for %s", task.id)
                         null
                     }
+                    }
                 }
             }
 
             // Single-connection JVM engine using the same already-resolved direct sources.
             val attemptDirectJvm: suspend () -> File? = {
                 val precheck = when {
+                    tailRejected -> "tail probe already rejected this stream"
                     !nativeAllowed -> nativeSkipReason
                     !isYouTube -> "non-YouTube direct task"
                     else -> exactMatchReason()

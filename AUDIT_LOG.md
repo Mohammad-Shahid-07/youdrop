@@ -3598,3 +3598,105 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Built `app-arm64-v8a-release.apk`: `65,149,581` bytes, SHA-256 `9c9eadde1c6d166c6ae99aaf91b01e5a098024273d5b0bc571cc0aba03d1b04d`.
 - Pending user execution: `.\gradlew.bat :app:testDebugUnitTest --console=plain` (new `PlayerCacheSingleFlightGateTest` compiled cleanly; not executed directly per user rule #3) and device-level cold/warm 5-task matrix verification.
 - Working tree left uncommitted (awaiting user unit-test / commit / push / release confirmation; `image_resizer.html`, `v0.01`, and `v0.01-ytdlp-fix` untouched).
+
+
+## Audit Entry - December 30, 2026: Restore Exact `v1` InnerTube/`VISIONOS` Contract, `<500ms` Tail Probe & Lossless `.opus` Remux
+
+### 1. Findings from Side-by-Side `v0.01` (`v1`) Debug Logs (`1.txt`–`5 failed.txt`)
+
+- On `yu9ESK8cTMQ` (*Taarak Mehta*), `v1` downloaded 100% natively via `VISIONOS` with `poToken=no`: `2.txt` H.264+AAC `57,666,398` B (`first byte 857ms`), `3.txt` Opus `8,398,998` B (`first byte 304ms`).
+- `4 failed.txt` (`mkv`, H.264+Opus) and `5 failed.txt` (`webm`, VP9+Opus) only skipped native because `v1`'s `fastDirectSupportsContainer` hardcoded out `webm`, `mkv`, and `VP9`.
+- `1.txt` (AV1 `itag=394` `9.97 MB` + AAC `itag=140` `20.04 MB`) revealed a silent `v1` bug: final output was `20,025,098` B (audio-only) because Android 9 `MediaExtractor` did not reject AV1 in `findUnsupportedTrackMime`, so `MediaMuxer` dropped the video track. `v2` already avoids this via `allowMediaMuxer` (only H.264+AAC uses `MediaMuxer`; all other pairs use FFmpeg `-c copy` with `SubtitleEmbedder.resolveFFmpegLibDirs`).
+- Four differences had kept `v2` from running `v1`'s working `VISIONOS` path: (1) hard `candidateIsWebPo` skip gate, (2) `hasPoToken` gate, (3) stripped `Referer`/`Origin`/`Cookie` headers on `googlevideo.com`, and (4) `lastCapturedPoToken` leak into `fetchVisionOsResponse` plus forced `512 KB` sequential chunks and `supportsWebCookies = false` on `VISIONOS`.
+
+### 2. Target Files & Changes
+
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**:
+  - Restored exact `v1`/`main` client order (`IOS -> ANDROID -> VISIONOS -> ANDROID_VR`), `visionOsProfile` (`supportsWebCookies = true`), `X-Goog-Visitor-Id` header rule, `Cookie` + `poToken` attachment strictly for `supportsWebCookies` clients, and added `v1StreamHeaders` (`UA + Referer + Origin + Cookie`) alongside `minimalStreamHeaders` (`UA` only). Kept all `v2` caption re-mint and diagnostic APIs intact.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`**:
+  - Removed `lastCapturedPoToken` from `fetchVisionOsResponse` so it matches `v1` line-for-line (`credentials: 'omit'`, no `poToken`).
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Added `<500ms` parallel `1 KB` tail-byte probe (`probeTailAccess`) comparing `MINIMAL` vs `V1_COOKIES` (`vMin`/`vV1`/`aMin`/`aV1`).
+  - Uses `v1`'s parallel `6+2` bounded `Range` sockets when the tail probe passes `206`, keeps `512 KB` fallback only if unverified, and preserves `v2`'s FFmpeg `-c copy` muxing for AV1/VP9/WebM/MKV/Opus.
+  - Added lossless FFmpeg `-vn -c:a copy -f opus` remux (`remuxWebmOpusToOgg`) for audio-only `.opus` targets (with `SubtitleEmbedder.resolveFFmpegLibDirs`).
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Removed `hasPoToken` requirement and hard `candidateIsWebPo` skip gate; enabled `.opus` in `nativeAudioCompatible` and `exactMatchReason`.
+  - Runs `probeTailAccess` before downloading any bytes; if both header sets reject the tail, sets `tailRejected = true` and skips both `fast` and `jvm` straight to `ytdlp1` in `<500ms`.
+- **`AUDIT_LOG.md`**: this entry.
+
+### 3. Verification
+
+- JS syntax check (`bun`): `JS syntax OK, length=96005`.
+- `git diff --check`: clean (LF/CRLF normalization warnings only).
+- Gradle `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain`: `BUILD SUCCESSFUL in 5m 48s` (73 actionable tasks: 15 executed, 58 up-to-date; 0 errors, 0 new warnings).
+- Built `app-arm64-v8a-release.apk`: `65,161,373` bytes, SHA-256 `5bfa2f01dd3cf07aa13dd23c7547613e3f9d35d81fa1ed08d83ef369cafa57ff`.
+- Working tree intentionally left uncommitted for device testing (`image_resizer.html`, `v0.01`, `v0.01-ytdlp-fix` untouched).
+
+---
+
+## December 30, 2026: Temporary A/B Diagnostic Probe for `VISIONOS` Tail `403`
+
+### 1. Context & Findings
+
+- Side-by-side logs (`from v1 1.txt`, `from v2 1.txt`, `from v2 2.txt`) and user confirmation established that neither `v1` (`com.youdrop.app.v1debug`) nor `v2` (`com.youdrop.app`) is signed in, yet `v1` downloads `yu9ESK8cTMQ` `itag=249` Opus audio-only natively (`3.txt`, `3.5s`) and `8oxekrSRzWc` `128p` H.264+AAC (`from v1 1.txt`, `8s`), while `v2` gets `403` on the tail for both `MINIMAL` and `V1_COOKIES` headers (and `v2` also fails Opus audio-only on `VISIONOS`).
+- `main..v2` diffs ruled out `v1StreamHeaders`, `fetchVisionOsResponse` request shape, `NetworkConstants.kt`, `App.sharedOkHttpClient`, and `libs.versions.toml` (only `junit` added). `debug (8).txt` also ruled out cold tail-probe-before-byte-0 as the sole cause.
+- Remaining primary suspect: `v2`'s `VISITOR_DATA` / `wpc_mint` (`bevasrs.wpc().mws(...)`) session state sent in `X-Goog-Visitor-Id` and `context.client.visitorData`.
+
+### 2. Changes (Diagnostic-Only, Uncommitted)
+
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**: added `fetchPlayerResponseForProbe(...)` allowing controlled A/B fetches with `includeVisitorData` and `includeCookiesAndPo` flags without mutating `WebViewSessionManager`.
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**: added `probeTailRejectionAB(...)` comparing `orig` ranges (`0-64k`, `tail1k` with protocol/server/content headers, `tail64k`, `tail1m`, bare headers, sequential `0-0` then `tail1k`), safe cookie-name/URL-param metadata (`ckNames`, `hasLogin`, `spKeys`, `sver`, `fvip`, `hasN/hasLsig/hasSig/hasPot/hasEi`), and fresh `visWithVd` / `visAnon` / `iosAnon` / `andAnon` fetches.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**: invokes `probeTailRejectionAB(...)` (8s cap) only when `probeTailAccess` returns `!allowed`, logging under tag `ab-probe`. Download behavior is unchanged.
+
+---
+
+## December 30, 2026: Live `v1` vs `v2` Verification — Bypass Pre-Probe & Log Per-Segment Status
+
+### 1. Context
+
+- `from v2 1 (1).txt` / `from v2 2 (1).txt` showed `orig`, `visWithVd`, `iosAnon`, and `andAnon` all returning `b64k:206 t1k:403 t1m:403` on `yu9ESK8cTMQ` (`itag=249` and `itag=140`), ruling out `VISITOR_DATA`, `wpc_mint`, login cookies, and header stripping.
+- 6 minutes later, `v1 1.txt` (`itag=249`, `8,398,998` B in `5.2s`) and `v1 2.txt` (`itag=160+139`, `19,993,191` B in `33.8s`) both succeeded on `v1` (`com.youdrop.app.v1debug`) and played fine.
+- `v2` had not yet executed `v1`'s exact staggered 8-socket `V1_COOKIES` `streamHttpClient` transfer without a pre-transfer `tail-probe`.
+
+### 2. Changes (Diagnostic-Only, Uncommitted)
+
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Added `v1T1m` (`v1StreamHeaders` on tail `1 MB`) and full response header details on `b64k` inside `probeTailRejectionAB`.
+  - Added per-segment diagnostic logging (`seg#<idx> bytes=<start>-<end> -> HTTP <code> proto=<proto> hdr=<mode>`) in `streamByteRange`, with failing segment range in `StreamUrlDeadException`.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Temporarily bypasses `probeTailAccess` so `v2` runs `v1`'s exact 8-socket `V1_COOKIES` transfer first (`tailVerified = true`).
+  - Only if a real segment returns `403`/`410`, sets `tailRejected = true` (skipping `jvm`) and runs `probeTailRejectionAB` before falling back to `ytdlp1`.
+
+---
+
+## December 30, 2026: Root Cause Found (`VISITOR_DATA` Bucket Gate) & Anonymous `VISIONOS` Rotation + Cache
+
+### 1. Root Cause Proven
+
+- Side-by-side wire logs (`from v1 1 (1).txt` vs `v2 1.txt`) matched on every logged field (`rr3---sn-gwpa-w5pe6`, `c=VISIONOS`, `itag=249`, `fvip=3`, `clen=8398998`, `hasN:n hasLsig:y hasSig:y hasPot:n hasEi:y`, `vdLen:452`, identical 7 anonymous cookies, `proto=http/1.1`, `srv=gvs 1.0`, identical 5 request headers), yet `v1` got `206` on all 8 segments + `afterOk` `206` while `v2` got `403` on `seg#0` and `seg#2`.
+- Reproducing directly with `bun`:
+  - `yu9ESK8cTMQ` `itag=249` with no `VISITOR_DATA`: `IOS`/`ANDROID` returned `b64k 206 seg0 403 seg7 403 t1k 403`; `VISIONOS` returned `LOGIN_REQUIRED`.
+  - `yu9ESK8cTMQ` `itag=249` with 3 fresh anonymous `m.youtube.com` `VISITOR_DATA` values: **trial 1 `206/206/206`**, **trial 2 `403/403/403`**, **trial 3 `206/206/206`**.
+  - `8oxekrSRzWc` with fresh anonymous `m.youtube.com` `VISITOR_DATA`: trial 1 returned **`206/206` for every tested format** (`397` AV1, `243`/`271` VP9, `249`/`250` Opus, `160` H.264, `140` AAC).
+- `v1` (`com.youdrop.app.v1debug`, installed Dec 30) happened to hold an uncapped `VISITOR_DATA`, while `v2` (`com.youdrop.app`, installed Dec 24) persisted an enforced `VISITOR_DATA` via `WebViewSessionManager.init`.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`**:
+  - Replaced temporary `fetchPlayerResponseForProbe` with `fetchFreshAnonymousVisitorData(videoId)` (cookie-free `m.youtube.com` GET), `fetchVisionOsWithVisitorData(videoId, visitorData)` (cookie-free, PO-token-free `VISIONOS` call), and a separate `SharedPreferences` cache (`youdrop_visionos_cache`). `WebViewSessionManager` is untouched.
+- **`app/src/main/java/com/youdrop/app/core/extractor/DirectStreamRefresher.kt`**:
+  - Extracted `buildFromOutcome` and added `resolveUncappedVisionOs(...)` (tries cached known-good `visitorData` first, evicting it on `403`, then up to `3` fresh anonymous `visitorData` attempts).
+- **`app/src/main/java/com/youdrop/app/core/engine/FastDirectDownloader.kt`**:
+  - Removed temporary `probeTailRejectionAB`; retained `<300ms` `probeTailAccess` (`MINIMAL` vs `V1_COOKIES`) and per-segment `seg#` logging for verification.
+- **`app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`**:
+  - Restored `probeTailAccess`; on `403`, invokes `resolveUncappedVisionOs`, verifies `exactMatchReason() == null`, updates sources, and runs `FastDirectDownloader.downloadFast` (`6+2` parallel sockets, FFmpeg `-c copy` for AV1/VP9/WebM/MKV/Opus, lossless `.opus` remux). Evicts cached `visitorData` on any mid-transfer `403`/`410`.
+
+### 3. On-Device Verification (OPPO CPH1859, Android 9, `arm64-v8a`)
+
+- **`from v2 1 (2).txt`** (`yu9ESK8cTMQ`, audio-only `.opus`, `itag=249`): `tail-probe` caught WebView `403` in `227ms`; `vd-rotate` succeeded on `attempt=3/3` (`314ms`, `minimal`, cached); all 8 segments `HTTP 206`; lossless FFmpeg WebM/Opus → Ogg `.opus` remux (`8,088,501` B); **`12s` total** (down from `28s` on `ytdlp1`).
+- **`from v2 1 (3).txt`** (`8oxekrSRzWc`, `128p` H.264+Opus `.mkv` + subs, `itag=160+249`): `source=cache` hit (`1039ms`, `minimal`); all segments `HTTP 206`; FFmpeg MKV mux + `255ms` post-media subtitle fetch + embed (`2,584,831` B); **`4s` total**.
+- **`from v2 2 (2).txt`** (`8oxekrSRzWc`, `366p` AV1+Opus `.webm` + subs, `itag=397+250`): `source=cache` hit (`158ms`, `minimal`); all segments `HTTP 206`; FFmpeg WebM mux + `609ms` post-media subtitle fetch + embed (`8,274,121` B — exact byte-for-byte match with `ytdlp1`); **`8s` total** (down from `23s`).
+- User confirmed all downloaded files play fine.
+- Polish: bumped `maxFreshAttempts` from `3` → `5` in `DirectStreamRefresher.kt` and `DownloadEngineExecutor.kt` so cold cache misses have higher odds of landing an uncapped `VISITOR_DATA`.
+- Removed temporary detached worktree `D:\Web-Dev\react-native\vid_grab-v1-probe-tmp`.
+- Follow-up noted by user: native audio-only downloads skip embedded thumbnail & metadata tags (unlike `yt-dlp`'s `--embed-metadata --embed-thumbnail --convert-thumbnails jpg`); planned as next focused change.
