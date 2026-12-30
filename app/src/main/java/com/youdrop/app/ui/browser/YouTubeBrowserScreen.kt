@@ -670,6 +670,8 @@ fun YouTubeBrowserScreen(
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 super.onPageStarted(view, url, favicon)
+                                qualityPickerViewModel.clearDraftsOnPageRefresh()
+                                channelDownloaderViewModel.clearDraftsOnPageRefresh()
                                 url?.let { browserViewModel.onPageStarted(it) }
                                 injectYouDropScripts(view)
                             }
@@ -683,6 +685,10 @@ fun YouTubeBrowserScreen(
 
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                 super.doUpdateVisitedHistory(view, url, isReload)
+                                if (isReload) {
+                                    qualityPickerViewModel.clearDraftsOnPageRefresh()
+                                    channelDownloaderViewModel.clearDraftsOnPageRefresh()
+                                }
                                 browserViewModel.onNavigationStateChanged(canGoBack(), canGoForward())
                                 url?.let {
                                     browserViewModel.onPageStarted(it)
@@ -757,24 +763,23 @@ fun YouTubeBrowserScreen(
                 ChannelDownloaderSheet(
                     viewModel = channelDownloaderViewModel,
                     onQueueRequested = { cur ->
-                        if (cur.autoScroll && !cur.isScrolling) {
-                            val need = batchRangeNeededCount(cur.rangeText)
-                            if (need == 0 || cur.items.size < need) {
-                                channelDownloaderViewModel.beginAutoScroll(need, PendingScrollAction.QUEUE)
-                                webViewInstance?.evaluateJavascript(
-                                    "if(window.__youdropStartAutoScroll) window.__youdropStartAutoScroll($need);",
-                                    null
-                                )
-                            } else {
-                                enqueueChannelSelection()
-                            }
+                        val need = cur.rangeNeededCount()
+                        val shouldAutoScroll = cur.rangeNeedsAutoLoad() ||
+                            (cur.autoScroll && (need == 0 || cur.items.size < need))
+                        if (shouldAutoScroll && !cur.isScrolling) {
+                            channelDownloaderViewModel.beginAutoScroll(need, PendingScrollAction.QUEUE)
+                            webViewInstance?.evaluateJavascript(
+                                "if(window.__youdropStartAutoScroll) window.__youdropStartAutoScroll($need);",
+                                null
+                            )
                         } else {
                             enqueueChannelSelection()
                         }
                     },
                     onOpenPickerRequested = { cur ->
-                        val need = batchRangeNeededCount(cur.rangeText)
-                        val needsScroll = cur.autoScroll && (need == 0 || cur.items.size < need)
+                        val need = cur.rangeNeededCount()
+                        val needsScroll = cur.rangeNeedsAutoLoad() ||
+                            (cur.autoScroll && (need == 0 || cur.items.size < need))
                         if (needsScroll) {
                             channelDownloaderViewModel.beginAutoScroll(need, PendingScrollAction.OPEN_PICKER)
                             webViewInstance?.evaluateJavascript(

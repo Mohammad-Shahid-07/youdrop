@@ -121,6 +121,9 @@ class QualityPickerViewModel : ViewModel() {
 
     private val resolutionCache = ConcurrentHashMap<String, CachedResolution>()
 
+    /** Per-URL picker drafts preserved across close/reopen until the WebView page reloads. */
+    private val draftStates = ConcurrentHashMap<String, QualityPickerUiState.Success>()
+
     /** Bumped on every load(); stale resolve coroutines are ignored so a refresh can supersede them. */
     private var loadGeneration = 0
 
@@ -135,7 +138,7 @@ class QualityPickerViewModel : ViewModel() {
         val cached = cacheLookup(payload.url)
         if (cached != null) {
             Timber.d("QualityPickerViewModel: cache hit for %s", payload.url)
-            _uiState.value = buildSuccessState(cached)
+            _uiState.value = buildSuccessStateWithDraft(payload.url, cached)
             return
         }
 
@@ -145,13 +148,58 @@ class QualityPickerViewModel : ViewModel() {
                 val resolved = DualEngineMetadataResolver.resolve(payload)
                 if (generation != loadGeneration) return@launch // superseded by a newer load
                 cacheStore(payload.url, resolved)
-                _uiState.value = buildSuccessState(resolved)
+                _uiState.value = buildSuccessStateWithDraft(payload.url, resolved)
             } catch (e: Exception) {
                 if (generation != loadGeneration) return@launch
                 Timber.e(e, "Error resolving formats for %s", payload.url)
                 _uiState.value = QualityPickerUiState.Error("Failed to parse quality formats: ${e.message}")
             }
         }
+    }
+
+    private fun buildSuccessStateWithDraft(
+        url: String,
+        resolved: ResolvedMediaInfo
+    ): QualityPickerUiState.Success {
+        val draft = draftStates[url] ?: draftStates[resolved.url]
+        if (draft == null) return buildSuccessState(resolved)
+        val matchedVideo = draft.selectedVideoOption?.let { prev ->
+            resolved.videoOptions.firstOrNull {
+                it.height == prev.height && it.vcodec == prev.vcodec && it.container == prev.container
+            }
+        } ?: resolved.videoOptions.firstOrNull { it.height == draft.selectedVideoHeight }
+            ?: resolved.videoOptions.firstOrNull()
+        val matchedAudioKey = draft.selectedAudioStreamKey?.takeIf { key ->
+            resolved.audioOptions.any { it.streamKey == key }
+        }
+        val matchedMergeKey = draft.selectedMergeAudioStreamKey?.takeIf { key ->
+            resolved.audioOptions.any { it.streamKey == key }
+        }
+        val isBatch = resolved is ResolvedMediaInfo.PlaylistOrChannel
+        val freshBatchItems = if (isBatch) resolved.items else emptyList()
+        val restoredOrder = if (isBatch && draft.orderedBatchItems.isNotEmpty()) {
+            val freshByUrl = freshBatchItems.associateBy { it.url }
+            val kept = draft.orderedBatchItems.mapNotNull { freshByUrl[it.url] }
+            val added = freshBatchItems.filterNot { f -> kept.any { it.url == f.url } }
+            kept + added
+        } else freshBatchItems
+        val validBatchUrls = if (isBatch) {
+            draft.selectedBatchUrls.intersect(restoredOrder.map { it.url }.toSet())
+        } else emptySet()
+        return draft.copy(
+            mediaInfo = resolved,
+            selectedVideoOption = matchedVideo,
+            selectedAudioStreamKey = matchedAudioKey,
+            selectedMergeAudioStreamKey = matchedMergeKey,
+            orderedBatchItems = restoredOrder,
+            selectedBatchUrls = validBatchUrls
+        )
+    }
+
+    /** Clears saved picker drafts and cached resolutions when the user refreshes/reloads the page. */
+    fun clearDraftsOnPageRefresh() {
+        draftStates.clear()
+        resolutionCache.clear()
     }
 
     private fun buildSuccessState(resolved: ResolvedMediaInfo): QualityPickerUiState.Success {
@@ -473,6 +521,11 @@ class QualityPickerViewModel : ViewModel() {
     }
 
     fun dismiss() {
+        // Persist the user's current choices so reopening without a page refresh restores them.
+        val current = _uiState.value as? QualityPickerUiState.Success
+        if (current != null) {
+            draftStates[current.mediaInfo.url] = current
+        }
         // Invalidate any in-flight resolve so a late result can neither re-open the closed sheet
         // nor overwrite a newer interaction.
         loadGeneration++
@@ -973,10 +1026,11 @@ internal fun resolveBatchContainer(videoCodec: String, audioCodec: String): Stri
 
 /**
  * Parses playlist/channel range syntax (`1`, `1-50`, `5-`, `1, 3, 5-8`).
- * Returns a 1-based set of selected indices or a human-readable validation error.
+ * When [maxIndex] is null, validates syntax only (allowing values past currently loaded DOM rows
+ * so the channel/playlist panel can auto-scroll up to the requested index).
  */
-internal fun parseBatchRangeSpec(input: String, maxIndex: Int): Pair<Set<Int>?, String?> {
-    if (maxIndex <= 0) return null to "No videos loaded yet"
+internal fun parseBatchRangeSpec(input: String, maxIndex: Int?): Pair<Set<Int>?, String?> {
+    if (maxIndex != null && maxIndex <= 0) return null to "No videos loaded yet"
     val out = linkedSetOf<Int>()
     val parts = input.split(',')
     for (rawPart in parts) {
@@ -989,17 +1043,26 @@ internal fun parseBatchRangeSpec(input: String, maxIndex: Int): Pair<Set<Int>?, 
                 return null to "Use 1, 1-50, 5-, or 1, 3, 5-8"
             }
             val start = bounds[0].trim().toIntOrNull()
-            val end = if (bounds[1].isBlank()) maxIndex else bounds[1].trim().toIntOrNull()
-            if (start == null || end == null || start > end) {
+            val end = if (bounds[1].isBlank()) {
+                maxIndex ?: Int.MAX_VALUE
+            } else {
+                bounds[1].trim().toIntOrNull()
+            }
+            if (start == null || end == null || start < 1 || start > end) {
                 return null to "Invalid range: $token"
             }
-            if (start < 1 || end > maxIndex) {
+            if (maxIndex != null && end > maxIndex) {
                 return null to "Enter numbers from 1 to $maxIndex"
             }
-            for (i in start..end) out.add(i)
+            if (end != Int.MAX_VALUE) {
+                for (i in start..end) out.add(i)
+            } else {
+                out.add(start)
+            }
         } else {
             val num = normalized.toIntOrNull() ?: return null to "Use 1, 1-50, 5-, or 1, 3, 5-8"
-            if (num < 1 || num > maxIndex) {
+            if (num < 1) return null to "Invalid range: $token"
+            if (maxIndex != null && num > maxIndex) {
                 return null to "Enter numbers from 1 to $maxIndex"
             }
             out.add(num)

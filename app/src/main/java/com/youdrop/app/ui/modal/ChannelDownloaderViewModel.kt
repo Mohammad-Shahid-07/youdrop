@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import timber.log.Timber
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class ChannelListVideoItem(
@@ -147,13 +148,26 @@ data class ChannelDownloaderState(
             "V|$resolutionHeight|$videoCodec|$audioCodec|$audioQuality"
         }
 
-    /** Items in exact YouTube DOM order filtered by the Range field (or all items if blank/invalid). */
+    /** Items in exact YouTube DOM order filtered by the Range field (handles open-ended `5-` too). */
     fun rangedItems(): List<ChannelListVideoItem> {
         val trimmed = rangeText.trim()
         if (trimmed.isEmpty() || items.isEmpty()) return items
-        val (indices, err) = parseBatchRangeSpec(trimmed, items.size)
-        if (err != null || indices == null) return items
+        if (parseBatchRangeSpec(trimmed, null).second != null) return items
+        val indices = parseBatchRangeSpec(trimmed, items.size.coerceAtLeast(batchRangeNeededCount(trimmed))).first
+            ?: return items
         return items.filter { it.index in indices }
+    }
+
+    /** Highest index referenced by [rangeText] (0 = blank or open-ended). */
+    fun rangeNeededCount(): Int {
+        if (rangeText.trim().isEmpty() || rangeError != null) return 0
+        return batchRangeNeededCount(rangeText)
+    }
+
+    /** True when the user asked for videos past what is currently loaded in the DOM. */
+    fun rangeNeedsAutoLoad(): Boolean {
+        val need = rangeNeededCount()
+        return need > 0 && items.size < need
     }
 
     fun isOutsideDuration(item: ChannelListVideoItem): Boolean =
@@ -165,6 +179,10 @@ data class ChannelDownloaderState(
     fun selectedItems(): List<ChannelListVideoItem> =
         rangedItems().filter { isPicked(it) }
 
+    /** Actual items that will be enqueued (excludes already-queued videos when Skip is checked). */
+    fun toDownloadItems(): List<ChannelListVideoItem> =
+        if (skipAlreadyQueued) selectedItems().filterNot { isAlreadyQueued(it.videoId) } else selectedItems()
+
     fun isAlreadyQueued(videoId: String): Boolean =
         queuedMarkersByVid.containsKey(videoId)
 
@@ -175,10 +193,10 @@ data class ChannelDownloaderState(
         if (durationLimits.active) rangedItems().count { isOutsideDuration(it) && it.videoId !in forcedIds } else 0
 
     internal fun toBatchEstimate(): BatchSizeEstimate {
-        val selected = selectedItems()
-        if (selected.isEmpty()) return BatchSizeEstimate(0L, 0L)
+        val targets = toDownloadItems()
+        if (targets.isEmpty()) return BatchSizeEstimate(0L, 0L)
         val totalSec = resolveBatchDurationSeconds(
-            selectedItems = selected.map {
+            selectedItems = targets.map {
                 BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds)
             },
             allItems = items.map {
@@ -193,20 +211,20 @@ data class ChannelDownloaderState(
         }
     }
 
-    /** Returns (knownTotalBytes, measuredCount, totalSelectedCount) for the current quality signature. */
+    /** Returns (knownTotalBytes, measuredCount, totalToDownloadCount) for the current quality signature. */
     fun measuredSummary(): Triple<Long, Int, Int> {
-        val selected = selectedItems()
-        if (measureSignature != qualitySignature || selected.isEmpty()) return Triple(0L, 0, selected.size)
+        val targets = toDownloadItems()
+        if (measureSignature != qualitySignature || targets.isEmpty()) return Triple(0L, 0, targets.size)
         var bytes = 0L
         var count = 0
-        for (item in selected) {
+        for (item in targets) {
             val sz = measuredBytesByVid[item.videoId]
             if (sz != null && sz > 0L) {
                 bytes += sz
                 count++
             }
         }
-        return Triple(bytes, count, selected.size)
+        return Triple(bytes, count, targets.size)
     }
 }
 
@@ -214,6 +232,9 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     private val _state = MutableStateFlow<ChannelDownloaderState?>(null)
     val state: StateFlow<ChannelDownloaderState?> = _state.asStateFlow()
+
+    /** Per-list panel drafts kept across close/reopen until the WebView page is refreshed. */
+    private val draftStates = ConcurrentHashMap<String, ChannelDownloaderState>()
 
     private var measureJob: Job? = null
 
@@ -226,18 +247,21 @@ class ChannelDownloaderViewModel : ViewModel() {
         queuedMarkers: List<QueuedTaskMarker> = emptyList()
     ) {
         val d = DownloadDefaults.current
-        val prev = _state.value
-        val sameList = prev != null && prev.listKey == listKey && listKey.isNotBlank()
+        val prev = _state.value?.takeIf { it.listKey == listKey && listKey.isNotBlank() }
+            ?: if (listKey.isNotBlank()) draftStates[listKey] else null
         val markerMap = indexMarkers(queuedMarkers)
         val parsedItems = initialItemsJson?.let { parseCollectedItemsJson(it).second }.orEmpty()
 
-        val base = if (sameList && prev != null) {
+        val base = if (prev != null) {
             prev.copy(
                 sourceUrl = url,
                 title = title.ifBlank { prev.title },
                 isChannel = isChannel,
                 items = if (parsedItems.isNotEmpty()) parsedItems else prev.items,
                 queuedMarkersByVid = markerMap,
+                isScrolling = false,
+                isMeasuring = false,
+                pendingScrollAction = PendingScrollAction.NONE,
                 pickerMode = null,
                 statusMessage = null
             )
@@ -265,18 +289,23 @@ class ChannelDownloaderViewModel : ViewModel() {
         _state.value = base
     }
 
+    /** Clears saved channel/playlist drafts when the user refreshes/reloads the WebView page. */
+    fun clearDraftsOnPageRefresh() {
+        draftStates.clear()
+    }
+
     fun applyCollectedItemsJson(json: String) {
         val current = _state.value ?: return
         val (key, parsed) = parseCollectedItemsJson(json)
         if (parsed.isEmpty() && current.items.isNotEmpty() && key == current.listKey) return
         val listChanged = key.isNotBlank() && current.listKey.isNotBlank() && key != current.listKey
         val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
-            parseBatchRangeSpec(it, parsed.size).second
+            parseBatchRangeSpec(it, null).second
         }
         _state.value = current.copy(
             listKey = key.ifBlank { current.listKey },
             items = parsed,
-            rangeError = if (parsed.isNotEmpty()) rangeErr else null,
+            rangeError = rangeErr,
             unpickedIds = if (listChanged) emptySet() else current.unpickedIds,
             forcedIds = if (listChanged) emptySet() else current.forcedIds,
             lastSkippedIds = if (listChanged) emptyList() else current.lastSkippedIds
@@ -289,6 +318,16 @@ class ChannelDownloaderViewModel : ViewModel() {
     }
 
     fun dismiss() {
+        val current = _state.value
+        if (current != null && current.listKey.isNotBlank()) {
+            draftStates[current.listKey] = current.copy(
+                isScrolling = false,
+                isMeasuring = false,
+                pendingScrollAction = PendingScrollAction.NONE,
+                pickerMode = null,
+                statusMessage = null
+            )
+        }
         cancelMeasure()
         _state.value = null
     }
@@ -335,10 +374,7 @@ class ChannelDownloaderViewModel : ViewModel() {
     fun updateRange(raw: String) {
         val current = _state.value ?: return
         val trimmed = raw.trim()
-        val err = when {
-            trimmed.isEmpty() || current.items.isEmpty() -> null
-            else -> parseBatchRangeSpec(trimmed, current.items.size).second
-        }
+        val err = if (trimmed.isEmpty()) null else parseBatchRangeSpec(trimmed, null).second
         _state.value = current.copy(rangeText = raw, rangeError = err, statusMessage = null)
     }
 
@@ -419,8 +455,8 @@ class ChannelDownloaderViewModel : ViewModel() {
     ): PendingScrollAction {
         val current = _state.value ?: return PendingScrollAction.NONE
         val parsed = if (itemsJson.isNotBlank()) parseCollectedItemsJson(itemsJson).second else current.items
-        val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() && parsed.isNotEmpty() }?.let {
-            parseBatchRangeSpec(it, parsed.size).second
+        val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
+            parseBatchRangeSpec(it, null).second
         }
         val actionToFire = if (done && reason != "stopped" && reason != "left_page") {
             current.pendingScrollAction
@@ -458,8 +494,16 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     fun openSkippedPicker() {
         val current = _state.value ?: return
-        if (current.lastSkippedIds.isEmpty()) return
+        val skippedIds = if (current.lastSkippedIds.isNotEmpty()) {
+            current.lastSkippedIds
+        } else if (current.skipAlreadyQueued) {
+            current.selectedItems().filter { current.isAlreadyQueued(it.videoId) }.map { it.videoId }
+        } else {
+            emptyList()
+        }
+        if (skippedIds.isEmpty()) return
         _state.value = current.copy(
+            lastSkippedIds = skippedIds,
             pickerMode = ChannelPickerMode.SKIPPED,
             pickerSearch = "",
             pickerSort = ChannelPickerSort.PAGE,
@@ -545,7 +589,7 @@ class ChannelDownloaderViewModel : ViewModel() {
             _state.value = _state.value?.copy(isMeasuring = false, measureError = "Stopped measuring.")
             return
         }
-        val targets = current.selectedItems()
+        val targets = current.toDownloadItems()
         if (targets.isEmpty()) return
         val sig = current.qualitySignature
         val isAudio = current.isAudioOnlyTab

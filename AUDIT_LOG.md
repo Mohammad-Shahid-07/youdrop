@@ -3787,3 +3787,33 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
   - App-styled sheet with `Video | Audio` tabs, resolution grid, video/audio codec & bitrate chips, range (`1`, `1-50`, `5-`, `1, 3, 5-8`), min/max duration filter (live streams `0s` never excluded), prefix numbering, auto-scroll, skip already queued (active + completed), `Choose videos…` dialog (search, `Select all` / `Deselect all` / `Invert`, sort `Page order` / `Shortest` / `Longest`, duration-filter override), `See N skipped (already queued)…` re-queue picker, instant codec-aware estimate + optional 3-worker VisionOS `Estimate exact sizes`, folder picker, and collapsible subtitles/chapters Advanced Options.
 - **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
   - Wired FAB visibility (channel media tabs when enabled) and opens `ChannelDownloaderSheet` on channel tabs and `/playlist` pages when the nested toggle is enabled.
+
+---
+
+## December 30, 2026: Range Auto-Load, To-Download Counts & Per-Page Draft Persistence
+
+### 1. Context
+
+- User device feedback on `0172d6f`:
+  1. Entering `1-30` on a 100-video playlist when only 20 DOM rows are loaded showed `"Enter numbers from 1 to 20"` and blocked `Queue Playlist` (should auto-load up to the requested range like the 1DM script).
+  2. When `40` were selected and `30` were already queued, the Queue button & size showed `40` videos instead of the actual `10` videos to download.
+  3. Closing and reopening any download panel (standard picker, playlist picker, or channel downloader) reset choices instead of keeping them until the page is refreshed.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`**:
+  - Allowed `parseBatchRangeSpec(input, maxIndex = null)` to validate syntax only (without capping to loaded DOM count).
+  - Added `draftStates` cache (`buildSuccessStateWithDraft`, saved on `dismiss()`) + `clearDraftsOnPageRefresh()` so all single-video and standard playlist choices persist across close/reopen until the page reloads.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`**:
+  - Added `rangeNeededCount()`, `rangeNeedsAutoLoad()`, and `toDownloadItems()` (excludes already-queued videos when `skipAlreadyQueued` is on).
+  - Updated `toBatchEstimate()`, `measuredSummary()`, and `toggleMeasureExactSizes()` to use `toDownloadItems()`.
+  - Updated `openSkippedPicker()` to snapshot currently selected already-queued videos when `lastSkippedIds` is empty so users can inspect/re-queue even before queueing.
+  - Added `draftStates` persistence across close/reopen + `clearDraftsOnPageRefresh()`.
+  - Switched `updateRange()` / `rangedItems()` / `applyCollectedItemsJson()` / `onAutoScrollProgress()` to syntax-only validation (`maxIndex = null`).
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - Showed non-blocking `"N loaded — will auto-load up to M when you queue"` hint under `Range` when `rangeNeedsAutoLoad`.
+  - Kept `Choose videos…` and `Queue` enabled during `rangeNeedsAutoLoad`.
+  - Switched resolution grid, total summary line, status line, exact-size button, and CTA button to `toDownloadItems()` and showed `"See N skipped (already queued)…"` whenever skipped items exist.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - Triggered auto-scroll automatically when `rangeNeedsAutoLoad()` is true (even if `Auto-scroll` is unchecked) for both `Queue` and `Choose videos…`.
+  - Called `clearDraftsOnPageRefresh()` on `onPageStarted` and `doUpdateVisitedHistory(isReload = true)`.

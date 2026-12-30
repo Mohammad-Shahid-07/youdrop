@@ -148,9 +148,19 @@ private fun ChannelDownloaderContent(
     val scrollState = rememberScrollState()
     val ranged = state.rangedItems()
     val selected = state.selectedItems()
+    val toDownload = state.toDownloadItems()
+    val rangeNeed = state.rangeNeededCount()
+    val rangeNeedsAutoLoad = state.rangeNeedsAutoLoad()
     val batchEstimate = state.toBatchEstimate()
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
     val queuedInSelection = selected.count { state.isAlreadyQueued(it.videoId) }
+    val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
+        state.lastSkippedIds.size
+    } else if (state.skipAlreadyQueued) {
+        queuedInSelection
+    } else {
+        0
+    }
     val outsideDuration = state.outsideDurationCountInRange()
     val hasMeasured = measuredCount > 0 && state.measureSignature == state.qualitySignature
     val controlsEnabled = !state.isScrolling
@@ -163,10 +173,10 @@ private fun ChannelDownloaderContent(
     val allItemsForAvg = remember(state.items) {
         state.items.map { BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds) }
     }
-    val selectedDurationSec = remember(selected, allItemsForAvg) {
+    val selectedDurationSec = remember(toDownload, allItemsForAvg) {
         resolveBatchDurationSeconds(
-            selected.map { BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds) },
-            allItemsForAvg
+            selectedItems = toDownload.map { BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds) },
+            allItems = allItemsForAvg
         )
     }
     val textFieldColors = OutlinedTextFieldDefaults.colors(
@@ -280,7 +290,7 @@ private fun ChannelDownloaderContent(
                                 Box(modifier = Modifier.weight(1f)) {
                                     FloatingQualityGridCard(
                                         title = "${height}p",
-                                        sizeText = if (selected.isNotEmpty()) formatBytes(estBytes) else "",
+                                        sizeText = if (toDownload.isNotEmpty()) formatBytes(estBytes) else "",
                                         isSelected = height == state.resolutionHeight,
                                         onClick = { if (controlsEnabled) viewModel.selectResolution(height) }
                                     )
@@ -326,7 +336,7 @@ private fun ChannelDownloaderContent(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = buildString {
-                    append("Total (${selected.size} ${if (state.isAudioOnlyTab) "tracks" else "videos"}): ")
+                    append("Total (${toDownload.size} ${if (state.isAudioOnlyTab) "tracks" else "videos"}): ")
                     if (hasMeasured) {
                         append("Measured ~${formatBytes(measuredBytes)} ($measuredCount/$measuredTotal)")
                     } else if (!state.isAudioOnlyTab && batchEstimate.videoBytes > 0L) {
@@ -357,7 +367,17 @@ private fun ChannelDownloaderContent(
                     )
                 },
                 isError = state.rangeError != null,
-                supportingText = state.rangeError?.let { err -> { Text(err, fontSize = 10.sp) } },
+                supportingText = when {
+                    state.rangeError != null -> ({ Text(state.rangeError, fontSize = 10.sp) })
+                    rangeNeedsAutoLoad -> ({
+                        Text(
+                            "${state.items.size} loaded — will auto-load up to $rangeNeed when you queue",
+                            fontSize = 10.sp,
+                            color = theme.textSecondary
+                        )
+                    })
+                    else -> null
+                },
                 shape = RoundedCornerShape(12.dp),
                 colors = textFieldColors,
                 modifier = Modifier.fillMaxWidth()
@@ -419,7 +439,7 @@ private fun ChannelDownloaderContent(
             // Choose videos button
             OutlinedButton(
                 onClick = onOpenPickerRequested,
-                enabled = controlsEnabled && (state.items.isNotEmpty() || state.autoScroll),
+                enabled = controlsEnabled && state.rangeError == null && (state.items.isNotEmpty() || state.autoScroll || rangeNeedsAutoLoad),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, accent.color.copy(alpha = 0.65f)),
                 modifier = Modifier.fillMaxWidth()
@@ -459,7 +479,7 @@ private fun ChannelDownloaderContent(
                         )
                     } else {
                         Text(
-                            text = "${state.items.size} loaded · Selected ${selected.size} · Already queued $queuedInSelection",
+                            text = "${state.items.size} loaded · Selected ${selected.size} · Already queued $queuedInSelection · To download ${toDownload.size}",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = theme.textPrimary
@@ -520,7 +540,7 @@ private fun ChannelDownloaderContent(
                     ) {
                         OutlinedButton(
                             onClick = viewModel::toggleMeasureExactSizes,
-                            enabled = !state.isScrolling && (selected.isNotEmpty() || state.isMeasuring),
+                            enabled = !state.isScrolling && (toDownload.isNotEmpty() || state.isMeasuring),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, theme.dividerColor),
                             modifier = Modifier.weight(1f)
@@ -535,7 +555,7 @@ private fun ChannelDownloaderContent(
                         }
                     }
 
-                    if (state.lastSkippedIds.isNotEmpty() && !state.isScrolling) {
+                    if (skippedPreviewCount > 0 && !state.isScrolling) {
                         OutlinedButton(
                             onClick = viewModel::openSkippedPicker,
                             shape = RoundedCornerShape(10.dp),
@@ -543,7 +563,7 @@ private fun ChannelDownloaderContent(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "See ${state.lastSkippedIds.size} skipped (already queued)…",
+                                text = "See $skippedPreviewCount skipped (already queued)…",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accent.color
@@ -674,20 +694,24 @@ private fun ChannelDownloaderContent(
                 onClick = onStopScroll
             )
         } else {
-            val canQueue = (selected.isNotEmpty() || state.autoScroll) && state.rangeError == null
+            val unit = if (state.isAudioOnlyTab) "tracks" else "videos"
+            val canQueue = state.rangeError == null && (toDownload.isNotEmpty() || state.autoScroll || rangeNeedsAutoLoad)
             val displaySize = when {
                 hasMeasured -> "~${formatBytes(measuredBytes)}"
                 batchEstimate.totalBytes > 0L -> formatBytes(batchEstimate.totalBytes)
                 else -> ""
             }
-            val subtitle = if (canQueue) {
-                listOfNotNull(
-                    "${selected.size} ${if (state.isAudioOnlyTab) "tracks" else "videos"}",
+            val subtitle = when {
+                rangeNeedsAutoLoad && state.rangeError == null ->
+                    "${toDownload.size} ready · loads up to $rangeNeed · ${state.effectiveOutputContainer.uppercase()}"
+                canQueue -> listOfNotNull(
+                    "${toDownload.size} $unit",
                     displaySize.takeIf { it.isNotBlank() },
                     state.effectiveOutputContainer.uppercase()
                 ).joinToString(" · ")
-            } else {
-                state.rangeError ?: "No matching videos loaded"
+                state.rangeError != null -> state.rangeError
+                queuedInSelection > 0 && state.skipAlreadyQueued -> "All ${selected.size} selected are already queued"
+                else -> "No matching videos loaded"
             }
             DownloadCtaButton(
                 title = if (state.isChannel) "Queue Channel" else "Queue Playlist",
