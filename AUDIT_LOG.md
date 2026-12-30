@@ -3880,3 +3880,12 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 ### Follow-up: Range Placeholder Update
 
 - Updated the range placeholder in both pickers (standard playlist picker and channel panel/picker) to `e.g. 1, 6, 1-5, blank for all`.
+
+---
+
+## December 30, 2026: v2 Pre-Release APK Build & Upload
+
+- Built release APKs from `v2` commit `29e17b5` with `.\gradlew.bat :app:assembleRelease --console=plain` (`BUILD SUCCESSFUL in 3m 39s`; only pre-existing `Settings.databaseEnabled` deprecation warning).
+- Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, 65,299,361 bytes, SHA-256 `cc096cea8dcc55bde853788b01000197032b7eb51510847949a5f7b10cd7d19c`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
+- Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
+- Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; `image_resizer.html` left untouched.
