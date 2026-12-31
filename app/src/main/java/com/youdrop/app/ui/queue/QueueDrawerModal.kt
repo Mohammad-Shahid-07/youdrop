@@ -68,6 +68,7 @@ import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.format.formatEta
 import com.youdrop.app.core.queue.QueueRepository
+import com.youdrop.app.ui.common.EpisodeBadge
 import com.youdrop.app.ui.theme.AppTheme
 import timber.log.Timber
 
@@ -389,6 +390,11 @@ fun ActiveTaskRow(
                         overflow = TextOverflow.Ellipsis,
                         color = theme.textPrimary
                     )
+                    EpisodeBadge(
+                        title = task.title,
+                        compact = true,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
                 }
 
                 Spacer(modifier = Modifier.width(4.dp))
@@ -517,6 +523,11 @@ fun CompletedTaskRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = theme.textPrimary
+                )
+                EpisodeBadge(
+                    title = task.title,
+                    compact = true,
+                    modifier = Modifier.padding(top = 2.dp)
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -674,6 +685,11 @@ fun FailedTaskCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = theme.textPrimary
+            )
+            EpisodeBadge(
+                title = task.title,
+                compact = true,
+                modifier = Modifier.padding(top = 4.dp)
             )
 
             Spacer(modifier = Modifier.height(8.dp))

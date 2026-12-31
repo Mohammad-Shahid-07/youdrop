@@ -3889,3 +3889,39 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, 65,299,361 bytes, SHA-256 `cc096cea8dcc55bde853788b01000197032b7eb51510847949a5f7b10cd7d19c`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
 - Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` to pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
 - Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; `image_resizer.html` left untouched.
+
+---
+
+## December 31, 2026: PlayMe Episode Badge in Playlist Pickers
+
+### 1. Context
+
+- User requested PlayMe's episode badge in YouDrop's playlist panels: each row in the channel `Choose videos` picker and the standard playlist picker's `Playlist Videos` list.
+- Checked PlayMe source at `D:\Web-Dev\react-native\playme`: `EpisodeParser`, `TitleNormalizer`, `EpisodeLabel`, `formatEpisodeLabel`, and `VideoBadgePill` (`BadgeVariant.BLUE`).
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/core/episode/TitleNormalizer.kt`** (new): copied PlayMe's title normalizer used by episode detection (separator/release-tag cleanup, Unicode NFKC normalization, year/date handling).
+- **`app/src/main/java/com/youdrop/app/core/episode/EpisodeParser.kt`** (new): copied PlayMe's episode parser supporting `S01E02`, `S01EP02`, `1x02`, `Season 1 Episode 2`, `[01-13]`, `EP02`, `Episode 2`, `Part 1`, `CD1`, `Lecture 05`, and guarded trailing numbers (`Class 10` excluded).
+- **`app/src/main/java/com/youdrop/app/core/episode/EpisodeLabel.kt`** (new): `formatEpisodeLabel(season, episode, part)` (`S01E04`, `E04`, `Part 2`) and `episodeLabelFor(title)`.
+- **`app/src/main/java/com/youdrop/app/ui/common/EpisodeBadge.kt`** (new): PlayMe `VideoBadgePill` blue-variant styling — 16dp tall, 3.5dp rounded, 1dp `#666366F1` border, `#A5B4FC` 9sp semibold text, 5dp horizontal padding; hides itself when no episode marker is detected.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**: added `EpisodeBadge(title = item.title)` beside the meta line under the title in every `Choose videos` / skipped-picker row; meta stays single-line with ellipsis to fit the 56dp row.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**: added `EpisodeBadge(title = item.title)` on the metadata line with the duration in every `Playlist Videos` row.
+- **`app/src/test/java/com/youdrop/app/core/episode/EpisodeLabelTest.kt`** (new): unit coverage for season+episode, episode-only, part-only, bracket prefix, and false-positive guards (`Class 10`, ordinary titles).
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`.
+- `image_resizer.html` left untouched.
+
+### Follow-up: Episode Badge in Downloads Tab, Queue Drawer & Filename Decision
+
+- **`app/src/main/java/com/youdrop/app/ui/common/EpisodeBadge.kt`**: added optional compact pill styling (15dp height, 8.5sp bold, 4.5dp horizontal padding) and `EpisodeBadgeLabel(label, ...)` for callers that already parsed the label.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - Added the PlayMe episode pill after the quality badges in `CardMetaBadgeRow`, used by both `DownloadCard` (active/pending/paused/failed/cancelled) and `CompletedDownloadCard` (completed), so every task shown in the Downloads tab gets the badge.
+  - When an episode label is present, the meta row switches to compact styling: quality pills shrink from 28dp/12sp to 22dp/10.5sp with tighter padding, action buttons shrink from 40dp to 32dp with icons scaled to 84%, and the row is clipped to its measured width so the pill cannot overlap pause/resume/watch/close/more controls.
+  - Width estimation now reserves space for the episode pill before choosing which quality badges fit.
+- **`app/src/main/java/com/youdrop/app/ui/queue/QueueDrawerModal.kt`**: added the compact episode pill under the title in `ActiveTaskRow`, `CompletedTaskRow`, and `FailedTaskCard`.
+- **Downloaded filename**: intentionally left unchanged per user choice (`Badge only, no rename`).
+- **`app/src/test/java/com/youdrop/app/core/episode/EpisodeLabelTest.kt`**: added coverage for episode markers in titles carrying `360p AV1 65k Opus` quality tags.
+- Verification: `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`. `image_resizer.html` left untouched.

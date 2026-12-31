@@ -72,6 +72,7 @@ import com.youdrop.app.core.extractor.BatchPlaylistItem
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.ui.common.AsyncThumbnailImage
+import com.youdrop.app.ui.common.EpisodeBadge
 import com.youdrop.app.ui.theme.AppTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1072,14 +1073,22 @@ private fun ChannelVideoPickerDialog(
                                             append(" · outside duration filter (tick to include)")
                                         }
                                     }
-                                    Text(
-                                        text = meta,
-                                        fontSize = 11.sp,
-                                        lineHeight = 14.sp,
-                                        color = theme.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        EpisodeBadge(title = item.title)
+                                        Text(
+                                            text = meta,
+                                            fontSize = 11.sp,
+                                            lineHeight = 14.sp,
+                                            color = theme.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             }
                         }

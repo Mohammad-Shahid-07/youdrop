@@ -85,6 +85,7 @@ import com.youdrop.app.core.extractor.ResolvedMediaInfo
 import com.youdrop.app.core.extractor.VideoQualityOption
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.preferences.DownloadDefaults
+import com.youdrop.app.ui.common.EpisodeBadge
 import com.youdrop.app.ui.theme.AppTheme
 import kotlin.math.roundToInt
 
@@ -1013,14 +1014,20 @@ fun SuccessContentView(
                                     overflow = TextOverflow.Ellipsis,
                                     color = theme.textPrimary
                                 )
-                                if (item.durationSeconds > 0) {
-                                    val mins = item.durationSeconds / 60
-                                    val secs = item.durationSeconds % 60
-                                    Text(
-                                        text = String.format("%d:%02d", mins, secs),
-                                        fontSize = 10.sp,
-                                        color = theme.textSecondary
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    EpisodeBadge(title = item.title)
+                                    if (item.durationSeconds > 0) {
+                                        val mins = item.durationSeconds / 60
+                                        val secs = item.durationSeconds % 60
+                                        Text(
+                                            text = String.format("%d:%02d", mins, secs),
+                                            fontSize = 10.sp,
+                                            color = theme.textSecondary
+                                        )
+                                    }
                                 }
                             }
 

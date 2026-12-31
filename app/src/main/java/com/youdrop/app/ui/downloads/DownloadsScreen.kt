@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -76,10 +77,12 @@ import androidx.compose.ui.unit.sp
 import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.diagnostics.DebugReportBuilder
+import com.youdrop.app.core.episode.episodeLabelFor
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.ui.common.AsyncThumbnailImage
+import com.youdrop.app.ui.common.EpisodeBadgeLabel
 import com.youdrop.app.ui.theme.AppTheme
 import com.youdrop.app.ui.theme.AppThemePalette
 import kotlinx.coroutines.delay
@@ -575,14 +578,35 @@ private fun buildCardMetaBadges(
     return items
 }
 
-private fun estimateBadgeRowWidthDp(badges: List<TaskBadgeItem>): Float {
+private fun estimateBadgeRowWidthDp(
+    badges: List<TaskBadgeItem>,
+    compact: Boolean = false
+): Float {
     if (badges.isEmpty()) return 0f
-    val badgesWidth = badges.sumOf { it.text.length * 6.6 + 8.0 }
-    val gaps = (badges.size - 1) * 4.0
-    return (badgesWidth + gaps).toFloat()
+    return if (compact) {
+        val badgesWidth = badges.sumOf { it.text.length * 5.8 + 6.0 }
+        val gaps = (badges.size - 1) * 3.0
+        (badgesWidth + gaps).toFloat()
+    } else {
+        val badgesWidth = badges.sumOf { it.text.length * 6.6 + 8.0 }
+        val gaps = (badges.size - 1) * 4.0
+        (badgesWidth + gaps).toFloat()
+    }
 }
 
-private fun chooseCardMetaBadges(task: DownloadTaskEntity, maxWidthDp: Float): List<TaskBadgeItem> {
+private fun estimateEpisodeBadgeWidthDp(label: String, compact: Boolean = false): Float {
+    if (label.isBlank()) return 0f
+    val charWidth = if (compact) 5.2 else 5.4
+    val horizontalPadding = if (compact) 9.0 else 10.0
+    return (label.length * charWidth + horizontalPadding).toFloat()
+}
+
+private fun chooseCardMetaBadges(
+    task: DownloadTaskEntity,
+    maxWidthDp: Float,
+    episodeLabel: String = "",
+    compact: Boolean = false
+): List<TaskBadgeItem> {
     if (task.isAudioOnly) return buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true)
     val attempts = listOf(
         buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true),
@@ -590,11 +614,20 @@ private fun chooseCardMetaBadges(task: DownloadTaskEntity, maxWidthDp: Float): L
         buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = false),
         buildCardMetaBadges(task, includeVideoCodec = false, includeAudio = false)
     )
-    return attempts.firstOrNull { estimateBadgeRowWidthDp(it) <= maxWidthDp } ?: attempts.last()
+    val gap = if (compact) 3f else 4f
+    val episodeWidth = estimateEpisodeBadgeWidthDp(episodeLabel, compact).let {
+        if (it > 0f) it + gap else 0f
+    }
+    return attempts.firstOrNull {
+        estimateBadgeRowWidthDp(it, compact) + episodeWidth <= maxWidthDp
+    } ?: attempts.last()
 }
 
 @Composable
-private fun OutlinedMetaBadge(item: TaskBadgeItem) {
+private fun OutlinedMetaBadge(
+    item: TaskBadgeItem,
+    compact: Boolean = false
+) {
     val theme = AppTheme.colors
     val (bg, borderColor, textColor) = when (item.tone) {
         MetaBadgeTone.RESOLUTION -> if (theme.isDark) {
@@ -608,19 +641,20 @@ private fun OutlinedMetaBadge(item: TaskBadgeItem) {
             Triple(Color(0xFFF3F4F8), Color(0xFFD4D8E2), Color(0xFF4B5263))
         }
     }
+    val shape = RoundedCornerShape(if (compact) 6.dp else 8.dp)
     Box(
         modifier = Modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .height(if (compact) 22.dp else 28.dp)
+            .clip(shape)
             .background(bg)
-            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
-            .padding(horizontal = 4.dp),
+            .border(1.dp, borderColor, shape)
+            .padding(horizontal = if (compact) 3.dp else 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = item.text,
             color = textColor,
-            fontSize = 12.sp,
+            fontSize = if (compact) 10.5.sp else 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             softWrap = false
@@ -631,19 +665,22 @@ private fun OutlinedMetaBadge(item: TaskBadgeItem) {
 @Composable
 private fun CardMetaBadgeRow(
     task: DownloadTaskEntity,
+    episodeLabel: String,
     modifier: Modifier = Modifier
 ) {
-    BoxWithConstraints(modifier = modifier) {
-        val badges = remember(task, maxWidth.value) {
-            chooseCardMetaBadges(task, maxWidth.value)
+    val compact = episodeLabel.isNotBlank()
+    BoxWithConstraints(modifier = modifier.clipToBounds()) {
+        val badges = remember(task, maxWidth.value, episodeLabel) {
+            chooseCardMetaBadges(task, maxWidth.value, episodeLabel, compact)
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             badges.forEach { badge ->
-                OutlinedMetaBadge(badge)
+                OutlinedMetaBadge(badge, compact)
             }
+            EpisodeBadgeLabel(label = episodeLabel, compact = compact)
         }
     }
 }
@@ -654,11 +691,12 @@ private fun CardActionButton(
     contentDescription: String,
     tint: Color,
     iconSize: Dp,
-    icon: ImageVector
+    icon: ImageVector,
+    buttonSize: Dp = 40.dp
 ) {
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(buttonSize)
             .clip(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
@@ -913,6 +951,10 @@ fun DownloadCard(
     var menuExpanded by remember { mutableStateOf(false) }
     val theme = AppTheme.colors
     val accent = AppTheme.accent
+    val episodeLabel = remember(task.title) { episodeLabelFor(task.title) }
+    val hasEpisodeBadge = episodeLabel.isNotBlank()
+    val actionButtonSize = if (hasEpisodeBadge) 32.dp else 40.dp
+    val actionIconScale = if (hasEpisodeBadge) 0.84f else 1f
 
     val sanitizedSpeed = task.speedText.let { text ->
         when {
@@ -1121,6 +1163,7 @@ fun DownloadCard(
                 ) {
                     CardMetaBadgeRow(
                         task = task,
+                        episodeLabel = episodeLabel,
                         modifier = Modifier
                             .weight(1f)
                             .padding(end = 4.dp)
@@ -1132,22 +1175,25 @@ fun DownloadCard(
                                 onClick = onResume,
                                 contentDescription = "Resume",
                                 tint = pausedText,
-                                iconSize = 22.dp,
-                                icon = Icons.Default.PlayArrow
+                                iconSize = 22.dp * actionIconScale,
+                                icon = Icons.Default.PlayArrow,
+                                buttonSize = actionButtonSize
                             )
                             TaskStatus.FAILED -> CardActionButton(
                                 onClick = onResume,
                                 contentDescription = "Retry",
                                 tint = accent.color,
-                                iconSize = 21.dp,
-                                icon = Icons.Default.Refresh
+                                iconSize = 21.dp * actionIconScale,
+                                icon = Icons.Default.Refresh,
+                                buttonSize = actionButtonSize
                             )
                             else -> CardActionButton(
                                 onClick = onPause,
                                 contentDescription = "Pause",
                                 tint = accent.color,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.Pause
+                                iconSize = 20.dp * actionIconScale,
+                                icon = Icons.Default.Pause,
+                                buttonSize = actionButtonSize
                             )
                         }
 
@@ -1155,16 +1201,18 @@ fun DownloadCard(
                             onClick = onOpenYouTube,
                             contentDescription = "Watch",
                             tint = accent.color,
-                            iconSize = 22.dp,
-                            icon = Icons.Default.SmartDisplay
+                            iconSize = 22.dp * actionIconScale,
+                            icon = Icons.Default.SmartDisplay,
+                            buttonSize = actionButtonSize
                         )
 
                         CardActionButton(
                             onClick = onCancel,
                             contentDescription = "Cancel",
                             tint = theme.textSecondary,
-                            iconSize = 20.dp,
-                            icon = Icons.Default.Close
+                            iconSize = 20.dp * actionIconScale,
+                            icon = Icons.Default.Close,
+                            buttonSize = actionButtonSize
                         )
 
                         Box {
@@ -1172,8 +1220,9 @@ fun DownloadCard(
                                 onClick = { menuExpanded = true },
                                 contentDescription = "More options",
                                 tint = theme.textSecondary,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.MoreVert
+                                iconSize = 20.dp * actionIconScale,
+                                icon = Icons.Default.MoreVert,
+                                buttonSize = actionButtonSize
                             )
                             DropdownMenu(
                                 expanded = menuExpanded,
@@ -1235,6 +1284,10 @@ fun CompletedDownloadCard(
     val theme = AppTheme.colors
     val accent = AppTheme.accent
     var menuExpanded by remember { mutableStateOf(false) }
+    val episodeLabel = remember(task.title) { episodeLabelFor(task.title) }
+    val hasEpisodeBadge = episodeLabel.isNotBlank()
+    val actionButtonSize = if (hasEpisodeBadge) 32.dp else 40.dp
+    val actionIconScale = if (hasEpisodeBadge) 0.84f else 1f
 
     val sizeLabel = when {
         task.totalBytes > 0L -> formatBytes(task.totalBytes)
@@ -1304,6 +1357,7 @@ fun CompletedDownloadCard(
                 ) {
                     CardMetaBadgeRow(
                         task = task,
+                        episodeLabel = episodeLabel,
                         modifier = Modifier
                             .weight(1f)
                             .padding(end = 4.dp)
@@ -1314,30 +1368,34 @@ fun CompletedDownloadCard(
                             onClick = onOpen,
                             contentDescription = "Open file",
                             tint = accent.color,
-                            iconSize = 21.dp,
-                            icon = Icons.Default.FileOpen
+                            iconSize = 21.dp * actionIconScale,
+                            icon = Icons.Default.FileOpen,
+                            buttonSize = actionButtonSize
                         )
                         CardActionButton(
                             onClick = onOpenYouTube,
                             contentDescription = "Watch",
                             tint = accent.color,
-                            iconSize = 22.dp,
-                            icon = Icons.Default.SmartDisplay
+                            iconSize = 22.dp * actionIconScale,
+                            icon = Icons.Default.SmartDisplay,
+                            buttonSize = actionButtonSize
                         )
                         CardActionButton(
                             onClick = onDelete,
                             contentDescription = "Delete",
                             tint = theme.textSecondary,
-                            iconSize = 20.dp,
-                            icon = Icons.Default.Delete
+                            iconSize = 20.dp * actionIconScale,
+                            icon = Icons.Default.Delete,
+                            buttonSize = actionButtonSize
                         )
                         Box {
                             CardActionButton(
                                 onClick = { menuExpanded = true },
                                 contentDescription = "More options",
                                 tint = theme.textSecondary,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.MoreVert
+                                iconSize = 20.dp * actionIconScale,
+                                icon = Icons.Default.MoreVert,
+                                buttonSize = actionButtonSize
                             )
                             DropdownMenu(
                                 expanded = menuExpanded,
