@@ -4049,3 +4049,58 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, `native-code: 'arm64-v8a'`, 65,523,825 bytes, SHA-256 `e52a4b58142e6789086b61f0356f6f34087f9a984dba530569c3a3e8414c63ab`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
 - Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` on pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
 - Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; `image_resizer.html` left untouched.
+
+---
+
+## December 31, 2026: Smooth Drag-Following Sliding Tabs (Fixed Max Height)
+
+### 1. Context
+
+- User reported that tab switching in all pickers felt abrupt/sudden, suggested matching tab heights to the maximum, and asked for a real sliding transition where both tabs are visible half-and-half mid-swipe and release opens the more-open tab.
+- User selected scope: **all pickers, both levels** — classic Video/Audio quality content, futuristic Format/Videos/Options sections, and the futuristic Video/Audio media switch.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/modal/SlidingTabPager.kt`** (new):
+  - `resolveSlidingPagerTarget(offset, velocityX, pageCount, flingThresholdPxPerSec = 900f)`: release snap target; without fling the more-visible page (`roundToInt`) wins; a fast fling advances/retreats one page in the fling direction and clamps to `[0, pageCount - 1]`.
+  - `dampSlidingPagerOffset(rawOffset, pageCount)`: rubber-band damping (0.25x) past the first/last page; raw drag position is tracked separately in the state so reversing from overdrag returns to the edge at full speed.
+  - `SlidingTabPagerState`: snapshot state for `pageCount`, `selectedPage`, continuous `offset`, `isDragging`; `sync` keeps external state changes in sync and cancels active drags; `selectPage` animates taps; `beginDrag`/`dragBy`/`endDrag`/`cancelDrag` drive drag-following and 260ms `FastOutSlowInEasing` snap animation; invokes `onPageSelected` once when the target page changes.
+  - `rememberSlidingTabPagerState(selectedPage, pageCount, onPageSelected)`: remembers state, attaches coroutine scope/callback, syncs via `LaunchedEffect(safePage, pageCount)`.
+  - `SlidingTabPager(state, modifier, userScrollEnabled, pageContent)`: custom `Layout` measuring every page at fixed pager width and natural height (bounded by parent max height), sizing itself to the tallest page, placing pages side by side and translating each with `graphicsLayer { translationX = (index - state.offset) * size.width }` (draw-phase only, no per-frame recomposition), clipped to bounds.
+  - `Modifier.slidingPagerDrag(state, enabled)`: horizontal drag detector after touch slop with 1.15x horizontal-vs-vertical bias; ignores taps, yields when children consume drag changes (vertical scroll, horizontal chip rows, drag handles), consumes drag changes once active, tracks velocity for fling, cancels drag on child takeover or pointer-input cancellation (`finally`), and snaps back if the gesture is interrupted.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticPickerComponents.kt`**:
+  - `FuturisticSheetShell` content lambda is now `@Composable (mediaIsAudio: Boolean, pageIndex: Int) -> Unit`.
+  - Outer media `SlidingTabPager` (Video/Audio) wraps an inner section `SlidingTabPager` (Format/Videos/Options); each section page owns its own `rememberScrollState()` so scroll positions stay stable per page.
+  - Header Column drag drives the media pager (`userScrollEnabled = false` on outer pager so body drags belong to the section pager); section nav bar and body drive the inner section pager.
+  - Header Video/Audio capsule uses a single highlight pill translated by `mediaPagerState.offset`; section nav uses a single sliding indicator translated by `sectionPagerState.offset * (itemWidth + gap)`, both updated in `graphicsLayer`.
+  - Active tab text switches via `derivedStateOf { offset.roundToInt() }` so drags do not trigger per-frame recomposition.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticSingleAndPlaylistSheet.kt`**:
+  - Callers updated to `(mediaIsAudio, pageIndex)`; per-page `pageState = if (mediaIsAudio == state.isAudioOnlyTab) state else state.copy(isAudioOnlyTab = mediaIsAudio)` keeps both media pages showing their own correct Video/Audio content mid-drag even before parent state updates.
+  - Added `batchEstimateFor(audioOnly)` / `batchContainerFor(audioOnly)` so each page renders its own batch estimate/container.
+  - `showAllLanguages` dialog is rendered only from the active media page.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticChannelSheet.kt`**:
+  - Caller updated to `(mediaIsAudio, pageIndex)`; per-page `pageState`, `pageEstimate`, `pageHasMeasured`, `pageContainer` for the Format tab.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Classic `SuccessContentView` replaces `pickerHorizontalSwipe` with `slidingPagerDrag(pagerState)` on the outer content Column.
+  - Section 3 quality content (video grid + codec/merge-audio/batch selectors vs audio grid) is wrapped in a 2-page `SlidingTabPager` inside the existing vertical scroll; batch playlist/location/options/CTA stay fixed below.
+  - Per-page `pageState` and parameterized `calculateVideoSizeText(height, s)` / `mergedSizeFor(option, s)`; capsule taps call `pagerState.selectPage(...)` and highlight uses `derivedStateOf` on offset.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - Classic `ChannelDownloaderContent` replaces `pickerHorizontalSwipe` with `slidingPagerDrag(pagerState, enabled = controlsEnabled)`.
+  - Quality block (video resolution grid + codec + audio format/bitrate + total vs audio format/bitrate + total) wrapped in a 2-page `SlidingTabPager`; range/checkboxes/choose/status/folder/advanced/CTA stay fixed below.
+  - Per-page `pageState`, `pageBatchEstimate`, `pageHasMeasured`, `pageAudioKbps`, `pageAudioCodecLabel`; tab taps call `pagerState.selectPage(...)`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/PickerSwipe.kt`**: removed (no remaining callers; superseded by `SlidingTabPager.kt`).
+- **`app/src/test/java/com/youdrop/app/ui/modal/SlidingTabPagerTest.kt`** (new):
+  - Covers visibility-based snap (including exact 0.5 tie), fast left/right fling, edge clamps, slow drag below fling threshold, overdrag damping, finger-following + overdrag reversal, release callback/selection, and cancelled-drag snap-back.
+
+### 3. Edge Cases Covered
+
+- Taps still work because the drag detector only activates after touch slop and does not consume down/up when no drag starts.
+- Vertical scrolling, horizontally scrollable chip rows, text fields, and batch drag handles win because the detector aborts on consumed changes or vertical dominance.
+- Both pages are always composed/measured, so sheet height equals the tallest tab and never jumps when switching; classic pages measure inside the unbounded vertical scroll while futuristic pages are capped by the remaining sheet height and scroll per page.
+- Mid-animation tab taps and mid-drag external state sync cancel/retarget cleanly; pointer cancellation snaps back to the selected page.
+- `image_resizer.html` left untouched.
+
+### 4. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (54 tests, 0 failures).
+- No live Android device/UI verification available; relies on Gradle compile/tests and code review.

@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -41,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,9 +58,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -75,6 +79,7 @@ import com.youdrop.app.ui.theme.OxaniumFontFamily
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal data class FuturisticPalette(
@@ -203,9 +208,21 @@ internal fun FuturisticSheetShell(
     ctaDanger: Boolean = false,
     onCtaClick: () -> Unit,
     modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
+    content: @Composable (mediaIsAudio: Boolean, pageIndex: Int) -> Unit
 ) {
-    val scrollState = rememberScrollState()
+    val mediaPagerState = rememberSlidingTabPagerState(
+        selectedPage = if (isAudioTab) 1 else 0,
+        pageCount = 2,
+        onPageSelected = { onMediaTabSelected(it == 1) }
+    )
+    val sectionPagerState = rememberSlidingTabPagerState(
+        selectedPage = selectedNavIndex,
+        pageCount = navTabs.size.coerceAtLeast(1),
+        onPageSelected = onNavSelected
+    )
+    val activeMediaIndex by remember {
+        derivedStateOf { mediaPagerState.offset.roundToInt().coerceIn(0, 1) }
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -241,11 +258,7 @@ internal fun FuturisticSheetShell(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .pickerHorizontalSwipe(
-                    enabled = mediaSwitchEnabled,
-                    onSwipeLeft = { if (!isAudioTab) onMediaTabSelected(true) },
-                    onSwipeRight = { if (isAudioTab) onMediaTabSelected(false) }
-                )
+                .slidingPagerDrag(state = mediaPagerState, enabled = mediaSwitchEnabled)
                 .padding(horizontal = 16.dp)
         ) {
             Text(
@@ -272,33 +285,49 @@ internal fun FuturisticSheetShell(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Row(
+                BoxWithConstraints(
                     modifier = Modifier
                         .width(112.dp)
                         .border(1.dp, palette.subtleBorder, RoundedCornerShape(99.dp))
-                        .padding(2.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(2.dp)
                 ) {
-                    listOf(false to "Video", true to "Audio").forEach { (audio, label) ->
-                        val active = isAudioTab == audio
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(99.dp))
-                                .background(if (active) palette.mediaActiveBg else Color.Transparent)
-                                .clickable(enabled = mediaSwitchEnabled) { onMediaTabSelected(audio) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                style = oxStyle(
-                                    size = 12,
-                                    color = if (active) palette.mediaActiveText else palette.textMuted,
-                                    weight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    lineHeight = 14
+                    val itemWidth = maxWidth / 2
+                    Box(
+                        modifier = Modifier
+                            .graphicsLayer {
+                                translationX = mediaPagerState.offset.coerceIn(0f, 1f) * size.width
+                            }
+                            .width(itemWidth)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(palette.mediaActiveBg)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(30.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(false to "Video", true to "Audio").forEach { (audio, label) ->
+                            val active = activeMediaIndex == (if (audio) 1 else 0)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .clickable(enabled = mediaSwitchEnabled) {
+                                        mediaPagerState.selectPage(if (audio) 1 else 0)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = oxStyle(
+                                        size = 12,
+                                        color = if (active) palette.mediaActiveText else palette.textMuted,
+                                        weight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                        lineHeight = 14
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -307,64 +336,89 @@ internal fun FuturisticSheetShell(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Segmented section nav (Format | [Videos · N] | Options · N)
-        Row(
+        // Segmented section nav (Format | [Videos · N] | Options · N) with a sliding indicator
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
+                .slidingPagerDrag(state = sectionPagerState, enabled = navTabs.size > 1)
                 .padding(horizontal = 16.dp)
                 .background(palette.navBg, RoundedCornerShape(14.dp))
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(3.dp)
         ) {
-            navTabs.forEachIndexed { idx, label ->
-                val active = idx == selectedNavIndex
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (active) palette.selectedBg else Color.Transparent)
-                        .then(
-                            if (active) Modifier.border(1.dp, palette.fieldsetBorder, RoundedCornerShape(11.dp))
-                            else Modifier
+            val count = navTabs.size.coerceAtLeast(1)
+            val gap = 4.dp
+            val itemWidth = (maxWidth - gap * (count - 1)) / count
+            val stepPx = with(LocalDensity.current) { (itemWidth + gap).toPx() }
+            val nearestPage by remember(count) {
+                derivedStateOf { sectionPagerState.offset.roundToInt().coerceIn(0, count - 1) }
+            }
+            Box(
+                modifier = Modifier
+                    .graphicsLayer {
+                        translationX = sectionPagerState.offset.coerceIn(0f, (count - 1).toFloat()) * stepPx
+                    }
+                    .width(itemWidth)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(palette.selectedBg)
+                    .border(1.dp, palette.fieldsetBorder, RoundedCornerShape(11.dp))
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().height(38.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap)
+            ) {
+                navTabs.forEachIndexed { idx, label ->
+                    val active = idx == nearestPage
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable { sectionPagerState.selectPage(idx) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = oxStyle(
+                                size = 12,
+                                color = if (active) palette.accent else palette.textMuted,
+                                weight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                lineHeight = 14
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .clickable { onNavSelected(idx) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        style = oxStyle(
-                            size = 12,
-                            color = if (active) palette.accent else palette.textMuted,
-                            weight = if (active) FontWeight.Bold else FontWeight.Normal,
-                            lineHeight = 14
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    }
                 }
             }
         }
 
-        // Scrollable body
-        Column(
+        // Sliding body: Video/Audio media pages wrap the section tabs (Format/Videos/Options)
+        SlidingTabPager(
+            state = mediaPagerState,
             modifier = Modifier
                 .weight(1f, fill = false)
-                .fillMaxWidth()
-                .verticalScroll(scrollState)
-                .pickerHorizontalSwipe(
-                    enabled = navTabs.size > 1,
-                    onSwipeLeft = {
-                        if (selectedNavIndex < navTabs.lastIndex) onNavSelected(selectedNavIndex + 1)
-                    },
-                    onSwipeRight = {
-                        if (selectedNavIndex > 0) onNavSelected(selectedNavIndex - 1)
-                    }
-                )
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            content = content
-        )
+                .fillMaxWidth(),
+            userScrollEnabled = false
+        ) { mediaIndex ->
+            val mediaIsAudio = mediaIndex == 1
+            SlidingTabPager(
+                state = sectionPagerState,
+                modifier = Modifier.fillMaxWidth(),
+                userScrollEnabled = true
+            ) { pageIndex ->
+                val pageScrollState = rememberScrollState()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(pageScrollState)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    content(mediaIsAudio, pageIndex)
+                }
+            }
+        }
 
         // Sticky gradient pill CTA
         Box(

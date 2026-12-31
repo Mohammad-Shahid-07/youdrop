@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +80,7 @@ import com.youdrop.app.ui.theme.AppTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -188,6 +190,14 @@ private fun ChannelDownloaderContent(
     val theme = AppTheme.colors
     val accent = AppTheme.accent
     val scrollState = rememberScrollState()
+    val pagerState = rememberSlidingTabPagerState(
+        selectedPage = if (state.isAudioOnlyTab) 1 else 0,
+        pageCount = 2,
+        onPageSelected = { page -> viewModel.selectTab(page == 1) }
+    )
+    val activeIsAudioTab by remember {
+        derivedStateOf { pagerState.offset.roundToInt() == 1 }
+    }
     val ranged = state.rangedItems()
     val selected = state.selectedItems()
     val toDownload = state.toDownloadItems()
@@ -233,11 +243,7 @@ private fun ChannelDownloaderContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .pickerHorizontalSwipe(
-                enabled = controlsEnabled,
-                onSwipeLeft = { if (!state.isAudioOnlyTab) viewModel.selectTab(true) },
-                onSwipeRight = { if (state.isAudioOnlyTab) viewModel.selectTab(false) }
-            )
+            .slidingPagerDrag(state = pagerState, enabled = controlsEnabled)
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         // Drag handle
@@ -289,12 +295,14 @@ private fun ChannelDownloaderContent(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 listOf(false to "Video", true to "Audio").forEach { (audioTab, label) ->
-                    val active = state.isAudioOnlyTab == audioTab
+                    val active = activeIsAudioTab == audioTab
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(15.dp))
                             .background(if (active) theme.pillBg else Color.Transparent)
-                            .clickable(enabled = controlsEnabled) { viewModel.selectTab(audioTab) }
+                            .clickable(enabled = controlsEnabled) {
+                                pagerState.selectPage(if (audioTab) 1 else 0)
+                            }
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -316,7 +324,27 @@ private fun ChannelDownloaderContent(
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
         ) {
-            if (!state.isAudioOnlyTab) {
+            // 3. Video / Audio quality pager (fixed max height, drag-following)
+            SlidingTabPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth(),
+                userScrollEnabled = false
+            ) { pageIndex ->
+                val pageIsAudio = pageIndex == 1
+                val pageState = if (pageIsAudio == state.isAudioOnlyTab) {
+                    state
+                } else {
+                    state.copy(isAudioOnlyTab = pageIsAudio)
+                }
+                val pageBatchEstimate = pageState.toBatchEstimate()
+                val pageHasMeasured = measuredCount > 0 && state.measureSignature == pageState.qualitySignature
+                val pageAudioKbps = batchAudioTargetKbps(pageState.videoCodec, pageState.audioCodec, pageState.audioQuality)
+                val pageAudioCodecLabel = when (pageState.audioCodec) {
+                    DownloadDefaults.AUDIO_CODEC_AAC -> "AAC"
+                    DownloadDefaults.AUDIO_CODEC_OPUS -> "Opus"
+                    else -> "Best audio"
+                }
+            if (!pageState.isAudioOnlyTab) {
                 // 3-column resolution grid
                 val heights = DownloadDefaults.RESOLUTION_OPTIONS.map { it.first }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -329,15 +357,15 @@ private fun ChannelDownloaderContent(
                                 val estBytes = estimateBatchSize(
                                     height = height,
                                     durationSeconds = selectedDurationSec,
-                                    videoCodec = state.videoCodec,
-                                    audioCodec = state.audioCodec,
-                                    audioQuality = state.audioQuality
+                                    videoCodec = pageState.videoCodec,
+                                    audioCodec = pageState.audioCodec,
+                                    audioQuality = pageState.audioQuality
                                 ).totalBytes
                                 Box(modifier = Modifier.weight(1f)) {
                                     FloatingQualityGridCard(
                                         title = "${height}p",
                                         sizeText = if (toDownload.isNotEmpty()) formatBytes(estBytes) else "",
-                                        isSelected = height == state.resolutionHeight,
+                                        isSelected = height == pageState.resolutionHeight,
                                         onClick = { if (controlsEnabled) viewModel.selectResolution(height) }
                                     )
                                 }
@@ -351,7 +379,7 @@ private fun ChannelDownloaderContent(
                 SelectionChipRow(
                     label = "Video format / codec",
                     options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { SelectionChip(it, it) },
-                    selectedKey = state.videoCodec,
+                    selectedKey = pageState.videoCodec,
                     accentColor = accent.color,
                     onSelected = { if (controlsEnabled && it != null) viewModel.selectVideoCodec(it) }
                 )
@@ -359,22 +387,22 @@ private fun ChannelDownloaderContent(
             }
 
             SelectionChipRow(
-                label = if (state.isAudioOnlyTab) "Audio format" else "Audio format · per video",
+                label = if (pageState.isAudioOnlyTab) "Audio format" else "Audio format · per video",
                 options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
                     SelectionChip(key, label.removePrefix("Audio format: "))
                 },
-                selectedKey = state.audioCodec,
+                selectedKey = pageState.audioCodec,
                 accentColor = accent.color,
                 onSelected = { if (controlsEnabled && it != null) viewModel.selectAudioCodec(it) }
             )
 
             Spacer(modifier = Modifier.height(8.dp))
             SelectionChipRow(
-                label = if (state.isAudioOnlyTab) "Audio bitrate" else "Audio bitrate · per video",
+                label = if (pageState.isAudioOnlyTab) "Audio bitrate" else "Audio bitrate · per video",
                 options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
                     SelectionChip(key, label.removePrefix("Audio bitrate: "))
                 },
-                selectedKey = state.audioQuality,
+                selectedKey = pageState.audioQuality,
                 accentColor = accent.color,
                 onSelected = { if (controlsEnabled && it != null) viewModel.selectAudioQuality(it) }
             )
@@ -382,19 +410,20 @@ private fun ChannelDownloaderContent(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = buildString {
-                    append("Total (${toDownload.size} ${if (state.isAudioOnlyTab) "tracks" else "videos"}): ")
-                    if (hasMeasured) {
+                    append("Total (${toDownload.size} ${if (pageState.isAudioOnlyTab) "tracks" else "videos"}): ")
+                    if (pageHasMeasured) {
                         append("Measured ~${formatBytes(measuredBytes)} ($measuredCount/$measuredTotal)")
-                    } else if (!state.isAudioOnlyTab && batchEstimate.videoBytes > 0L) {
-                        append("Video ${formatBytes(batchEstimate.videoBytes)} + Audio ($audioCodecLabel ${audioKbps}k) ${formatBytes(batchEstimate.audioBytes)} = ${formatBytes(batchEstimate.totalBytes)}")
+                    } else if (!pageState.isAudioOnlyTab && pageBatchEstimate.videoBytes > 0L) {
+                        append("Video ${formatBytes(pageBatchEstimate.videoBytes)} + Audio ($pageAudioCodecLabel ${pageAudioKbps}k) ${formatBytes(pageBatchEstimate.audioBytes)} = ${formatBytes(pageBatchEstimate.totalBytes)}")
                     } else {
-                        append("Audio ($audioCodecLabel ${audioKbps}k) ${formatBytes(batchEstimate.audioBytes)}")
+                        append("Audio ($pageAudioCodecLabel ${pageAudioKbps}k) ${formatBytes(pageBatchEstimate.audioBytes)}")
                     }
-                    append(" · ${state.effectiveOutputContainer.uppercase()}")
+                    append(" · ${pageState.effectiveOutputContainer.uppercase()}")
                 },
                 fontSize = 10.sp,
                 color = theme.textMuted
             )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 

@@ -189,21 +189,17 @@ internal fun FuturisticSingleAndPlaylistSheet(
     }
     val safeNav = selectedNav.coerceIn(0, navTabs.lastIndex)
 
-    fun mergedBytesFor(option: VideoQualityOption?): Long =
-        mergedVideoAudioBytes(option, state.effectiveMergeAudio)
+    fun mergedBytesFor(
+        option: VideoQualityOption?,
+        s: QualityPickerUiState.Success = state
+    ): Long = mergedVideoAudioBytes(option, s.effectiveMergeAudio)
 
     val effectiveBatchAudioCodec = normalizeBatchAudioCodecForHud(state.batchAudioCodec, state.batchVideoCodec)
-    val batchEstimate = remember(
-        isBatch,
-        state.selectedVideoHeight,
-        totalSelectedDurationSec,
-        state.batchVideoCodec,
-        effectiveBatchAudioCodec,
-        state.batchAudioQuality,
-        state.isAudioOnlyTab
-    ) {
-        if (!isBatch) BatchSizeEstimate(0L, 0L)
-        else if (state.isAudioOnlyTab) {
+
+    fun batchEstimateFor(audioOnly: Boolean): BatchSizeEstimate =
+        if (!isBatch) {
+            BatchSizeEstimate(0L, 0L)
+        } else if (audioOnly) {
             val kbps = batchAudioTargetKbps(state.batchVideoCodec, effectiveBatchAudioCodec, state.batchAudioQuality)
             BatchSizeEstimate(0L, (kbps * 1000L * totalSelectedDurationSec) / 8L)
         } else {
@@ -215,12 +211,25 @@ internal fun FuturisticSingleAndPlaylistSheet(
                 audioQuality = state.batchAudioQuality
             )
         }
+
+    fun batchContainerFor(audioOnly: Boolean): String =
+        if (audioOnly) {
+            if (effectiveBatchAudioCodec == DownloadDefaults.AUDIO_CODEC_AAC) "m4a" else "opus"
+        } else {
+            resolveBatchContainer(state.batchVideoCodec, effectiveBatchAudioCodec)
+        }
+    val batchEstimate = remember(
+        isBatch,
+        state.selectedVideoHeight,
+        totalSelectedDurationSec,
+        state.batchVideoCodec,
+        effectiveBatchAudioCodec,
+        state.batchAudioQuality,
+        state.isAudioOnlyTab
+    ) {
+        batchEstimateFor(state.isAudioOnlyTab)
     }
-    val effectiveBatchContainer = if (state.isAudioOnlyTab) {
-        if (effectiveBatchAudioCodec == DownloadDefaults.AUDIO_CODEC_AAC) "m4a" else "opus"
-    } else {
-        resolveBatchContainer(state.batchVideoCodec, effectiveBatchAudioCodec)
-    }
+    val effectiveBatchContainer = batchContainerFor(state.isAudioOnlyTab)
 
     val ctaTitle: String
     val ctaSubtitle: String
@@ -275,10 +284,13 @@ internal fun FuturisticSingleAndPlaylistSheet(
         ctaSubtitle = ctaSubtitle,
         ctaEnabled = ctaEnabled,
         onCtaClick = onStartDownload
-    ) {
+    ) { mediaIsAudio, pageIndex ->
+        val pageState = if (mediaIsAudio == state.isAudioOnlyTab) state else state.copy(isAudioOnlyTab = mediaIsAudio)
+        val pageBatchEstimate = batchEstimateFor(pageState.isAudioOnlyTab)
+        val pageBatchContainer = batchContainerFor(pageState.isAudioOnlyTab)
         when {
             // Options tab (last index on both single & playlist)
-            safeNav == navTabs.lastIndex -> {
+            pageIndex == navTabs.lastIndex -> {
                 val tiles = buildStandardOptionTiles(
                     isBatch = isBatch,
                     hasSponsors = hasSponsors,
@@ -305,10 +317,10 @@ internal fun FuturisticSingleAndPlaylistSheet(
             }
 
             // Playlist Videos tab
-            isBatch && safeNav == 1 -> {
+            isBatch && pageIndex == 1 -> {
                 FuturisticPlaylistVideosTab(
                     palette = palette,
-                    state = state,
+                    state = pageState,
                     onRangeChanged = onBatchRangeChanged,
                     onToggleItem = onToggleBatchItem,
                     onToggleSelectAll = onToggleSelectAll,
@@ -326,9 +338,9 @@ internal fun FuturisticSingleAndPlaylistSheet(
                 val batchAudioLabel = if (effectiveBatchAudioCodec == DownloadDefaults.AUDIO_CODEC_AAC) "AAC" else "Opus"
                 val batchKbps = batchAudioTargetKbps(state.batchVideoCodec, effectiveBatchAudioCodec, state.batchAudioQuality)
 
-                if (!state.isAudioOnlyTab) {
+                if (!pageState.isAudioOnlyTab) {
                     val sizes = heights.associateWith { h ->
-                        estimateBatchSize(h, totalSelectedDurationSec, state.batchVideoCodec, effectiveBatchAudioCodec, state.batchAudioQuality).totalBytes
+                        estimateBatchSize(h, totalSelectedDurationSec, pageState.batchVideoCodec, effectiveBatchAudioCodec, pageState.batchAudioQuality).totalBytes
                     }
                     val maxBytes = (sizes.values.maxOrNull() ?: 1L).coerceAtLeast(1L)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -344,7 +356,7 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                         title = "${h}p",
                                         sizeText = formatBytes(b),
                                         barFraction = b.toFloat() / maxBytes.toFloat(),
-                                        isSelected = h == state.selectedVideoHeight,
+                                        isSelected = h == pageState.selectedVideoHeight,
                                         onClick = { onVideoHeightSelected(h) },
                                         modifier = Modifier.weight(1f)
                                     )
@@ -358,12 +370,12 @@ internal fun FuturisticSingleAndPlaylistSheet(
                         palette = palette,
                         label = "Video codec",
                         options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { it to it },
-                        selectedKey = state.batchVideoCodec,
+                        selectedKey = pageState.batchVideoCodec,
                         onSelected = onBatchVideoCodecSelected
                     )
 
                     Text(
-                        text = "Selected: ${state.batchVideoCodec} · ${effectiveBatchContainer.uppercase()} · ${state.selectedBatchUrls.size} videos · ${formatBytes(batchEstimate.totalBytes)}",
+                        text = "Selected: ${pageState.batchVideoCodec} · ${pageBatchContainer.uppercase()} · ${pageState.selectedBatchUrls.size} videos · ${formatBytes(pageBatchEstimate.totalBytes)}",
                         style = oxStyle(10.5.toInt(), palette.textMuted, FontWeight.Normal, 14)
                     )
                 }
@@ -382,18 +394,18 @@ internal fun FuturisticSingleAndPlaylistSheet(
 
                 FuturisticEqualizerBitrateRow(
                     palette = palette,
-                    selectedQuality = state.batchAudioQuality,
+                    selectedQuality = pageState.batchAudioQuality,
                     onSelected = onBatchAudioQualitySelected
                 )
 
                 FuturisticStackedSizeBar(
                     palette = palette,
-                    videoBytes = if (state.isAudioOnlyTab) 0L else batchEstimate.videoBytes,
-                    audioBytes = batchEstimate.audioBytes,
-                    centeredSummary = if (state.isAudioOnlyTab) {
-                        "Total (${state.selectedBatchUrls.size} videos): $batchAudioLabel ${batchKbps}k · ${formatBytes(batchEstimate.audioBytes)} · saved as ${effectiveBatchContainer.uppercase()}"
+                    videoBytes = if (pageState.isAudioOnlyTab) 0L else pageBatchEstimate.videoBytes,
+                    audioBytes = pageBatchEstimate.audioBytes,
+                    centeredSummary = if (pageState.isAudioOnlyTab) {
+                        "Total (${pageState.selectedBatchUrls.size} videos): $batchAudioLabel ${batchKbps}k · ${formatBytes(pageBatchEstimate.audioBytes)} · saved as ${pageBatchContainer.uppercase()}"
                     } else {
-                        "Total (${state.selectedBatchUrls.size} videos): Video ${formatBytes(batchEstimate.videoBytes)} + Audio ($batchAudioLabel ${batchKbps}k) ${formatBytes(batchEstimate.audioBytes)} = ${formatBytes(batchEstimate.totalBytes)} · saved as ${effectiveBatchContainer.uppercase()}"
+                        "Total (${pageState.selectedBatchUrls.size} videos): Video ${formatBytes(pageBatchEstimate.videoBytes)} + Audio ($batchAudioLabel ${batchKbps}k) ${formatBytes(pageBatchEstimate.audioBytes)} = ${formatBytes(pageBatchEstimate.totalBytes)} · saved as ${pageBatchContainer.uppercase()}"
                     }
                 )
             }
@@ -401,15 +413,15 @@ internal fun FuturisticSingleAndPlaylistSheet(
             // Format tab — Single Video (Video mode & Audio mode)
             else -> {
                 val audioGroups = remember(info.audioOptions) { buildAudioTrackGroups(info.audioOptions) }
-                val activeAudioStream = if (state.isAudioOnlyTab) state.effectiveAudioOnlyStream else state.effectiveMergeAudio
+                val activeAudioStream = if (pageState.isAudioOnlyTab) pageState.effectiveAudioOnlyStream else pageState.effectiveMergeAudio
                 val activeGroup = audioGroups.firstOrNull { g -> g.streams.any { it.streamKey == activeAudioStream?.streamKey } }
                     ?: audioGroups.firstOrNull()
                 val applyStream: (AudioQualityOption) -> Unit = { stream ->
-                    if (state.isAudioOnlyTab) onAudioSelected(stream.streamKey)
+                    if (pageState.isAudioOnlyTab) onAudioSelected(stream.streamKey)
                     else onMergeAudioStreamSelected(stream.streamKey)
                 }
 
-                if (!state.isAudioOnlyTab) {
+                if (!pageState.isAudioOnlyTab) {
                     val heights = remember(info.videoOptions) {
                         info.videoOptions.map { it.height }.distinct().sortedDescending()
                     }
@@ -417,9 +429,9 @@ internal fun FuturisticSingleAndPlaylistSheet(
                         estimateSingleVideoSizeBytes(
                             info = info,
                             height = h,
-                            selectedOption = state.selectedVideoOption,
+                            selectedOption = pageState.selectedVideoOption,
                             durationSeconds = totalSelectedDurationSec,
-                            mergeAudio = state.effectiveMergeAudio
+                            mergeAudio = pageState.effectiveMergeAudio
                         )
                     }
                     val maxBytes = (sizes.values.maxOrNull() ?: 1L).coerceAtLeast(1L)
@@ -437,7 +449,7 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                         title = "${h}p",
                                         sizeText = formatBytes(b),
                                         barFraction = b.toFloat() / maxBytes.toFloat(),
-                                        isSelected = h == state.selectedVideoHeight,
+                                        isSelected = h == pageState.selectedVideoHeight,
                                         onClick = { onVideoHeightSelected(h) },
                                         modifier = Modifier.weight(1f)
                                     )
@@ -448,8 +460,8 @@ internal fun FuturisticSingleAndPlaylistSheet(
                     }
 
                     // Video format / codec fieldset
-                    val variants = remember(info.videoOptions, state.selectedVideoHeight) {
-                        info.videoOptions.filter { it.height == state.selectedVideoHeight }
+                    val variants = remember(info.videoOptions, pageState.selectedVideoHeight) {
+                        info.videoOptions.filter { it.height == pageState.selectedVideoHeight }
                     }
                     if (variants.isNotEmpty()) {
                         FuturisticFieldsetBox(
@@ -464,12 +476,12 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     row.forEach { variant ->
-                                        val isSel = state.selectedVideoOption?.let {
+                                        val isSel = pageState.selectedVideoOption?.let {
                                             it.vcodec == variant.vcodec && it.fps == variant.fps &&
                                                 it.container == variant.container && it.directStreamUrl == variant.directStreamUrl
                                         } ?: (variant == variants.first())
                                         val fpsTag = if (variant.fps >= 50) " 60" else ""
-                                        val sz = formatBytes(mergedBytesFor(variant))
+                                        val sz = formatBytes(mergedBytesFor(variant, pageState))
                                         Column(
                                             modifier = Modifier
                                                 .weight(1f)
@@ -503,10 +515,10 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                     repeat(3 - row.size) { Spacer(modifier = Modifier.weight(1f)) }
                                 }
                             }
-                            state.selectedVideoOption?.let { sel ->
+                            pageState.selectedVideoOption?.let { sel ->
                                 Spacer(modifier = Modifier.height(7.dp))
                                 Text(
-                                    text = "Selected: ${sel.vcodec} · ${state.effectiveOutputContainer.uppercase()} · ${sel.fps}fps · ${formatBytes(mergedBytesFor(sel))}",
+                                    text = "Selected: ${sel.vcodec} · ${pageState.effectiveOutputContainer.uppercase()} · ${sel.fps}fps · ${formatBytes(mergedBytesFor(sel, pageState))}",
                                     style = TextStyle(
                                         fontFamily = OxaniumFontFamily,
                                         fontSize = 10.5.sp,
@@ -521,7 +533,7 @@ internal fun FuturisticSingleAndPlaylistSheet(
                 }
 
                 // Audio selectors (language + codec + 2-column quality box — identical box style on Video & Audio tabs per A4!)
-                val videoIsMuxed = !state.isAudioOnlyTab && state.selectedVideoOption?.isMuxed == true
+                val videoIsMuxed = !pageState.isAudioOnlyTab && pageState.selectedVideoOption?.isMuxed == true
                 if (videoIsMuxed) {
                     FuturisticNoticeCard(
                         palette = palette,
@@ -686,21 +698,21 @@ internal fun FuturisticSingleAndPlaylistSheet(
                         if (it.bitrateKbps > 0) "$c ${it.bitrateKbps}k" else c
                     } ?: ""
                     val aBytes = activeAudioStream?.estimatedBytes ?: 0L
-                    val vBytes = if (state.isAudioOnlyTab) 0L else (state.selectedVideoOption?.videoOnlyBytes ?: 0L)
+                    val vBytes = if (pageState.isAudioOnlyTab) 0L else (pageState.selectedVideoOption?.videoOnlyBytes ?: 0L)
                     FuturisticStackedSizeBar(
                         palette = palette,
                         videoBytes = vBytes,
                         audioBytes = aBytes,
-                        centeredSummary = if (state.isAudioOnlyTab) {
-                            "$aLabel · ${formatBytes(aBytes)} · saved as ${(activeAudioStream?.extension ?: state.selectedAudioExtension).uppercase()}"
+                        centeredSummary = if (pageState.isAudioOnlyTab) {
+                            "$aLabel · ${formatBytes(aBytes)} · saved as ${(activeAudioStream?.extension ?: pageState.selectedAudioExtension).uppercase()}"
                         } else {
-                            "Video ${formatBytes(vBytes)} + $aLabel · ${formatBytes(aBytes)} = ${formatBytes(vBytes + aBytes)} · saved as ${state.effectiveOutputContainer.uppercase()}"
+                            "Video ${formatBytes(vBytes)} + $aLabel · ${formatBytes(aBytes)} = ${formatBytes(vBytes + aBytes)} · saved as ${pageState.effectiveOutputContainer.uppercase()}"
                         }
                     )
                 }
 
-                // In-sheet "All languages" picker dialog
-                if (showAllLanguages) {
+                // In-sheet "All languages" picker dialog (only render once, from the active media page)
+                if (showAllLanguages && mediaIsAudio == state.isAudioOnlyTab) {
                     Dialog(
                         onDismissRequest = { showAllLanguages = false },
                         properties = DialogProperties(usePlatformDefaultWidth = false)

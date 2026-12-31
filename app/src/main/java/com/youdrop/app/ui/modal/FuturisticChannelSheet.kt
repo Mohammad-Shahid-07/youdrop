@@ -146,8 +146,9 @@ internal fun FuturisticChannelSheet(
         ctaEnabled = state.isScrolling || canQueue,
         ctaDanger = state.isScrolling,
         onCtaClick = if (state.isScrolling) onStopScroll else onQueueRequested
-    ) {
-        when (selectedNav) {
+    ) { mediaIsAudio, pageIndex ->
+        val pageState = if (mediaIsAudio == state.isAudioOnlyTab) state else state.copy(isAudioOnlyTab = mediaIsAudio)
+        when (pageIndex) {
             // Options tab
             2 -> {
                 val tiles = buildStandardOptionTiles(
@@ -374,10 +375,26 @@ internal fun FuturisticChannelSheet(
 
             // Format tab (2-col compact resolution grid + codec/audio pills + 5-bar equalizer)
             else -> {
-                if (!state.isAudioOnlyTab) {
+                val pageEstimate = remember(
+                    pageState.isAudioOnlyTab,
+                    state.resolutionHeight,
+                    selectedDurationSec,
+                    state.videoCodec,
+                    effectiveAudioCodec,
+                    state.audioQuality
+                ) {
+                    if (pageState.isAudioOnlyTab) {
+                        BatchSizeEstimate(0L, (audioKbps * 1000L * selectedDurationSec) / 8L)
+                    } else {
+                        estimateBatchSize(state.resolutionHeight, selectedDurationSec, state.videoCodec, effectiveAudioCodec, state.audioQuality)
+                    }
+                }
+                val pageHasMeasured = measuredCount > 0 && state.measureSignature == pageState.qualitySignature
+                val pageContainer = pageState.effectiveOutputContainer
+                if (!pageState.isAudioOnlyTab) {
                     val heights = remember { DownloadDefaults.RESOLUTION_OPTIONS.map { it.first } }
                     val sizes = heights.associateWith { h ->
-                        estimateBatchSize(h, selectedDurationSec, state.videoCodec, effectiveAudioCodec, state.audioQuality).totalBytes
+                        estimateBatchSize(h, selectedDurationSec, pageState.videoCodec, effectiveAudioCodec, pageState.audioQuality).totalBytes
                     }
                     val maxBytes = (sizes.values.maxOrNull() ?: 1L).coerceAtLeast(1L)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -393,7 +410,7 @@ internal fun FuturisticChannelSheet(
                                         title = "${h}p",
                                         sizeText = if (toDownload.isNotEmpty()) formatBytes(b) else "",
                                         barFraction = b.toFloat() / maxBytes.toFloat(),
-                                        isSelected = h == state.resolutionHeight,
+                                        isSelected = h == pageState.resolutionHeight,
                                         enabled = controlsEnabled,
                                         onClick = { viewModel.selectResolution(h) },
                                         modifier = Modifier.weight(1f)
@@ -408,7 +425,7 @@ internal fun FuturisticChannelSheet(
                         palette = palette,
                         label = "Video codec",
                         options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { it to it },
-                        selectedKey = state.videoCodec,
+                        selectedKey = pageState.videoCodec,
                         enabled = controlsEnabled,
                         onSelected = viewModel::selectVideoCodec
                     )
@@ -428,32 +445,32 @@ internal fun FuturisticChannelSheet(
 
                 FuturisticEqualizerBitrateRow(
                     palette = palette,
-                    selectedQuality = state.audioQuality,
+                    selectedQuality = pageState.audioQuality,
                     enabled = controlsEnabled,
                     onSelected = viewModel::selectAudioQuality
                 )
 
-                if (state.isAudioOnlyTab) {
+                if (pageState.isAudioOnlyTab) {
                     FuturisticStackedSizeBar(
                         palette = palette,
                         videoBytes = 0L,
-                        audioBytes = effectiveEstimate.audioBytes,
-                        centeredSummary = if (hasMeasured) {
-                            "Exact size (${toDownload.size} tracks): ~${formatBytes(measuredBytes)} · saved as ${effectiveContainer.uppercase()}"
+                        audioBytes = pageEstimate.audioBytes,
+                        centeredSummary = if (pageHasMeasured) {
+                            "Exact size (${toDownload.size} tracks): ~${formatBytes(measuredBytes)} · saved as ${pageContainer.uppercase()}"
                         } else {
-                            "Total (${toDownload.size} tracks): $audioCodecLabel ${audioKbps}k · ${formatBytes(effectiveEstimate.audioBytes)} · saved as ${effectiveContainer.uppercase()}"
+                            "Total (${toDownload.size} tracks): $audioCodecLabel ${audioKbps}k · ${formatBytes(pageEstimate.audioBytes)} · saved as ${pageContainer.uppercase()}"
                         }
                     )
                 } else {
                     FuturisticStackedSizeBar(
                         palette = palette,
-                        videoBytes = effectiveEstimate.videoBytes,
-                        audioBytes = effectiveEstimate.audioBytes,
-                        leftLabel = "Video ${formatBytes(effectiveEstimate.videoBytes)}",
-                        rightLabel = if (hasMeasured) {
+                        videoBytes = pageEstimate.videoBytes,
+                        audioBytes = pageEstimate.audioBytes,
+                        leftLabel = "Video ${formatBytes(pageEstimate.videoBytes)}",
+                        rightLabel = if (pageHasMeasured) {
                             "Exact ~${formatBytes(measuredBytes)}"
                         } else {
-                            "Audio ($audioCodecLabel ${audioKbps}k) ${formatBytes(effectiveEstimate.audioBytes)}"
+                            "Audio ($audioCodecLabel ${audioKbps}k) ${formatBytes(pageEstimate.audioBytes)}"
                         }
                     )
                 }

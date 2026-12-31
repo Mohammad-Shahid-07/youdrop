@@ -63,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -386,6 +387,14 @@ fun SuccessContentView(
     var draggingTargetIndex by remember { mutableIntStateOf(-1) }
     val haptics = LocalHapticFeedback.current
     val mainScrollState = rememberScrollState()
+    val pagerState = rememberSlidingTabPagerState(
+        selectedPage = if (state.isAudioOnlyTab) 1 else 0,
+        pageCount = 2,
+        onPageSelected = { page -> onTabSelected(page == 1) }
+    )
+    val activeIsAudioTab by remember {
+        derivedStateOf { pagerState.offset.roundToInt() == 1 }
+    }
 
     val selectedPlaylistItems = if (isBatch) {
         state.orderedBatchItems.filter { state.selectedBatchUrls.contains(it.url) }
@@ -397,14 +406,17 @@ fun SuccessContentView(
         info.durationSeconds.takeIf { it > 0 } ?: 180L
     }
 
-    fun calculateVideoSizeText(height: Int): String {
+    fun calculateVideoSizeText(
+        height: Int,
+        s: QualityPickerUiState.Success = state
+    ): String {
         if (!isBatch) {
             val bytes = estimateSingleVideoSizeBytes(
                 info = info,
                 height = height,
-                selectedOption = state.selectedVideoOption,
+                selectedOption = s.selectedVideoOption,
                 durationSeconds = totalSelectedDurationSec,
-                mergeAudio = state.effectiveMergeAudio
+                mergeAudio = s.effectiveMergeAudio
             )
             return formatBytes(bytes)
         } else {
@@ -412,9 +424,9 @@ fun SuccessContentView(
                 estimateBatchSize(
                     height = height,
                     durationSeconds = totalSelectedDurationSec,
-                    videoCodec = state.batchVideoCodec,
-                    audioCodec = normalizeBatchAudioCodecForHud(state.batchAudioCodec, state.batchVideoCodec),
-                    audioQuality = state.batchAudioQuality
+                    videoCodec = s.batchVideoCodec,
+                    audioCodec = normalizeBatchAudioCodecForHud(s.batchAudioCodec, s.batchVideoCodec),
+                    audioQuality = s.batchAudioQuality
                 ).totalBytes
             )
         }
@@ -441,18 +453,18 @@ fun SuccessContentView(
      * actually be muxed. Progressive formats already contain their audio, so they are used as-is.
      * This is what makes the number change the moment a different audio track is picked.
      */
-    fun mergedSizeFor(option: VideoQualityOption?): String {
+    fun mergedSizeFor(
+        option: VideoQualityOption?,
+        s: QualityPickerUiState.Success = state
+    ): String {
         if (option == null) return ""
-        return formatBytes(mergedVideoAudioBytes(option, state.effectiveMergeAudio))
+        return formatBytes(mergedVideoAudioBytes(option, s.effectiveMergeAudio))
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .pickerHorizontalSwipe(
-                onSwipeLeft = { if (!state.isAudioOnlyTab) onTabSelected(true) },
-                onSwipeRight = { if (state.isAudioOnlyTab) onTabSelected(false) }
-            )
+            .slidingPagerDrag(state = pagerState)
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         // 1. Subtle top drag handle
@@ -504,30 +516,30 @@ fun SuccessContentView(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(15.dp))
-                        .background(if (!state.isAudioOnlyTab) theme.pillBg else Color.Transparent)
-                        .clickable { onTabSelected(false) }
+                        .background(if (!activeIsAudioTab) theme.pillBg else Color.Transparent)
+                        .clickable { pagerState.selectPage(0) }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = "Video",
                         fontSize = 12.sp,
-                        fontWeight = if (!state.isAudioOnlyTab) FontWeight.Bold else FontWeight.Medium,
-                        color = if (!state.isAudioOnlyTab) accent.color else theme.textSecondary
+                        fontWeight = if (!activeIsAudioTab) FontWeight.Bold else FontWeight.Medium,
+                        color = if (!activeIsAudioTab) accent.color else theme.textSecondary
                     )
                 }
 
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(15.dp))
-                        .background(if (state.isAudioOnlyTab) theme.pillBg else Color.Transparent)
-                        .clickable { onTabSelected(true) }
+                        .background(if (activeIsAudioTab) theme.pillBg else Color.Transparent)
+                        .clickable { pagerState.selectPage(1) }
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = "Audio",
                         fontSize = 12.sp,
-                        fontWeight = if (state.isAudioOnlyTab) FontWeight.Bold else FontWeight.Medium,
-                        color = if (state.isAudioOnlyTab) accent.color else theme.textSecondary
+                        fontWeight = if (activeIsAudioTab) FontWeight.Bold else FontWeight.Medium,
+                        color = if (activeIsAudioTab) accent.color else theme.textSecondary
                     )
                 }
             }
@@ -542,8 +554,19 @@ fun SuccessContentView(
                 .fillMaxWidth()
                 .verticalScroll(mainScrollState, enabled = draggingItemUrl == null)
         ) {
-            // 3. 3-Column Quality Selector Grid with Dynamic Sizes
-            if (!state.isAudioOnlyTab) {
+            // 3. Video / Audio quality pager (fixed max height, drag-following)
+            SlidingTabPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxWidth(),
+                userScrollEnabled = false
+            ) { pageIndex ->
+                val pageIsAudio = pageIndex == 1
+                val pageState = if (pageIsAudio == state.isAudioOnlyTab) {
+                    state
+                } else {
+                    state.copy(isAudioOnlyTab = pageIsAudio)
+                }
+            if (!pageState.isAudioOnlyTab) {
                 val distinctHeights = remember(info.videoOptions) {
                     info.videoOptions.map { it.height }.distinct().sortedDescending()
                 }
@@ -557,8 +580,8 @@ fun SuccessContentView(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             rowHeights.forEach { height ->
-                                val isSelected = height == state.selectedVideoHeight
-                                val sizeLabel = calculateVideoSizeText(height)
+                                val isSelected = height == pageState.selectedVideoHeight
+                                val sizeLabel = calculateVideoSizeText(height, pageState)
                                 val qualityBadge = when (height) {
                                     2160 -> "4K UHD"
                                     1440 -> "2K QHD"
@@ -592,8 +615,8 @@ fun SuccessContentView(
 
                 // Sleek Dynamic Codec Sub-Pill Row for Selected Resolution (Approach A)
                 if (!isBatch) {
-                    val variantsForSelected = remember(info.videoOptions, state.selectedVideoHeight) {
-                        info.videoOptions.filter { it.height == state.selectedVideoHeight }
+                    val variantsForSelected = remember(info.videoOptions, pageState.selectedVideoHeight) {
+                        info.videoOptions.filter { it.height == pageState.selectedVideoHeight }
                     }
                     if (variantsForSelected.size > 1) {
                         Spacer(modifier = Modifier.height(10.dp))
@@ -626,13 +649,13 @@ fun SuccessContentView(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             variantsForSelected.forEach { variant ->
-                                val isVariantSelected = state.selectedVideoOption?.let {
+                                val isVariantSelected = pageState.selectedVideoOption?.let {
                                     it.vcodec == variant.vcodec && it.fps == variant.fps && it.container == variant.container && it.directStreamUrl == variant.directStreamUrl
                                 } ?: (variant == variantsForSelected.first())
 
                                 val fpsTag = if (variant.fps >= 50) " 60fps" else ""
                                 val variantTitle = "${variant.vcodec}$fpsTag · ${variant.container.uppercase()}"
-                                val variantSize = mergedSizeFor(variant)
+                                val variantSize = mergedSizeFor(variant, pageState)
 
                                 Surface(
                                     modifier = Modifier
@@ -680,12 +703,12 @@ fun SuccessContentView(
                 }
 
                 if (!isBatch) {
-                    val selectedFormat = state.selectedVideoOption
+                    val selectedFormat = pageState.selectedVideoOption
                     if (selectedFormat != null) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        val selectedSize = mergedSizeFor(selectedFormat)
+                        val selectedSize = mergedSizeFor(selectedFormat, pageState)
                         Text(
-                            text = "Selected: ${selectedFormat.vcodec} · ${state.effectiveOutputContainer.uppercase()} · " +
+                            text = "Selected: ${selectedFormat.vcodec} · ${pageState.effectiveOutputContainer.uppercase()} · " +
                                 "${selectedFormat.fps}fps" +
                                 selectedSize.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty(),
                             fontSize = 10.sp,
@@ -698,7 +721,7 @@ fun SuccessContentView(
                     val audioStreams = remember(info.audioOptions) {
                         sortAudioStreams(info.audioOptions.distinctBy { it.streamKey })
                     }
-                    val videoIsMuxed = state.selectedVideoOption?.isMuxed == true
+                    val videoIsMuxed = pageState.selectedVideoOption?.isMuxed == true
 
                     if (videoIsMuxed) {
                         Spacer(modifier = Modifier.height(10.dp))
@@ -731,27 +754,27 @@ fun SuccessContentView(
                                             title = audioStreamChipLabel(stream, audioStreams)
                                         )
                                     },
-                                selectedKey = state.selectedMergeAudioStreamKey,
+                                selectedKey = pageState.selectedMergeAudioStreamKey,
                                 accentColor = accent.color,
                                 onSelected = onMergeAudioStreamSelected
                             )
                         }
 
                         // Live result line: proves the pick was applied and states the real final size.
-                        val effectiveAudio = state.effectiveMergeAudio
+                        val effectiveAudio = pageState.effectiveMergeAudio
                         if (effectiveAudio != null) {
                             Spacer(modifier = Modifier.height(6.dp))
-                            val isAuto = state.selectedMergeAudioStreamKey == null
+                            val isAuto = pageState.selectedMergeAudioStreamKey == null
                             val audioLabel = audioStreamChipLabel(effectiveAudio, audioStreams)
                                 .let { if (isAuto) "$it (auto)" else it }
-                            val videoBytes = state.selectedVideoOption?.videoOnlyBytes ?: 0L
-                            val totalBytes = state.mergedSizeBytes
+                            val videoBytes = pageState.selectedVideoOption?.videoOnlyBytes ?: 0L
+                            val totalBytes = pageState.mergedSizeBytes
                             Text(
                                 text = buildString {
                                     if (videoBytes > 0L) append("Video ${formatBytes(videoBytes)} + ")
                                     append(audioLabel)
                                     if (totalBytes > 0L) append(" = ${formatBytes(totalBytes)}")
-                                    append(" · saved as ${state.effectiveOutputContainer.uppercase()}")
+                                    append(" · saved as ${pageState.effectiveOutputContainer.uppercase()}")
                                 },
                                 fontSize = 9.5.sp,
                                 color = theme.textMuted
@@ -763,25 +786,25 @@ fun SuccessContentView(
                     // preferences — but with the same rows, summary and result line as a single
                     // video, so the flow never feels like a different product.
                     val batchEstimate = estimateBatchSize(
-                        height = state.selectedVideoHeight,
+                        height = pageState.selectedVideoHeight,
                         durationSeconds = totalSelectedDurationSec,
-                        videoCodec = state.batchVideoCodec,
-                        audioCodec = state.batchAudioCodec,
-                        audioQuality = state.batchAudioQuality
+                        videoCodec = pageState.batchVideoCodec,
+                        audioCodec = pageState.batchAudioCodec,
+                        audioQuality = pageState.batchAudioQuality
                     )
-                    val batchAudioCodecLabel = when (state.batchAudioCodec) {
+                    val batchAudioCodecLabel = when (pageState.batchAudioCodec) {
                         DownloadDefaults.AUDIO_CODEC_AAC -> "AAC"
                         DownloadDefaults.AUDIO_CODEC_OPUS -> "Opus"
                         else -> "Best audio"
                     }
                     val batchAudioLabel = "$batchAudioCodecLabel " +
-                        "${batchAudioTargetKbps(state.batchVideoCodec, state.batchAudioCodec, state.batchAudioQuality)}k"
+                        "${batchAudioTargetKbps(pageState.batchVideoCodec, pageState.batchAudioCodec, pageState.batchAudioQuality)}k"
 
                     Spacer(modifier = Modifier.height(10.dp))
                     SelectionChipRow(
                         label = "Video format / codec",
                         options = DownloadDefaults.VIDEO_CODEC_OPTIONS.map { SelectionChip(it, it) },
-                        selectedKey = state.batchVideoCodec,
+                        selectedKey = pageState.batchVideoCodec,
                         accentColor = accent.color,
                         onSelected = { codec -> codec?.let(onBatchVideoCodecSelected) }
                     )
@@ -789,8 +812,8 @@ fun SuccessContentView(
                     Spacer(modifier = Modifier.height(8.dp))
                     val batchSizeText = formatBytes(batchEstimate.totalBytes).takeIf { it.isNotBlank() }
                     Text(
-                        text = "Selected: ${state.batchVideoCodec} · ${state.effectiveOutputContainer.uppercase()}" +
-                            " · ${state.selectedBatchUrls.size} videos" +
+                        text = "Selected: ${pageState.batchVideoCodec} · ${pageState.effectiveOutputContainer.uppercase()}" +
+                            " · ${pageState.selectedBatchUrls.size} videos" +
                             (batchSizeText?.let { " · $it" } ?: ""),
                         fontSize = 10.sp,
                         color = theme.textMuted
@@ -802,7 +825,7 @@ fun SuccessContentView(
                         options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
                             SelectionChip(key, label.removePrefix("Audio format: "))
                         },
-                        selectedKey = state.batchAudioCodec,
+                        selectedKey = pageState.batchAudioCodec,
                         accentColor = accent.color,
                         onSelected = { codec -> codec?.let(onBatchAudioCodecSelected) }
                     )
@@ -813,7 +836,7 @@ fun SuccessContentView(
                         options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
                             SelectionChip(key, label.removePrefix("Audio bitrate: "))
                         },
-                        selectedKey = state.batchAudioQuality,
+                        selectedKey = pageState.batchAudioQuality,
                         accentColor = accent.color,
                         onSelected = { quality -> quality?.let(onBatchAudioQualitySelected) }
                     )
@@ -821,12 +844,12 @@ fun SuccessContentView(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = buildString {
-                            append("Total (${state.selectedBatchUrls.size} videos): ")
+                            append("Total (${pageState.selectedBatchUrls.size} videos): ")
                             if (batchEstimate.videoBytes > 0L) append("Video ${formatBytes(batchEstimate.videoBytes)} + ")
                             append("Audio ($batchAudioLabel)")
                             if (batchEstimate.audioBytes > 0L) append(" ${formatBytes(batchEstimate.audioBytes)}")
                             if (batchEstimate.totalBytes > 0L) append(" = ${formatBytes(batchEstimate.totalBytes)}")
-                            append(" · saved as ${state.effectiveOutputContainer.uppercase()}")
+                            append(" · saved as ${pageState.effectiveOutputContainer.uppercase()}")
                         },
                         fontSize = 9.5.sp,
                         color = theme.textMuted
@@ -847,10 +870,10 @@ fun SuccessContentView(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         rowOptions.forEach { audio ->
-                            val isSelected = state.selectedAudioStreamKey
+                            val isSelected = pageState.selectedAudioStreamKey
                                 ?.let { it == audio.streamKey }
-                                ?: (audio.extension == state.selectedAudioExtension &&
-                                    audio.bitrateKbps == state.selectedAudioBitrateKbps)
+                                ?: (audio.extension == pageState.selectedAudioExtension &&
+                                    audio.bitrateKbps == pageState.selectedAudioBitrateKbps)
                             val sizeLabel = if (isBatch) calculateAudioSizeText(audio.extension, audio.bitrateKbps) else audio.formattedSize
                             val audioBadge = "${audio.acodec} ${if (audio.bitrateKbps > 0) "${audio.bitrateKbps}k" else ""}".trim()
                             val cardSubtitle = if (sizeLabel.isNotBlank()) {
@@ -880,6 +903,7 @@ fun SuccessContentView(
                 }
             }
         }
+            }
 
         // 4. Batch Playlist Selection & Drag Reordering (if batch mode)
         if (isBatch) {
