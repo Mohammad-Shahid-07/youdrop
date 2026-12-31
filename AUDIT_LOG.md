@@ -3961,3 +3961,11 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`.
 - No live device verification. `image_resizer.html` left untouched.
+
+### 4. Release APK Build & Upload
+
+- Committed and pushed to `v2` as `dd074c3` (`feat(v2): restore downloads pills, move actions to menu, add rename`).
+- Built release APKs from `dd074c3` with `.\gradlew.bat :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 5m 22s`.
+- Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, `native-code: 'arm64-v8a'`, 65,342,809 bytes, SHA-256 `ed9cbb7ff18cf01e1b3e40ff1f198d1bda9e76d863cf6a6a8e6039b3e8f54bba`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
+- Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` on pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
+- Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; universal APK was not uploaded to the arm64 URL; `image_resizer.html` left untouched.
