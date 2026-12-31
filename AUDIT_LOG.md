@@ -4042,3 +4042,10 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (45 tests passed).
 - Black rectangle artifact on selected resolution tile not identified in current source; left untouched per user instruction.
 - No live device verification. `image_resizer.html` left untouched.
+
+### 4. Release APK Build & Upload
+
+- Built release APKs from `64392a6` with `.\gradlew.bat :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 6m 10s`.
+- Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, `native-code: 'arm64-v8a'`, 65,523,825 bytes, SHA-256 `e52a4b58142e6789086b61f0356f6f34087f9a984dba530569c3a3e8414c63ab`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
+- Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` on pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
+- Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; `image_resizer.html` left untouched.
