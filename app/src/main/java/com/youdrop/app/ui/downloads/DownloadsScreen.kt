@@ -670,17 +670,54 @@ private fun CardMetaBadgeRow(
 ) {
     val compact = episodeLabel.isNotBlank()
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
-        val badges = remember(task, maxWidth.value, episodeLabel) {
-            chooseCardMetaBadges(task, maxWidth.value, episodeLabel, compact)
-        }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            badges.forEach { badge ->
-                OutlinedMetaBadge(badge, compact)
+        if (!compact) {
+            val badges = remember(task, maxWidth.value) {
+                chooseCardMetaBadges(task, maxWidth.value)
             }
-            EpisodeBadgeLabel(label = episodeLabel, compact = compact)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                badges.forEach { badge -> OutlinedMetaBadge(badge) }
+            }
+        } else {
+            val fullBadges = remember(task) {
+                buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true)
+            }
+            val badgeGap = 3.dp
+            val fullQualityWidth = estimateBadgeRowWidthDp(fullBadges, compact = true)
+            val episodeGap = 3f
+            val fullRowWidth = fullQualityWidth +
+                estimateEpisodeBadgeWidthDp(episodeLabel, compact = true).let { it + episodeGap }
+            if (fullRowWidth <= maxWidth.value) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(badgeGap),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    fullBadges.forEach { badge -> OutlinedMetaBadge(badge, compact = true) }
+                    EpisodeBadgeLabel(label = episodeLabel, compact = true)
+                }
+            } else {
+                // Keep every quality detail visible: wrap only the episode pill below the
+                // badges inside the same 48dp meta area so it can never touch the actions.
+                val badges = if (fullQualityWidth <= maxWidth.value) {
+                    fullBadges
+                } else {
+                    chooseCardMetaBadges(task, maxWidth.value, episodeLabel = "", compact = true)
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                    horizontalAlignment = Alignment.Start
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(badgeGap),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        badges.forEach { badge -> OutlinedMetaBadge(badge, compact = true) }
+                    }
+                    EpisodeBadgeLabel(label = episodeLabel, compact = true)
+                }
+            }
         }
     }
 }
