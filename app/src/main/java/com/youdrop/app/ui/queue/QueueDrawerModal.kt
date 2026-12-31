@@ -69,6 +69,7 @@ import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.format.formatEta
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.ui.common.EpisodeBadge
+import com.youdrop.app.ui.common.EpisodeBadgeStyle
 import com.youdrop.app.ui.theme.AppTheme
 import timber.log.Timber
 
@@ -392,7 +393,7 @@ fun ActiveTaskRow(
                     )
                     EpisodeBadge(
                         title = task.title,
-                        compact = true,
+                        style = EpisodeBadgeStyle.COMPACT,
                         modifier = Modifier.padding(top = 2.dp)
                     )
                 }
@@ -526,7 +527,7 @@ fun CompletedTaskRow(
                 )
                 EpisodeBadge(
                     title = task.title,
-                    compact = true,
+                    style = EpisodeBadgeStyle.COMPACT,
                     modifier = Modifier.padding(top = 2.dp)
                 )
                 Spacer(modifier = Modifier.height(3.dp))
@@ -688,7 +689,7 @@ fun FailedTaskCard(
             )
             EpisodeBadge(
                 title = task.title,
-                compact = true,
+                style = EpisodeBadgeStyle.COMPACT,
                 modifier = Modifier.padding(top = 4.dp)
             )
 

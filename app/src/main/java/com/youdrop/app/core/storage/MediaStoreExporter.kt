@@ -1,5 +1,6 @@
 package com.youdrop.app.core.storage
 
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,13 @@ data class ExportResult(
     val contentUri: String,
     val displayPath: String,
     val sizeBytes: Long = 0L
+)
+
+data class RenameFileResult(
+    val success: Boolean,
+    val contentUri: String? = null,
+    val displayPath: String? = null,
+    val errorMessage: String? = null
 )
 
 /**
@@ -102,7 +110,7 @@ object MediaStoreExporter {
     ): ExportResult {
         // Detect actual extension produced by yt-dlp (e.g. .mkv or .webm if mp4 merge failed)
         val actualExt = sourceFile.extension.ifBlank { fallbackExt }
-        val sanitizedTitle = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
+        val sanitizedTitle = sanitizeExportTitle(title)
         val extSuffix = if (actualExt.isNotBlank()) ".$actualExt" else ""
 
         val effectiveFolder = targetFolder?.trim('/')?.takeIf { it.isNotBlank() } ?: (if (isAudioOnly) "Music/YouDrop" else "Download/YouDrop")
@@ -249,6 +257,226 @@ object MediaStoreExporter {
             displayPath = targetFile.absolutePath,
             sizeBytes = targetFile.length()
         )
+    }
+
+    /**
+     * Renames the exported file for a completed task while preserving its extension. Handles both
+     * MediaStore `content://` URIs (DISPLAY_NAME update) and direct `file://` paths on disk.
+     */
+    fun renameCompletedFile(
+        context: Context,
+        contentUri: String?,
+        displayPath: String?,
+        newTitle: String,
+        fallbackExt: String?
+    ): RenameFileResult {
+        val sanitizedBase = sanitizeExportTitle(newTitle)
+        if (sanitizedBase.isBlank()) {
+            return RenameFileResult(success = false, errorMessage = "Title cannot be empty")
+        }
+
+        val trimmedUri = contentUri?.trim().orEmpty()
+        val trimmedPath = displayPath?.trim().orEmpty()
+        val parsedUri = trimmedUri
+            .takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        if (parsedUri?.scheme.equals("content", ignoreCase = true)) {
+            return renameMediaStoreFile(
+                context = context,
+                uri = parsedUri!!,
+                contentUri = trimmedUri,
+                oldDisplayPath = trimmedPath,
+                sanitizedBase = sanitizedBase,
+                fallbackExt = fallbackExt
+            )
+        }
+
+        val sourceFile = sequenceOf(
+            parsedUri
+                ?.takeIf { it.scheme.equals("file", ignoreCase = true) }
+                ?.path
+                ?.takeIf { it.isNotBlank() }
+                ?.let(::File),
+            trimmedPath.takeIf { it.isNotBlank() }?.let(::File)
+        ).filterNotNull().firstOrNull { it.isFile }
+            ?: return RenameFileResult(
+                success = false,
+                errorMessage = "Completed file is unavailable"
+            )
+
+        val extension = sourceFile.extension.ifBlank {
+            fallbackExt?.trim()?.trimStart('.') ?: ""
+        }
+        val targetFile = nextAvailableRenameTarget(sourceFile, sanitizedBase, extension)
+        if (targetFile.absolutePath == sourceFile.absolutePath) {
+            return RenameFileResult(
+                success = true,
+                contentUri = trimmedUri.takeIf { it.isNotEmpty() }
+                    ?: Uri.fromFile(sourceFile).toString(),
+                displayPath = trimmedPath.takeIf { it.isNotEmpty() } ?: sourceFile.absolutePath
+            )
+        }
+
+        val renamed = runCatching { sourceFile.renameTo(targetFile) }.getOrDefault(false)
+        if (!renamed) {
+            Timber.w("Could not rename direct file: %s -> %s", sourceFile.absolutePath, targetFile.absolutePath)
+            return RenameFileResult(
+                success = false,
+                errorMessage = "Could not rename the saved file"
+            )
+        }
+
+        MediaScannerConnection.scanFile(
+            context,
+            arrayOf(sourceFile.absolutePath, targetFile.absolutePath),
+            null,
+            null
+        )
+        Timber.i("Renamed completed file: %s -> %s", sourceFile.absolutePath, targetFile.absolutePath)
+        return RenameFileResult(
+            success = true,
+            contentUri = Uri.fromFile(targetFile).toString(),
+            displayPath = targetFile.absolutePath
+        )
+    }
+
+    private fun renameMediaStoreFile(
+        context: Context,
+        uri: Uri,
+        contentUri: String,
+        oldDisplayPath: String,
+        sanitizedBase: String,
+        fallbackExt: String?
+    ): RenameFileResult {
+        val resolver = context.contentResolver
+        val oldDisplayName = queryMediaString(resolver, uri, OpenableColumns.DISPLAY_NAME)
+        val extension = oldDisplayName
+            ?.substringAfterLast('.', "")
+            ?.takeIf { it.isNotBlank() }
+            ?: fallbackExt?.trim()?.trimStart('.')?.takeIf { it.isNotBlank() }
+            ?: ""
+        val extSuffix = if (extension.isNotBlank()) ".$extension" else ""
+
+        var actualDisplayName: String? = null
+        var lastError: Exception? = null
+        val maxAttempts = 20
+        for (attempt in 0 until maxAttempts) {
+            val candidate = if (attempt == 0) {
+                "$sanitizedBase$extSuffix"
+            } else {
+                "$sanitizedBase ($attempt)$extSuffix"
+            }
+            if (candidate == oldDisplayName) {
+                actualDisplayName = candidate
+                break
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, candidate)
+            }
+            try {
+                val rows = resolver.update(uri, values, null, null)
+                if (rows > 0) {
+                    actualDisplayName = queryMediaString(resolver, uri, OpenableColumns.DISPLAY_NAME)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: candidate
+                    break
+                }
+                lastError = IllegalStateException("MediaStore did not rename the file")
+                break
+            } catch (e: SecurityException) {
+                lastError = e
+                break
+            } catch (e: Exception) {
+                // A colliding display name is rejected by MediaProvider; retry with " (n)".
+                lastError = e
+            }
+        }
+
+        if (actualDisplayName == null) {
+            Timber.w(lastError, "Could not rename MediaStore file: %s", contentUri)
+            return RenameFileResult(
+                success = false,
+                errorMessage = "Could not rename the saved file"
+            )
+        }
+
+        val newDisplayPath = resolveRenamedDisplayPath(
+            oldDisplayPath = oldDisplayPath,
+            uri = uri,
+            resolver = resolver,
+            newDisplayName = actualDisplayName
+        )
+        Timber.i("Renamed MediaStore file: %s -> %s", contentUri, actualDisplayName)
+        return RenameFileResult(
+            success = true,
+            contentUri = contentUri,
+            displayPath = newDisplayPath ?: oldDisplayPath
+        )
+    }
+
+    private fun resolveRenamedDisplayPath(
+        oldDisplayPath: String,
+        uri: Uri,
+        resolver: ContentResolver,
+        newDisplayName: String
+    ): String? {
+        if (oldDisplayPath.isNotBlank()) {
+            val parentDir = File(oldDisplayPath).parent
+            if (!parentDir.isNullOrBlank()) {
+                return File(parentDir, newDisplayName).absolutePath
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relativePath = queryMediaString(resolver, uri, MediaStore.MediaColumns.RELATIVE_PATH)
+            if (!relativePath.isNullOrBlank()) {
+                return "/storage/emulated/0/${relativePath.trim('/')}/$newDisplayName"
+            }
+        }
+        return null
+    }
+
+    private fun queryMediaString(
+        resolver: ContentResolver,
+        uri: Uri,
+        column: String
+    ): String? {
+        return try {
+            resolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(column)
+                    if (index >= 0 && !cursor.isNull(index)) cursor.getString(index) else null
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Timber.d(e, "Could not query MediaStore column %s for %s", column, uri)
+            null
+        }
+    }
+
+    internal fun nextAvailableRenameTarget(
+        sourceFile: File,
+        baseName: String,
+        extension: String
+    ): File {
+        val parentDir = sourceFile.parentFile ?: return sourceFile
+        val extSuffix = if (extension.isNotBlank()) ".$extension" else ""
+        val directTarget = File(parentDir, "$baseName$extSuffix")
+        if (directTarget.absolutePath == sourceFile.absolutePath) return sourceFile
+
+        var candidate = directTarget
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(parentDir, "$baseName ($counter)$extSuffix")
+            counter++
+        }
+        return candidate
+    }
+
+    internal fun sanitizeExportTitle(title: String): String {
+        return title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
     }
 
     /**

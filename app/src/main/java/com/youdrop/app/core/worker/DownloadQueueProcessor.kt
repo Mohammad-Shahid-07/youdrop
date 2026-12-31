@@ -456,7 +456,7 @@ object DownloadQueueProcessor {
                 lastNotifTimeMs = now
                 val notif = DownloadNotificationManager.buildProgressNotification(
                     context = appContext,
-                    title = nextTask.title,
+                    title = currentTask?.title?.trim()?.takeIf { it.isNotEmpty() } ?: nextTask.title,
                     progressPercent = update.progress,
                     speedText = update.speedText,
                     etaSeconds = update.etaSeconds,
@@ -474,7 +474,8 @@ object DownloadQueueProcessor {
         }
 
         val pauseAtCompletion = DownloadEngineExecutor.isPaused(nextTask.id)
-        val dbAtCompletion = runCatching { dao.getTaskById(nextTask.id)?.status }.getOrNull()
+        val dbTaskAtCompletion = runCatching { dao.getTaskById(nextTask.id) }.getOrNull()
+        val dbAtCompletion = dbTaskAtCompletion?.status
         if (pauseAtCompletion || dbAtCompletion == TaskStatus.PAUSED) {
             runCatching {
                 dao.appendDiagnostics(
@@ -489,10 +490,11 @@ object DownloadQueueProcessor {
             throw CancellationException("Task ${nextTask.id} was paused")
         }
 
+        val exportTitle = dbTaskAtCompletion?.title?.trim()?.takeIf { it.isNotEmpty() } ?: nextTask.title
         val exportResult = MediaStoreExporter.exportToPublicDownloads(
             context = appContext,
             sourceFile = downloadedFile,
-            title = nextTask.title,
+            title = exportTitle,
             isAudioOnly = nextTask.isAudioOnly,
             fallbackExt = nextTask.outputExt,
             targetFolder = nextTask.downloadFolder
@@ -515,7 +517,7 @@ object DownloadQueueProcessor {
                     val subtitleExport = MediaStoreExporter.exportToPublicDownloads(
                         context = appContext,
                         sourceFile = subtitleFile,
-                        title = nextTask.title,
+                        title = exportTitle,
                         isAudioOnly = false,
                         fallbackExt = "vtt",
                         targetFolder = nextTask.downloadFolder
@@ -587,7 +589,7 @@ object DownloadQueueProcessor {
             MediaStoreExporter.cleanupTaskWorkDir(appContext, nextTask.id)
         }
 
-        DownloadNotificationManager.postCompletionNotification(appContext, nextTask.title, nextTask.isAudioOnly)
+        DownloadNotificationManager.postCompletionNotification(appContext, exportTitle, nextTask.isAudioOnly)
         DownloadNotificationManager.cancelProgressNotification(appContext, nextTask.id)
         Timber.i("Completed queue task: %s", nextTask.title)
     }

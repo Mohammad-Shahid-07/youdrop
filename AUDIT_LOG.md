@@ -3926,3 +3926,38 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - **Downloaded filename**: intentionally left unchanged per user choice (`Badge only, no rename`).
 - **`app/src/test/java/com/youdrop/app/core/episode/EpisodeLabelTest.kt`**: added coverage for episode markers in titles carrying `360p AV1 65k Opus` quality tags.
 - Verification: `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`. `image_resizer.html` left untouched.
+
+---
+
+## December 31, 2026: Downloads Tab Original Pills, Card Menus & Rename
+
+### 1. Context
+
+- User asked to restore quality pills on Downloads cards to their pre-compact size, make the Downloads episode pill the same size (without changing picker/panel or queue-drawer episode pills), move link/remove/open actions into the 3-dot menu, add Rename, and confirm worst-case fit before implementation.
+- User chose Rename behavior: update the displayed task title and, for completed tasks, also rename the exported file while preserving its extension.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/common/EpisodeBadge.kt`**:
+  - Added `EpisodeBadgeStyle` (`DEFAULT` picker 16dp/9sp, `COMPACT` queue drawer 15dp/8.5sp, `CARD` Downloads 28dp/12sp/4dp padding/8dp corners matching quality pills); picker/panel and queue-drawer sizing unchanged.
+- **`app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`**:
+  - Restored quality pills to original `28dp` / `12sp` / `4dp` padding / `8dp` corners and removed compact badge/button sizing.
+  - Downloads episode pill now uses `EpisodeBadgeStyle.CARD` (same `28dp` / `12sp` dimensions as quality pills).
+  - Meta badges use `FlowRow` with actual measured widths so all quality details stay visible and wrap safely with font scale; the meta row uses `heightIn(min = 48.dp)` and clipped `weight(1f)` bounds so it cannot overlap the action buttons.
+  - Active/pending/paused/failed cards keep only the primary Pause/Resume/Retry button + `⋮`; menu items: `link` (SmartDisplay), `rename` (Edit), `remove` (Close/X), existing `Copy debug`.
+  - Completed cards keep only `⋮`; menu items: `open` (FileOpen), `link` (SmartDisplay), `rename` (Edit), `remove` (Delete/trash), existing `Copy debug`.
+  - Added Rename dialog prefilled with the current title, rejecting blank titles, with a note for completed tasks that the saved file is also renamed.
+- **`app/src/main/java/com/youdrop/app/core/storage/MediaStoreExporter.kt`**:
+  - Added `renameCompletedFile` for MediaStore `content://` URIs (`DISPLAY_NAME` update with collision suffix retry) and direct `file://` paths (`renameTo` with `(1)` collision suffix), preserving extension; refreshes display path and rescans direct files.
+  - Extracted shared `sanitizeExportTitle`.
+- **`app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`** / **`QueueRepository.kt`**:
+  - Added serialized `renameTask` on the queue-control lane; updates title for all statuses, and for completed tasks renames the saved file and persists updated title/URI/path. File rename failure leaves title unchanged and returns an error.
+- **`app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`**:
+  - Uses the latest DB title for progress/completion notifications and public export/subtitle export so renaming a queued/active task is reflected in the completed filename.
+- **`app/src/test/java/com/youdrop/app/core/storage/MediaStoreExporterRenameTest.kt`** (new):
+  - Covers filename sanitization, 120-char cap, extension-preserving collision suffix, and unchanged-name handling.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL`.
+- No live device verification. `image_resizer.html` left untouched.

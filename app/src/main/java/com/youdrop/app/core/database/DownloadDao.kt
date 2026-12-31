@@ -270,6 +270,25 @@ interface DownloadDao {
     @Query("UPDATE download_tasks SET status = 'PENDING', progressPercent = 0.0, downloadedBytes = 0, speedText = '', activeConnections = 0, segmentProgressCsv = '', errorMessage = NULL, subtitlesAttached = 0, updatedAt = :updatedAt WHERE id = :id")
     suspend fun resetForRetry(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
+    @Query("UPDATE download_tasks SET title = :title, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun renameTask(id: String, title: String, updatedAt: Long = System.currentTimeMillis()): Int
+
+    @Query("""
+        UPDATE download_tasks
+        SET title = :title,
+            outputFileUri = :outputFileUri,
+            outputFilePath = :outputFilePath,
+            updatedAt = :updatedAt
+        WHERE id = :id
+    """)
+    suspend fun renameCompletedTask(
+        id: String,
+        title: String,
+        outputFileUri: String?,
+        outputFilePath: String?,
+        updatedAt: Long = System.currentTimeMillis()
+    ): Int
+
     @Query("DELETE FROM download_tasks WHERE id = :id")
     suspend fun deleteTask(id: String)
 

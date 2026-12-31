@@ -27,12 +27,18 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import timber.log.Timber
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
+
+data class RenameTaskResult(
+    val success: Boolean,
+    val errorMessage: String? = null
+)
 
 class QueueRepository(private val context: Context) {
 
@@ -721,6 +727,87 @@ class QueueRepository(private val context: Context) {
             DownloadNotificationManager.cancelProgressNotification(context, taskId)
             dao.deleteTask(taskId)
             Timber.i("QueueRepository: Cancelled and deleted task %s", taskId)
+        }
+    }
+
+    /**
+     * Renames a task title on the serialized control lane. Completed tasks also rename their
+     * exported file (preserving the extension) so the title and saved file stay in sync.
+     */
+    suspend fun renameTask(taskId: String, rawTitle: String): RenameTaskResult {
+        val trimmedTitle = rawTitle.trim()
+        if (trimmedTitle.isEmpty()) {
+            return RenameTaskResult(success = false, errorMessage = "Title cannot be empty")
+        }
+        return withContext(controlDispatcher) {
+            controlMutex.withLock {
+                val task = runCatching { dao.getTaskById(taskId) }.getOrNull()
+                    ?: return@withLock RenameTaskResult(
+                        success = false,
+                        errorMessage = "Download no longer exists"
+                    )
+
+                if (task.status == TaskStatus.COMPLETED) {
+                    val renamedFile = MediaStoreExporter.renameCompletedFile(
+                        context = context,
+                        contentUri = task.outputFileUri,
+                        displayPath = task.outputFilePath,
+                        newTitle = trimmedTitle,
+                        fallbackExt = task.outputExt
+                    )
+                    if (!renamedFile.success) {
+                        return@withLock RenameTaskResult(
+                            success = false,
+                            errorMessage = renamedFile.errorMessage ?: "Could not rename the saved file"
+                        )
+                    }
+                    val rows = try {
+                        dao.renameCompletedTask(
+                            id = taskId,
+                            title = trimmedTitle,
+                            outputFileUri = renamedFile.contentUri ?: task.outputFileUri,
+                            outputFilePath = renamedFile.displayPath ?: task.outputFilePath
+                        )
+                    } catch (e: Exception) {
+                        Timber.w(e, "QueueRepository: Could not persist renamed completed task %s", taskId)
+                        return@withLock RenameTaskResult(
+                            success = false,
+                            errorMessage = "Could not update the task title"
+                        )
+                    }
+                    if (rows <= 0) {
+                        return@withLock RenameTaskResult(
+                            success = false,
+                            errorMessage = "Could not update the task title"
+                        )
+                    }
+                } else {
+                    val rows = try {
+                        dao.renameTask(taskId, trimmedTitle)
+                    } catch (e: Exception) {
+                        Timber.w(e, "QueueRepository: Could not persist renamed task %s", taskId)
+                        return@withLock RenameTaskResult(
+                            success = false,
+                            errorMessage = "Could not update the task title"
+                        )
+                    }
+                    if (rows <= 0) {
+                        return@withLock RenameTaskResult(
+                            success = false,
+                            errorMessage = "Could not update the task title"
+                        )
+                    }
+                }
+
+                logTaskDiag(taskId, "rename", "renamed status=${task.status} titleChars=${trimmedTitle.length}")
+                DebugEventLog.record(
+                    context,
+                    "control",
+                    "renamed task=${taskId.take(8)} status=${task.status}"
+                )
+                Timber.i("QueueRepository: Renamed task %s", taskId)
+                RenameTaskResult(success = true)
+            }
         }
     }
 

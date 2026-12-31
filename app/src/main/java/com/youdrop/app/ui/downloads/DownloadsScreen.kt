@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,18 +32,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
@@ -48,6 +55,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -83,6 +91,7 @@ import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.ui.common.AsyncThumbnailImage
 import com.youdrop.app.ui.common.EpisodeBadgeLabel
+import com.youdrop.app.ui.common.EpisodeBadgeStyle
 import com.youdrop.app.ui.theme.AppTheme
 import com.youdrop.app.ui.theme.AppThemePalette
 import kotlinx.coroutines.delay
@@ -101,6 +110,7 @@ fun DownloadsScreen(
     val allTasks by queueRepository.allTasks.collectAsState(initial = emptyList())
     val completedTasks by queueRepository.completedTasks.collectAsState(initial = emptyList())
     var selectedTab by remember { mutableIntStateOf(0) }
+    var renameTarget by remember { mutableStateOf<DownloadTaskEntity?>(null) }
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -367,6 +377,7 @@ fun DownloadsScreen(
                                     },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
+                                    onRename = { renameTarget = task },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -376,6 +387,7 @@ fun DownloadsScreen(
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
+                                    onRename = { renameTarget = task },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -405,6 +417,7 @@ fun DownloadsScreen(
                                     },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
+                                    onRename = { renameTarget = task },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -427,6 +440,7 @@ fun DownloadsScreen(
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
+                                    onRename = { renameTarget = task },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -450,6 +464,7 @@ fun DownloadsScreen(
                                     onResume = { queueRepository.resumeTask(task.id) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
+                                    onRename = { renameTarget = task },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -459,6 +474,86 @@ fun DownloadsScreen(
             }
         }
     }
+
+    renameTarget?.let { task ->
+        RenameTaskDialog(
+            currentTitle = task.title,
+            renamesSavedFile = task.status == TaskStatus.COMPLETED,
+            onDismiss = { renameTarget = null },
+            onConfirm = { newTitle ->
+                renameTarget = null
+                scope.launch {
+                    val result = queueRepository.renameTask(task.id, newTitle)
+                    val message = if (result.success) {
+                        "Renamed"
+                    } else {
+                        result.errorMessage ?: "Could not rename"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RenameTaskDialog(
+    currentTitle: String,
+    renamesSavedFile: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var title by remember(currentTitle) { mutableStateOf(currentTitle) }
+    val accent = AppTheme.accent
+    val theme = AppTheme.colors
+    val trimmed = title.trim()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Rename download",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { value ->
+                        if (!value.contains('\n') && !value.contains('\r')) {
+                            title = value
+                        }
+                    },
+                    label = { Text("Title", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (renamesSavedFile) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "The saved file will also be renamed; its extension is kept.",
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = theme.textSecondary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(trimmed) },
+                enabled = trimmed.isNotEmpty()
+            ) {
+                Text("Rename", color = accent.color, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = theme.textSecondary)
+            }
+        }
+    )
 }
 
 private enum class MetaBadgeTone { RESOLUTION, NEUTRAL }
@@ -579,33 +674,17 @@ private fun buildCardMetaBadges(
 }
 
 private fun estimateBadgeRowWidthDp(
-    badges: List<TaskBadgeItem>,
-    compact: Boolean = false
+    badges: List<TaskBadgeItem>
 ): Float {
     if (badges.isEmpty()) return 0f
-    return if (compact) {
-        val badgesWidth = badges.sumOf { it.text.length * 5.8 + 6.0 }
-        val gaps = (badges.size - 1) * 3.0
-        (badgesWidth + gaps).toFloat()
-    } else {
-        val badgesWidth = badges.sumOf { it.text.length * 6.6 + 8.0 }
-        val gaps = (badges.size - 1) * 4.0
-        (badgesWidth + gaps).toFloat()
-    }
-}
-
-private fun estimateEpisodeBadgeWidthDp(label: String, compact: Boolean = false): Float {
-    if (label.isBlank()) return 0f
-    val charWidth = if (compact) 5.2 else 5.4
-    val horizontalPadding = if (compact) 9.0 else 10.0
-    return (label.length * charWidth + horizontalPadding).toFloat()
+    val badgesWidth = badges.sumOf { it.text.length * 6.6 + 8.0 }
+    val gaps = (badges.size - 1) * 4.0
+    return (badgesWidth + gaps).toFloat()
 }
 
 private fun chooseCardMetaBadges(
     task: DownloadTaskEntity,
-    maxWidthDp: Float,
-    episodeLabel: String = "",
-    compact: Boolean = false
+    maxWidthDp: Float
 ): List<TaskBadgeItem> {
     if (task.isAudioOnly) return buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true)
     val attempts = listOf(
@@ -614,20 +693,13 @@ private fun chooseCardMetaBadges(
         buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = false),
         buildCardMetaBadges(task, includeVideoCodec = false, includeAudio = false)
     )
-    val gap = if (compact) 3f else 4f
-    val episodeWidth = estimateEpisodeBadgeWidthDp(episodeLabel, compact).let {
-        if (it > 0f) it + gap else 0f
-    }
     return attempts.firstOrNull {
-        estimateBadgeRowWidthDp(it, compact) + episodeWidth <= maxWidthDp
+        estimateBadgeRowWidthDp(it) <= maxWidthDp
     } ?: attempts.last()
 }
 
 @Composable
-private fun OutlinedMetaBadge(
-    item: TaskBadgeItem,
-    compact: Boolean = false
-) {
+private fun OutlinedMetaBadge(item: TaskBadgeItem) {
     val theme = AppTheme.colors
     val (bg, borderColor, textColor) = when (item.tone) {
         MetaBadgeTone.RESOLUTION -> if (theme.isDark) {
@@ -641,20 +713,20 @@ private fun OutlinedMetaBadge(
             Triple(Color(0xFFF3F4F8), Color(0xFFD4D8E2), Color(0xFF4B5263))
         }
     }
-    val shape = RoundedCornerShape(if (compact) 6.dp else 8.dp)
+    val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = Modifier
-            .height(if (compact) 22.dp else 28.dp)
+            .height(28.dp)
             .clip(shape)
             .background(bg)
             .border(1.dp, borderColor, shape)
-            .padding(horizontal = if (compact) 3.dp else 4.dp),
+            .padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = item.text,
             color = textColor,
-            fontSize = if (compact) 10.5.sp else 12.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
             softWrap = false
@@ -662,15 +734,15 @@ private fun OutlinedMetaBadge(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CardMetaBadgeRow(
     task: DownloadTaskEntity,
     episodeLabel: String,
     modifier: Modifier = Modifier
 ) {
-    val compact = episodeLabel.isNotBlank()
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
-        if (!compact) {
+        if (episodeLabel.isBlank()) {
             val badges = remember(task, maxWidth.value) {
                 chooseCardMetaBadges(task, maxWidth.value)
             }
@@ -681,42 +753,18 @@ private fun CardMetaBadgeRow(
                 badges.forEach { badge -> OutlinedMetaBadge(badge) }
             }
         } else {
-            val fullBadges = remember(task) {
+            // Keep every quality detail visible. FlowRow uses actual measured text widths
+            // (including font scale) and wraps the episode pill below the quality pills when
+            // the row is too narrow; the clipped bounds keep it clear of the action buttons.
+            val badges = remember(task) {
                 buildCardMetaBadges(task, includeVideoCodec = true, includeAudio = true)
             }
-            val badgeGap = 3.dp
-            val fullQualityWidth = estimateBadgeRowWidthDp(fullBadges, compact = true)
-            val episodeGap = 3f
-            val fullRowWidth = fullQualityWidth +
-                estimateEpisodeBadgeWidthDp(episodeLabel, compact = true).let { it + episodeGap }
-            if (fullRowWidth <= maxWidth.value) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(badgeGap),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    fullBadges.forEach { badge -> OutlinedMetaBadge(badge, compact = true) }
-                    EpisodeBadgeLabel(label = episodeLabel, compact = true)
-                }
-            } else {
-                // Keep every quality detail visible: wrap only the episode pill below the
-                // badges inside the same 48dp meta area so it can never touch the actions.
-                val badges = if (fullQualityWidth <= maxWidth.value) {
-                    fullBadges
-                } else {
-                    chooseCardMetaBadges(task, maxWidth.value, episodeLabel = "", compact = true)
-                }
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                    horizontalAlignment = Alignment.Start
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(badgeGap),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        badges.forEach { badge -> OutlinedMetaBadge(badge, compact = true) }
-                    }
-                    EpisodeBadgeLabel(label = episodeLabel, compact = true)
-                }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                badges.forEach { badge -> OutlinedMetaBadge(badge) }
+                EpisodeBadgeLabel(label = episodeLabel, style = EpisodeBadgeStyle.CARD)
             }
         }
     }
@@ -745,6 +793,27 @@ private fun CardActionButton(
             modifier = Modifier.size(iconSize)
         )
     }
+}
+
+@Composable
+private fun CardMenuItem(
+    label: String,
+    icon: ImageVector,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    DropdownMenuItem(
+        text = { Text(label, fontSize = 12.sp) },
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(18.dp)
+            )
+        },
+        onClick = onClick
+    )
 }
 
 private val englishSubtitleLanguageRegex = Regex("^en(?:-|$)", RegexOption.IGNORE_CASE)
@@ -983,15 +1052,13 @@ fun DownloadCard(
     onResume: () -> Unit,
     onOpenYouTube: () -> Unit,
     onCancel: () -> Unit,
+    onRename: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val theme = AppTheme.colors
     val accent = AppTheme.accent
     val episodeLabel = remember(task.title) { episodeLabelFor(task.title) }
-    val hasEpisodeBadge = episodeLabel.isNotBlank()
-    val actionButtonSize = if (hasEpisodeBadge) 32.dp else 40.dp
-    val actionIconScale = if (hasEpisodeBadge) 0.84f else 1f
 
     val sanitizedSpeed = task.speedText.let { text ->
         when {
@@ -1194,7 +1261,7 @@ fun DownloadCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1212,66 +1279,69 @@ fun DownloadCard(
                                 onClick = onResume,
                                 contentDescription = "Resume",
                                 tint = pausedText,
-                                iconSize = 22.dp * actionIconScale,
-                                icon = Icons.Default.PlayArrow,
-                                buttonSize = actionButtonSize
+                                iconSize = 22.dp,
+                                icon = Icons.Default.PlayArrow
                             )
                             TaskStatus.FAILED -> CardActionButton(
                                 onClick = onResume,
                                 contentDescription = "Retry",
                                 tint = accent.color,
-                                iconSize = 21.dp * actionIconScale,
-                                icon = Icons.Default.Refresh,
-                                buttonSize = actionButtonSize
+                                iconSize = 21.dp,
+                                icon = Icons.Default.Refresh
                             )
                             else -> CardActionButton(
                                 onClick = onPause,
                                 contentDescription = "Pause",
                                 tint = accent.color,
-                                iconSize = 20.dp * actionIconScale,
-                                icon = Icons.Default.Pause,
-                                buttonSize = actionButtonSize
+                                iconSize = 20.dp,
+                                icon = Icons.Default.Pause
                             )
                         }
-
-                        CardActionButton(
-                            onClick = onOpenYouTube,
-                            contentDescription = "Watch",
-                            tint = accent.color,
-                            iconSize = 22.dp * actionIconScale,
-                            icon = Icons.Default.SmartDisplay,
-                            buttonSize = actionButtonSize
-                        )
-
-                        CardActionButton(
-                            onClick = onCancel,
-                            contentDescription = "Cancel",
-                            tint = theme.textSecondary,
-                            iconSize = 20.dp * actionIconScale,
-                            icon = Icons.Default.Close,
-                            buttonSize = actionButtonSize
-                        )
 
                         Box {
                             CardActionButton(
                                 onClick = { menuExpanded = true },
                                 contentDescription = "More options",
                                 tint = theme.textSecondary,
-                                iconSize = 20.dp * actionIconScale,
-                                icon = Icons.Default.MoreVert,
-                                buttonSize = actionButtonSize
+                                iconSize = 20.dp,
+                                icon = Icons.Default.MoreVert
                             )
                             DropdownMenu(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false }
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text("Copy debug", fontSize = 12.sp) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onCopyDebug()
-                                    }
-                                )
+                                CardMenuItem(
+                                    label = "link",
+                                    icon = Icons.Default.SmartDisplay,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onOpenYouTube()
+                                }
+                                CardMenuItem(
+                                    label = "rename",
+                                    icon = Icons.Default.Edit,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onRename()
+                                }
+                                CardMenuItem(
+                                    label = "remove",
+                                    icon = Icons.Default.Close,
+                                    tint = theme.textSecondary
+                                ) {
+                                    menuExpanded = false
+                                    onCancel()
+                                }
+                                CardMenuItem(
+                                    label = "Copy debug",
+                                    icon = Icons.Default.ContentCopy,
+                                    tint = theme.textSecondary
+                                ) {
+                                    menuExpanded = false
+                                    onCopyDebug()
+                                }
                             }
                         }
                     }
@@ -1316,15 +1386,13 @@ fun CompletedDownloadCard(
     onOpen: () -> Unit,
     onOpenYouTube: () -> Unit,
     onDelete: () -> Unit,
+    onRename: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
 ) {
     val theme = AppTheme.colors
     val accent = AppTheme.accent
     var menuExpanded by remember { mutableStateOf(false) }
     val episodeLabel = remember(task.title) { episodeLabelFor(task.title) }
-    val hasEpisodeBadge = episodeLabel.isNotBlank()
-    val actionButtonSize = if (hasEpisodeBadge) 32.dp else 40.dp
-    val actionIconScale = if (hasEpisodeBadge) 0.84f else 1f
 
     val sizeLabel = when {
         task.totalBytes > 0L -> formatBytes(task.totalBytes)
@@ -1388,7 +1456,7 @@ fun CompletedDownloadCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1401,50 +1469,58 @@ fun CompletedDownloadCard(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        CardActionButton(
-                            onClick = onOpen,
-                            contentDescription = "Open file",
-                            tint = accent.color,
-                            iconSize = 21.dp * actionIconScale,
-                            icon = Icons.Default.FileOpen,
-                            buttonSize = actionButtonSize
-                        )
-                        CardActionButton(
-                            onClick = onOpenYouTube,
-                            contentDescription = "Watch",
-                            tint = accent.color,
-                            iconSize = 22.dp * actionIconScale,
-                            icon = Icons.Default.SmartDisplay,
-                            buttonSize = actionButtonSize
-                        )
-                        CardActionButton(
-                            onClick = onDelete,
-                            contentDescription = "Delete",
-                            tint = theme.textSecondary,
-                            iconSize = 20.dp * actionIconScale,
-                            icon = Icons.Default.Delete,
-                            buttonSize = actionButtonSize
-                        )
                         Box {
                             CardActionButton(
                                 onClick = { menuExpanded = true },
                                 contentDescription = "More options",
                                 tint = theme.textSecondary,
-                                iconSize = 20.dp * actionIconScale,
-                                icon = Icons.Default.MoreVert,
-                                buttonSize = actionButtonSize
+                                iconSize = 20.dp,
+                                icon = Icons.Default.MoreVert
                             )
                             DropdownMenu(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false }
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text("Copy debug", fontSize = 12.sp) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onCopyDebug()
-                                    }
-                                )
+                                CardMenuItem(
+                                    label = "open",
+                                    icon = Icons.Default.FileOpen,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onOpen()
+                                }
+                                CardMenuItem(
+                                    label = "link",
+                                    icon = Icons.Default.SmartDisplay,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onOpenYouTube()
+                                }
+                                CardMenuItem(
+                                    label = "rename",
+                                    icon = Icons.Default.Edit,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onRename()
+                                }
+                                CardMenuItem(
+                                    label = "remove",
+                                    icon = Icons.Default.Delete,
+                                    tint = theme.textSecondary
+                                ) {
+                                    menuExpanded = false
+                                    onDelete()
+                                }
+                                CardMenuItem(
+                                    label = "Copy debug",
+                                    icon = Icons.Default.ContentCopy,
+                                    tint = theme.textSecondary
+                                ) {
+                                    menuExpanded = false
+                                    onCopyDebug()
+                                }
                             }
                         }
                     }
