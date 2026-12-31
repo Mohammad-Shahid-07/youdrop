@@ -189,12 +189,8 @@ internal fun FuturisticSingleAndPlaylistSheet(
     }
     val safeNav = selectedNav.coerceIn(0, navTabs.lastIndex)
 
-    fun mergedBytesFor(option: VideoQualityOption?): Long {
-        if (option == null) return 0L
-        if (option.isMuxed) return option.estimatedTotalBytes.takeIf { it > 0L } ?: option.videoOnlyBytes
-        val aBytes = state.effectiveMergeAudio?.estimatedBytes?.takeIf { it > 0L } ?: option.audioStreamBytes
-        return option.videoOnlyBytes + aBytes
-    }
+    fun mergedBytesFor(option: VideoQualityOption?): Long =
+        mergedVideoAudioBytes(option, state.effectiveMergeAudio)
 
     val effectiveBatchAudioCodec = normalizeBatchAudioCodecForHud(state.batchAudioCodec, state.batchVideoCodec)
     val batchEstimate = remember(
@@ -418,11 +414,13 @@ internal fun FuturisticSingleAndPlaylistSheet(
                         info.videoOptions.map { it.height }.distinct().sortedDescending()
                     }
                     val sizes = heights.associateWith { h ->
-                        val opt = if (h == state.selectedVideoHeight) state.selectedVideoOption
-                        else info.videoOptions.firstOrNull { it.height == h && it.vcodec == "H.264" }
-                            ?: info.videoOptions.firstOrNull { it.height == h }
-                        mergedBytesFor(opt).takeIf { it > 0L }
-                            ?: ((FormatSelectorBuilder.estimateVideoBitrateBps(h, null) * totalSelectedDurationSec) / 8L)
+                        estimateSingleVideoSizeBytes(
+                            info = info,
+                            height = h,
+                            selectedOption = state.selectedVideoOption,
+                            durationSeconds = totalSelectedDurationSec,
+                            mergeAudio = state.effectiveMergeAudio
+                        )
                     }
                     val maxBytes = (sizes.values.maxOrNull() ?: 1L).coerceAtLeast(1L)
 
@@ -494,6 +492,7 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             if (sz.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(3.dp))
                                                 Text(
                                                     text = sz,
                                                     style = TextStyle(fontFamily = OxaniumFontFamily, fontSize = 10.sp, color = if (isSel) palette.accent else palette.textMuted)
@@ -668,6 +667,7 @@ internal fun FuturisticSingleAndPlaylistSheet(
                                             maxLines = 1
                                         )
                                         if (stream.formattedSize.isNotBlank()) {
+                                            Spacer(modifier = Modifier.height(3.dp))
                                             Text(
                                                 text = stream.formattedSize,
                                                 style = TextStyle(fontFamily = OxaniumFontFamily, fontSize = 10.sp, color = if (isSel) palette.accent else palette.textMuted)

@@ -241,6 +241,11 @@ internal fun FuturisticSheetShell(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .pickerHorizontalSwipe(
+                    enabled = mediaSwitchEnabled,
+                    onSwipeLeft = { if (!isAudioTab) onMediaTabSelected(true) },
+                    onSwipeRight = { if (isAudioTab) onMediaTabSelected(false) }
+                )
                 .padding(horizontal = 16.dp)
         ) {
             Text(
@@ -347,6 +352,15 @@ internal fun FuturisticSheetShell(
                 .weight(1f, fill = false)
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
+                .pickerHorizontalSwipe(
+                    enabled = navTabs.size > 1,
+                    onSwipeLeft = {
+                        if (selectedNavIndex < navTabs.lastIndex) onNavSelected(selectedNavIndex + 1)
+                    },
+                    onSwipeRight = {
+                        if (selectedNavIndex > 0) onNavSelected(selectedNavIndex - 1)
+                    }
+                )
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             content = content
@@ -503,6 +517,7 @@ internal fun FuturisticQualityTile(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(text = title, style = oxStyle(15, fg, FontWeight.Bold, 18), maxLines = 1)
+        Spacer(modifier = Modifier.height(3.dp))
         Text(
             text = sizeText.ifBlank { "—" },
             style = TextStyle(fontFamily = OxaniumFontFamily, fontSize = 10.5.sp, lineHeight = 14.sp, color = sub),

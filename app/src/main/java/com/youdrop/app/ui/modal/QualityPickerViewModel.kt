@@ -96,15 +96,7 @@ sealed interface QualityPickerUiState {
          * Progressive (pre-muxed) formats already contain their audio, so they are used as-is.
          */
         val mergedSizeBytes: Long
-            get() {
-                val video = selectedVideoOption ?: return 0L
-                if (video.isMuxed) {
-                    return video.estimatedTotalBytes.takeIf { it > 0L } ?: video.videoOnlyBytes
-                }
-                val audioBytes = effectiveMergeAudio?.estimatedBytes?.takeIf { it > 0L }
-                    ?: video.audioStreamBytes
-                return video.videoOnlyBytes + audioBytes
-            }
+            get() = mergedVideoAudioBytes(selectedVideoOption, effectiveMergeAudio)
     }
     data class Error(val message: String) : QualityPickerUiState
 }
@@ -1095,6 +1087,61 @@ internal fun batchRangeNeededCount(input: String): Int {
 /** Split estimate so the picker can show `video + audio = total` for a whole playlist. */
 internal data class BatchSizeEstimate(val videoBytes: Long, val audioBytes: Long) {
     val totalBytes: Long get() = videoBytes + audioBytes
+}
+
+/**
+ * Finished-file byte estimate for a single video stream plus the audio stream that will actually
+ * be muxed. Progressive formats already contain their audio, so they are used as-is.
+ */
+internal fun mergedVideoAudioBytes(
+    option: VideoQualityOption?,
+    mergeAudio: AudioQualityOption?
+): Long {
+    if (option == null) return 0L
+    if (option.isMuxed) {
+        return option.estimatedTotalBytes.takeIf { it > 0L } ?: option.videoOnlyBytes
+    }
+    val audioBytes = mergeAudio?.estimatedBytes?.takeIf { it > 0L } ?: option.audioStreamBytes
+    return option.videoOnlyBytes + audioBytes
+}
+
+/**
+ * Size shown on each resolution tile of a single-video picker. Uses the concrete stream at
+ * [height] matching the currently selected codec when available, otherwise a codec-aware bitrate
+ * estimate. This keeps every tile in sync when the user switches between H.264 / VP9 / AV1.
+ */
+internal fun estimateSingleVideoSizeBytes(
+    info: ResolvedMediaInfo,
+    height: Int,
+    selectedOption: VideoQualityOption?,
+    durationSeconds: Long,
+    mergeAudio: AudioQualityOption?
+): Long {
+    val tier = info.videoOptions.filter { it.height == height }
+    val codec = selectedOption?.vcodec
+    val option = when {
+        selectedOption != null && selectedOption.height == height -> selectedOption
+        codec != null -> tier.firstOrNull { !it.isMuxed && codecMatches(it.vcodec, codec) }
+            ?: tier.firstOrNull { codecMatches(it.vcodec, codec) }
+        else -> tier.firstOrNull { !it.isMuxed } ?: tier.firstOrNull()
+    }
+    if (option != null) {
+        val concreteVideo = if (option.isMuxed) {
+            option.estimatedTotalBytes > 0L || option.videoOnlyBytes > 0L
+        } else {
+            option.videoOnlyBytes > 0L
+        }
+        if (concreteVideo) {
+            val resolved = mergedVideoAudioBytes(option, mergeAudio)
+            if (resolved > 0L) return resolved
+        }
+    }
+    if (durationSeconds <= 0L) return 0L
+    val videoBytes = (FormatSelectorBuilder.estimateVideoBitrateBps(height, codec) * durationSeconds) / 8L
+    val audioBytes = mergeAudio?.estimatedBytes?.takeIf { it > 0L }
+        ?: option?.audioStreamBytes?.takeIf { it > 0L }
+        ?: (128_000L * durationSeconds) / 8L
+    return videoBytes + audioBytes
 }
 
 /**

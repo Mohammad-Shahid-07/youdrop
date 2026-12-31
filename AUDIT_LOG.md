@@ -3995,3 +3995,50 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, `native-code: 'arm64-v8a'`, 65,342,809 bytes, SHA-256 `ed9cbb7ff18cf01e1b3e40ff1f198d1bda9e76d863cf6a6a8e6039b3e8f54bba`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
 - Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk` and refreshed `SHA256SUMS.txt` on pre-release `v0.01-native-direct` (`--clobber`); remote asset size and SHA-256 digest verified. Link: `https://github.com/Mohammad-Shahid-07/youdrop/releases/download/v0.01-native-direct/YouDrop-v0.01-native-direct-arm64-v8a.apk`.
 - Left `v0.01` (Latest) and `v0.01-ytdlp-fix` releases untouched; universal APK was not uploaded to the arm64 URL; `image_resizer.html` left untouched.
+
+---
+
+## December 31, 2026: Picker Sizing, Channel First-Open/Queue UX, Swipe Tabs & Spacing
+
+### 1. Context
+
+- User reported: single-video format sizes did not update for all resolutions when codec changed; channel/playlist picker first open showed 0 videos then 20 after reopen; auto-load whole list was off by default; futuristic "already queued" count stayed 0; queueing could be silent; all pickers needed horizontal swipe tab switching; resolution/size and audio quality/size text were too close.
+- User explicitly asked for a plan before edits and confirmed ("Do it"), then added the spacing request and said to leave the black rectangle artifact on the selected resolution if not found.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`**:
+  - Extracted shared `mergedVideoAudioBytes(option, mergeAudio)` used by both classic and futuristic pickers.
+  - Added `estimateSingleVideoSizeBytes(...)`: picks the concrete stream at each height matching the currently selected codec, otherwise falls back to codec-aware `FormatSelectorBuilder.estimateVideoBitrateBps(height, selectedCodec)` plus audio bytes. Codec changes now update every resolution tile.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Classic single-video tiles now call `estimateSingleVideoSizeBytes` for every height; batch sizing uses normalized audio codec; added horizontal swipe (left → Audio, right → Video) on `SuccessContentView`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticSingleAndPlaylistSheet.kt`**:
+  - Single-video resolution tiles use `estimateSingleVideoSizeBytes` for all heights.
+  - Added 3dp vertical gap between resolution title and size (in `FuturisticQualityTile`), between video codec variant title and size, and between audio quality name and size.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticPickerComponents.kt`**:
+  - Added header swipe for Video ↔ Audio and body swipe for section tabs (Format ↔ Videos ↔ Options) via `pickerHorizontalSwipe`.
+  - Added 3dp gap between resolution title and size in `FuturisticQualityTile`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/PickerSwipe.kt`** (new):
+  - Shared horizontal swipe detector that ignores vertical drags and any gesture consumed by children (scroll rows, drag handles, text fields).
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`**:
+  - `ChannelDownloaderState.autoScroll` default changed from `false` to `true` (auto-load whole list on by default for fresh opens; saved drafts keep user toggle).
+  - Added `ChannelPickerToast` state + `showToast()` (3s auto-clear) / `clearToast()`; queue actions emit confirmation text via shared `channelQueueConfirmationMessage(...)` (singular/plural handled).
+  - `dismiss()`/`onCleared()` clear toast.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - Added centered on-sheet toast overlay (dark translucent rounded card, bold white text) above both classic and futuristic channel sheets; auto-dismisses after ~3s.
+  - Added horizontal swipe (left → Audio, right → Video) on classic channel content.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticChannelSheet.kt`**:
+  - "Already queued" stat now uses `queuedInRangeCount()` (ranged items, not `selectedItems()` which excludes skipped queued videos), so it updates live with queued markers.
+  - Skipped preview/CTA subtitle now uses `skippedQueuedItems()`.
+- **`app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`**:
+  - First-open channel/playlist list loading now checks/injects the JS collector if missing and polls `__youdropCollectListItemsJson()` for up to ~5s (150ms then 300ms intervals), applying items as soon as non-empty; guards against stale list/dismissed sheet.
+  - Channel queue and re-queue flows pass specific confirmation text to snackbar via `enqueueSpecWithPermissions(..., successMessage = ...)`; added `successMessage` support through `PendingStorageEnqueue` and `enqueueSpecsWithNotice`.
+- **Tests**:
+  - **`app/src/test/java/com/youdrop/app/ui/modal/QualityPickerSizingTest.kt`** (new): codec-based sizing for unselected heights, selected option direct sizing, codec-aware fallback estimate when variant missing, muxed/adaptive merged size.
+  - **`app/src/test/java/com/youdrop/app/ui/modal/ChannelDownloaderStateTest.kt`**: added auto-scroll default test and confirmation message wording tests.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (45 tests passed).
+- Black rectangle artifact on selected resolution tile not identified in current source; left untouched per user instruction.
+- No live device verification. `image_resizer.html` left untouched.

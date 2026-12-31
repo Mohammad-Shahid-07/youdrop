@@ -63,9 +63,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.youdrop.app.core.extractor.BatchPlaylistItem
@@ -89,6 +91,7 @@ fun ChannelDownloaderSheet(
     onDismiss: () -> Unit
 ) {
     val state by viewModel.state.collectAsState()
+    val toast by viewModel.toast.collectAsState()
     val current = state ?: return
     val defaults by DownloadDefaults.defaults.collectAsState()
     val useClassic = defaults.classicFormatPicker
@@ -129,6 +132,27 @@ fun ChannelDownloaderSheet(
                     onOpenPickerRequested = { onOpenPickerRequested(current) },
                     onStopScroll = onStopScroll
                 )
+            }
+            toast?.let { item ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp)
+                        .zIndex(10f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xE61C1C1E))
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = item.message,
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
     }
@@ -209,6 +233,11 @@ private fun ChannelDownloaderContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .pickerHorizontalSwipe(
+                enabled = controlsEnabled,
+                onSwipeLeft = { if (!state.isAudioOnlyTab) viewModel.selectTab(true) },
+                onSwipeRight = { if (state.isAudioOnlyTab) viewModel.selectTab(false) }
+            )
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         // Drag handle

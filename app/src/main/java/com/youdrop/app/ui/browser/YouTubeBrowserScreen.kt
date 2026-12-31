@@ -112,9 +112,13 @@ import com.youdrop.app.ui.modal.QualityPickerViewModel
 import com.youdrop.app.ui.modal.batchRangeNeededCount
 import com.youdrop.app.ui.settings.SettingsScreen
 import com.youdrop.app.ui.theme.AppTheme
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 import java.net.URLEncoder
+import kotlin.coroutines.resume
 
 enum class BrowserNavScreen {
     BROWSER,
@@ -125,8 +129,33 @@ enum class BrowserNavScreen {
 /** A download spec waiting on the Android 9 storage permission before it can be enqueued. */
 private data class PendingStorageEnqueue(
     val spec: DownloadRequestSpec,
-    val onQueued: (() -> Unit)? = null
+    val onQueued: (() -> Unit)? = null,
+    val successMessage: String? = null
 )
+
+private suspend fun evaluateJavascriptAwait(view: WebView, script: String): String? =
+    withTimeoutOrNull(1500L) {
+        suspendCancellableCoroutine { continuation ->
+            try {
+                view.evaluateJavascript(script) { raw ->
+                    if (continuation.isActive) continuation.resume(raw)
+                }
+            } catch (e: Exception) {
+                if (continuation.isActive) continuation.resume(null)
+            }
+        }
+    }
+
+private fun unwrapJsString(raw: String?): String =
+    runCatching {
+        org.json.JSONTokener(raw ?: "\"\"").nextValue()?.toString().orEmpty()
+    }.getOrDefault("")
+
+private fun collectedJsonHasItems(json: String): Boolean =
+    runCatching {
+        val arr = org.json.JSONObject(json).optJSONArray("items")
+        arr != null && arr.length() > 0
+    }.getOrDefault(false)
 
 /**
  * Custom WebView that intercepts window visibility changes to maintain continuous audio playback
@@ -252,10 +281,14 @@ fun YouTubeBrowserScreen(
     val pendingStorageSpecs = remember { mutableListOf<PendingStorageEnqueue>() }
     var isStoragePermissionInFlight by remember { mutableStateOf(false) }
 
-    fun enqueueSpecsWithNotice(specs: List<DownloadRequestSpec>, warningMessage: String? = null) {
+    fun enqueueSpecsWithNotice(
+        specs: List<DownloadRequestSpec>,
+        warningMessage: String? = null,
+        successMessage: String? = null
+    ) {
         if (specs.isEmpty()) return
         specs.forEach { queueRepository.enqueue(it) }
-        val message = warningMessage ?: if (specs.size == 1) {
+        val message = warningMessage ?: successMessage ?: if (specs.size == 1) {
             val spec = specs.first()
             "Queued: ${spec.title.take(28)}... (${spec.outputExtension.uppercase()})"
         } else {
@@ -287,7 +320,11 @@ fun YouTubeBrowserScreen(
             null
         }
         if (specsToEnqueue.isNotEmpty()) {
-            enqueueSpecsWithNotice(specsToEnqueue.map { it.spec }, warningMessage = warningMessage)
+            enqueueSpecsWithNotice(
+                specsToEnqueue.map { it.spec },
+                warningMessage = warningMessage,
+                successMessage = specsToEnqueue.firstNotNullOfOrNull { it.successMessage }
+            )
             specsToEnqueue.forEach { item -> runCatching { item.onQueued?.invoke() } }
         } else if (warningMessage != null) {
             scope.launch {
@@ -311,7 +348,11 @@ fun YouTubeBrowserScreen(
      * Android 13 notification permission, defers on Android 9 until the storage permission prompt
      * resolves, then queues the spec and invokes [onQueued].
      */
-    fun enqueueSpecWithPermissions(spec: DownloadRequestSpec, onQueued: (() -> Unit)? = null) {
+    fun enqueueSpecWithPermissions(
+        spec: DownloadRequestSpec,
+        onQueued: (() -> Unit)? = null,
+        successMessage: String? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -320,7 +361,7 @@ fun YouTubeBrowserScreen(
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
-            pendingStorageSpecs.add(PendingStorageEnqueue(spec, onQueued))
+            pendingStorageSpecs.add(PendingStorageEnqueue(spec, onQueued, successMessage))
             if (!isStoragePermissionInFlight) {
                 isStoragePermissionInFlight = true
                 try {
@@ -332,13 +373,14 @@ fun YouTubeBrowserScreen(
                     pendingStorageSpecs.clear()
                     enqueueSpecsWithNotice(
                         fallbackItems.map { it.spec },
-                        warningMessage = "Storage permission prompt failed — saving to app-private storage."
+                        warningMessage = "Storage permission prompt failed — saving to app-private storage.",
+                        successMessage = fallbackItems.firstNotNullOfOrNull { it.successMessage }
                     )
                     fallbackItems.forEach { item -> runCatching { item.onQueued?.invoke() } }
                 }
             }
         } else {
-            enqueueSpecsWithNotice(listOf(spec))
+            enqueueSpecsWithNotice(listOf(spec), successMessage = successMessage)
             onQueued?.invoke()
         }
     }
@@ -364,17 +406,46 @@ fun YouTubeBrowserScreen(
                 listKey = listKey,
                 queuedMarkers = markers
             )
-            view?.evaluateJavascript(
-                "window.__youdropCollectListItemsJson ? window.__youdropCollectListItemsJson() : ''",
-                { raw ->
-                    val unwrapped = runCatching {
-                        org.json.JSONTokener(raw ?: "\"\"").nextValue()?.toString().orEmpty()
-                    }.getOrDefault("")
-                    if (unwrapped.isNotBlank()) {
+            val webView = view ?: return@launch
+
+            // The collector may not have been injected yet on the very first page load.
+            val hasCollector = evaluateJavascriptAwait(
+                webView,
+                "(typeof window.__youdropCollectListItemsJson === 'function')"
+            )?.trim()?.trim('"') == "true"
+            if (!hasCollector) {
+                webView.evaluateJavascript(YouTubeJsScripts.INJECTION_SCRIPT, null)
+                delay(150L)
+            }
+
+            // First open can run before YouTube has rendered the list; poll briefly instead of
+            // leaving the sheet stuck at 0 videos until the user closes and reopens it.
+            var lastCollected = ""
+            for (attempt in 0 until 20) {
+                val current = channelDownloaderViewModel.state.value
+                if (current == null || (listKey.isNotBlank() && current.listKey.isNotBlank() && current.listKey != listKey)) {
+                    return@launch
+                }
+                val raw = evaluateJavascriptAwait(
+                    webView,
+                    "window.__youdropCollectListItemsJson ? window.__youdropCollectListItemsJson() : ''"
+                )
+                val unwrapped = unwrapJsString(raw)
+                if (unwrapped.isNotBlank()) {
+                    lastCollected = unwrapped
+                    if (collectedJsonHasItems(unwrapped)) {
                         channelDownloaderViewModel.applyCollectedItemsJson(unwrapped)
+                        return@launch
                     }
                 }
-            )
+                delay(if (attempt < 6) 150L else 300L)
+            }
+            if (lastCollected.isNotBlank()) {
+                val current = channelDownloaderViewModel.state.value
+                if (current != null && (listKey.isBlank() || current.listKey == listKey)) {
+                    channelDownloaderViewModel.applyCollectedItemsJson(lastCollected)
+                }
+            }
         }
     }
 
@@ -382,7 +453,8 @@ fun YouTubeBrowserScreen(
     fun enqueueChannelSelection() {
         val spec = channelDownloaderViewModel.buildQueueSpec(onlyVideoIds = null)
         if (spec != null) {
-            enqueueSpecWithPermissions(spec)
+            val confirmation = channelDownloaderViewModel.state.value?.statusMessage
+            enqueueSpecWithPermissions(spec, successMessage = confirmation)
             val remainingSkipped = channelDownloaderViewModel.state.value?.lastSkippedIds.orEmpty()
             if (remainingSkipped.isEmpty()) {
                 channelDownloaderViewModel.dismiss()
@@ -627,13 +699,16 @@ fun YouTubeBrowserScreen(
                                 val vid = DualEngineMetadataResolver.extractVideoId(payload.url)
                                 qualityPickerViewModel.prepareQuickDownload(payload) { result ->
                                     result.onSuccess { spec ->
-                                        enqueueSpecWithPermissions(spec) {
-                                            notifyQuickResult(
-                                                vid,
-                                                true,
-                                                "Queued: ${spec.title.take(28)}... (${spec.outputExtension.uppercase()})"
-                                            )
-                                        }
+                                        enqueueSpecWithPermissions(
+                                            spec,
+                                            onQueued = {
+                                                notifyQuickResult(
+                                                    vid,
+                                                    true,
+                                                    "Queued: ${spec.title.take(28)}... (${spec.outputExtension.uppercase()})"
+                                                )
+                                            }
+                                        )
                                     }.onFailure { error ->
                                         Timber.w(error, "Quick download failed for %s", payload.url)
                                         notifyQuickResult(vid, false, "Could not queue: ${error.message ?: "unavailable"}")
@@ -815,7 +890,8 @@ fun YouTubeBrowserScreen(
                     onQueueSkippedSelected = { vids ->
                         val spec = channelDownloaderViewModel.buildQueueSpec(onlyVideoIds = vids)
                         if (spec != null) {
-                            enqueueSpecWithPermissions(spec)
+                            val confirmation = channelDownloaderViewModel.state.value?.statusMessage
+                            enqueueSpecWithPermissions(spec, successMessage = confirmation)
                         }
                     },
                     onStopScroll = {

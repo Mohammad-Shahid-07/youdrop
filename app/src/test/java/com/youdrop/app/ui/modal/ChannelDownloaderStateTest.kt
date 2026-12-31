@@ -95,4 +95,34 @@ class ChannelDownloaderStateTest {
         assertTrue(forced.isPicked(items[1]))
         assertEquals(listOf("a", "b"), forced.toDownloadItems().map { it.videoId })
     }
+
+    @Test
+    fun autoLoadWholeListIsOnByDefault() {
+        assertTrue(ChannelDownloaderState().autoScroll)
+        assertTrue(ChannelDownloaderState().skipAlreadyQueued)
+    }
+
+    @Test
+    fun queueConfirmationMessagesReflectOutcome() {
+        assertEquals(
+            "Queued 3 videos",
+            channelQueueConfirmationMessage(3, 0, isRequeue = false, isAudioOnly = false)
+        )
+        assertEquals(
+            "Queued 2 · skipped 1 (already queued)",
+            channelQueueConfirmationMessage(2, 1, isRequeue = false, isAudioOnly = false)
+        )
+        assertEquals(
+            "All 2 selected videos are already queued or completed",
+            channelQueueConfirmationMessage(0, 2, isRequeue = false, isAudioOnly = false)
+        )
+        assertEquals(
+            "Re-queued 2 skipped videos",
+            channelQueueConfirmationMessage(2, 0, isRequeue = true, isAudioOnly = false)
+        )
+        assertEquals(
+            "Queued 1 track",
+            channelQueueConfirmationMessage(1, 0, isRequeue = false, isAudioOnly = true)
+        )
+    }
 }

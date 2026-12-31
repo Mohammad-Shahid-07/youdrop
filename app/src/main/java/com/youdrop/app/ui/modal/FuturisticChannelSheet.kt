@@ -53,11 +53,12 @@ internal fun FuturisticChannelSheet(
     val ranged = state.rangedItems()
     val rangeNeed = state.rangeNeededCount()
     val rangeNeedsAutoLoad = state.rangeNeedsAutoLoad()
-    val queuedInSelection = selected.count { state.isAlreadyQueued(it.videoId) }
+    val queuedInRange = state.queuedInRangeCount()
+    val skippedQueuedCount = state.skippedQueuedItems().size
     val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
         state.lastSkippedIds.size
     } else if (state.skipAlreadyQueued) {
-        queuedInSelection
+        skippedQueuedCount
     } else 0
     val outsideDuration = state.outsideDurationCountInRange()
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
@@ -125,7 +126,8 @@ internal fun FuturisticChannelSheet(
             effectiveContainer.uppercase()
         ).joinToString(" · ")
         state.rangeError != null -> state.rangeError
-        queuedInSelection > 0 && state.skipAlreadyQueued -> "All ${selected.size} selected are already queued"
+        skippedQueuedCount > 0 && state.skipAlreadyQueued ->
+            "$skippedQueuedCount already queued · use Choose videos to re-download"
         else -> "No matching videos loaded"
     }
 
@@ -194,7 +196,7 @@ internal fun FuturisticChannelSheet(
                     ) {
                         ChannelStatPill(palette, palette.textPrimary, loadedLabel, "loaded")
                         ChannelStatPill(palette, palette.accentSecondary, "${selected.size}", "selected")
-                        ChannelStatPill(palette, palette.textMuted.copy(alpha = 0.7f), "$queuedInSelection", "already queued")
+                        ChannelStatPill(palette, palette.textMuted.copy(alpha = 0.7f), "$queuedInRange", "already queued")
                     }
                 }
 

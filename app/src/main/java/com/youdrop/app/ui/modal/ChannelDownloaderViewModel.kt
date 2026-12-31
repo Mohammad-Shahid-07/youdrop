@@ -55,6 +55,11 @@ enum class PendingScrollAction {
     OPEN_PICKER
 }
 
+data class ChannelPickerToast(
+    val id: Long,
+    val message: String
+)
+
 data class ChannelDurationLimits(
     val minSeconds: Long = 0L,
     val maxSeconds: Long = 0L
@@ -97,7 +102,7 @@ data class ChannelDownloaderState(
     val minMinutesText: String = "",
     val maxMinutesText: String = "",
     val addNumberPrefix: Boolean = false,
-    val autoScroll: Boolean = false,
+    val autoScroll: Boolean = true,
     val skipAlreadyQueued: Boolean = true,
     val embedSubtitles: Boolean = true,
     val saveSubtitleFile: Boolean = false,
@@ -249,15 +254,58 @@ data class ChannelDownloaderState(
     }
 }
 
+/** Confirmation shown both as the picker overlay toast and (if the sheet closes) the snackbar. */
+internal fun channelQueueConfirmationMessage(
+    queuedCount: Int,
+    skippedCount: Int,
+    isRequeue: Boolean,
+    isAudioOnly: Boolean
+): String {
+    val singular = if (isAudioOnly) "track" else "video"
+    fun counted(count: Int): String = if (count == 1) "1 $singular" else "$count ${singular}s"
+    return when {
+        isRequeue -> "Re-queued $queuedCount skipped ${if (queuedCount == 1) singular else "${singular}s"}"
+        queuedCount == 0 && skippedCount > 0 ->
+            if (skippedCount == 1) "1 selected $singular is already queued or completed"
+            else "All $skippedCount selected ${singular}s are already queued or completed"
+        skippedCount > 0 -> "Queued $queuedCount · skipped $skippedCount (already queued)"
+        queuedCount == 0 -> "No matching ${singular}s to queue"
+        else -> "Queued ${counted(queuedCount)}"
+    }
+}
+
 class ChannelDownloaderViewModel : ViewModel() {
 
     private val _state = MutableStateFlow<ChannelDownloaderState?>(null)
     val state: StateFlow<ChannelDownloaderState?> = _state.asStateFlow()
 
+    private val _toast = MutableStateFlow<ChannelPickerToast?>(null)
+    val toast: StateFlow<ChannelPickerToast?> = _toast.asStateFlow()
+
     /** Per-list panel drafts kept across close/reopen until the WebView page is refreshed. */
     private val draftStates = ConcurrentHashMap<String, ChannelDownloaderState>()
 
     private var measureJob: Job? = null
+    private var toastJob: Job? = null
+    private var toastSeq: Long = 0L
+
+    /** Shows a short confirmation overlay above the picker, then clears it automatically. */
+    fun showToast(message: String, durationMs: Long = 3000L) {
+        if (message.isBlank()) return
+        val id = ++toastSeq
+        _toast.value = ChannelPickerToast(id, message)
+        toastJob?.cancel()
+        toastJob = viewModelScope.launch {
+            delay(durationMs)
+            if (_toast.value?.id == id) _toast.value = null
+        }
+    }
+
+    fun clearToast() {
+        toastJob?.cancel()
+        toastJob = null
+        _toast.value = null
+    }
 
     fun open(
         url: String,
@@ -363,6 +411,7 @@ class ChannelDownloaderViewModel : ViewModel() {
             )
         }
         cancelMeasure()
+        clearToast()
         _state.value = null
     }
 
@@ -770,18 +819,17 @@ class ChannelDownloaderViewModel : ViewModel() {
         } else {
             emptyList()
         }
+        val confirmation = channelQueueConfirmationMessage(
+            queuedCount = finalItems.size,
+            skippedCount = skippedIds.size,
+            isRequeue = isRequeue,
+            isAudioOnly = current.isAudioOnlyTab
+        )
 
         if (!isRequeue) {
             _state.value = current.copy(
                 lastSkippedIds = skippedIds,
-                statusMessage = when {
-                    finalItems.isEmpty() && skippedIds.isNotEmpty() ->
-                        "All ${skippedIds.size} selected video(s) are already queued or completed."
-                    skippedIds.isNotEmpty() ->
-                        "Queued ${finalItems.size} · skipped ${skippedIds.size} (already queued)"
-                    else ->
-                        "Queued ${finalItems.size} video(s)"
-                }
+                statusMessage = confirmation
             )
         } else {
             val remainingSkipped = current.lastSkippedIds.filterNot { it in onlyVideoIds }
@@ -789,9 +837,10 @@ class ChannelDownloaderViewModel : ViewModel() {
                 lastSkippedIds = remainingSkipped,
                 pickerMode = null,
                 skippedSelection = emptySet(),
-                statusMessage = "Re-queued ${finalItems.size} skipped video(s)"
+                statusMessage = confirmation
             )
         }
+        showToast(confirmation)
 
         if (finalItems.isEmpty()) return null
 
@@ -866,6 +915,7 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     override fun onCleared() {
         cancelMeasure()
+        clearToast()
         super.onCleared()
     }
 

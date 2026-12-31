@@ -399,23 +399,21 @@ fun SuccessContentView(
 
     fun calculateVideoSizeText(height: Int): String {
         if (!isBatch) {
-            if (height == state.selectedVideoHeight && state.selectedVideoOption != null && state.selectedVideoOption.estimatedTotalBytes > 0L) {
-                return state.selectedVideoOption.formattedSize
-            }
-            val match = info.videoOptions.firstOrNull { it.height == height }
-            if (match != null && match.estimatedTotalBytes > 0L) {
-                return match.formattedSize
-            }
-            val estBitrate = FormatSelectorBuilder.estimateVideoBitrateBps(height, null)
-            val estBytes = (estBitrate * totalSelectedDurationSec) / 8L
-            return formatBytes(estBytes)
+            val bytes = estimateSingleVideoSizeBytes(
+                info = info,
+                height = height,
+                selectedOption = state.selectedVideoOption,
+                durationSeconds = totalSelectedDurationSec,
+                mergeAudio = state.effectiveMergeAudio
+            )
+            return formatBytes(bytes)
         } else {
             return formatBytes(
                 estimateBatchSize(
                     height = height,
                     durationSeconds = totalSelectedDurationSec,
                     videoCodec = state.batchVideoCodec,
-                    audioCodec = state.batchAudioCodec,
+                    audioCodec = normalizeBatchAudioCodecForHud(state.batchAudioCodec, state.batchVideoCodec),
                     audioQuality = state.batchAudioQuality
                 ).totalBytes
             )
@@ -445,15 +443,16 @@ fun SuccessContentView(
      */
     fun mergedSizeFor(option: VideoQualityOption?): String {
         if (option == null) return ""
-        if (option.isMuxed) return option.formattedSize
-        val audioBytes = state.effectiveMergeAudio?.estimatedBytes?.takeIf { it > 0L }
-            ?: option.audioStreamBytes
-        return formatBytes(option.videoOnlyBytes + audioBytes)
+        return formatBytes(mergedVideoAudioBytes(option, state.effectiveMergeAudio))
     }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .pickerHorizontalSwipe(
+                onSwipeLeft = { if (!state.isAudioOnlyTab) onTabSelected(true) },
+                onSwipeRight = { if (state.isAudioOnlyTab) onTabSelected(false) }
+            )
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         // 1. Subtle top drag handle
@@ -559,12 +558,7 @@ fun SuccessContentView(
                         ) {
                             rowHeights.forEach { height ->
                                 val isSelected = height == state.selectedVideoHeight
-                                val defaultOptionForHeight = remember(info.videoOptions, height) {
-                                    info.videoOptions.firstOrNull { it.height == height && it.vcodec == "H.264" }
-                                        ?: info.videoOptions.firstOrNull { it.height == height }
-                                }
-                                val displayOption = if (isSelected) (state.selectedVideoOption ?: defaultOptionForHeight) else defaultOptionForHeight
-                                val sizeLabel = if (isBatch) calculateVideoSizeText(height) else mergedSizeFor(displayOption)
+                                val sizeLabel = calculateVideoSizeText(height)
                                 val qualityBadge = when (height) {
                                     2160 -> "4K UHD"
                                     1440 -> "2K QHD"
