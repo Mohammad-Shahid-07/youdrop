@@ -90,10 +90,11 @@ fun ChannelDownloaderSheet(
 ) {
     val state by viewModel.state.collectAsState()
     val current = state ?: return
+    val defaults by DownloadDefaults.defaults.collectAsState()
+    val useClassic = defaults.classicFormatPicker
     val theme = AppTheme.colors
-    val accent = AppTheme.accent
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * (if (useClassic) 0.9f else 0.92f)).dp
 
     ModalBottomSheet(
         onDismissRequest = {
@@ -102,22 +103,33 @@ fun ChannelDownloaderSheet(
             onDismiss()
         },
         sheetState = sheetState,
-        containerColor = theme.cardBg,
+        containerColor = if (useClassic) theme.cardBg else Color.Transparent,
+        scrimColor = Color.Black.copy(alpha = if (useClassic) 0.55f else 0.72f),
         dragHandle = null,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        shape = RoundedCornerShape(topStart = if (useClassic) 24.dp else 28.dp, topEnd = if (useClassic) 24.dp else 28.dp)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeight)
         ) {
-            ChannelDownloaderContent(
-                state = current,
-                viewModel = viewModel,
-                onQueueRequested = { onQueueRequested(current) },
-                onOpenPickerRequested = { onOpenPickerRequested(current) },
-                onStopScroll = onStopScroll
-            )
+            if (useClassic) {
+                ChannelDownloaderContent(
+                    state = current,
+                    viewModel = viewModel,
+                    onQueueRequested = { onQueueRequested(current) },
+                    onOpenPickerRequested = { onOpenPickerRequested(current) },
+                    onStopScroll = onStopScroll
+                )
+            } else {
+                FuturisticChannelSheet(
+                    state = current,
+                    viewModel = viewModel,
+                    onQueueRequested = { onQueueRequested(current) },
+                    onOpenPickerRequested = { onOpenPickerRequested(current) },
+                    onStopScroll = onStopScroll
+                )
+            }
         }
     }
 

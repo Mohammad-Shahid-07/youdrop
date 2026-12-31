@@ -1181,7 +1181,39 @@ object YouTubeJsScripts {
                 thumbnailUrl: it.thumbnailUrl
             });
         }
-        return { key: vgListKey(), items: clean };
+        return { key: vgListKey(), totalCount: vgParseTotalListCount(), items: clean };
+    }
+
+    function vgParseCountText(txt) {
+        if (!txt) return 0;
+        var m = String(txt).replace(/,/g, '').match(/(\d+(?:\.\d+)?)\s*([KMB])?\s*videos?/i);
+        if (!m) return 0;
+        var n = parseFloat(m[1]);
+        if (!isFinite(n) || n <= 0) return 0;
+        var suffix = (m[2] || '').toUpperCase();
+        if (suffix === 'K') n *= 1000;
+        else if (suffix === 'M') n *= 1000000;
+        else if (suffix === 'B') n *= 1000000000;
+        return Math.round(n);
+    }
+
+    function vgParseTotalListCount() {
+        try {
+            var headers = document.querySelectorAll('ytm-playlist-header-renderer, yt-page-header-view-model, ytm-c4-tabbed-header-renderer, ytd-playlist-header-renderer, ytd-c4-tabbed-header-renderer');
+            for (var i = 0; i < headers.length; i++) {
+                var c = vgParseCountText(headers[i].innerText || headers[i].textContent || '');
+                if (c > 0) return c;
+            }
+            var raw = window.ytInitialData;
+            if (raw && typeof raw === 'object') {
+                var s = JSON.stringify(raw);
+                var pm = s.match(/"numVideosText"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([\d,]+)"/);
+                if (pm) return parseInt(pm[1].replace(/,/g, ''), 10) || 0;
+                var sm = s.match(/"stats"\s*:\s*\[\{"runs"\s*:\s*\[\{"text"\s*:\s*"([\d,]+)"/);
+                if (sm) return parseInt(sm[1].replace(/,/g, ''), 10) || 0;
+            }
+        } catch (e) {}
+        return 0;
     }
 
     window.__youdropCollectListItemsJson = function() {

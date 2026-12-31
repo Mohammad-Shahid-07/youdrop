@@ -39,7 +39,9 @@ data class DownloadDefaultsData(
     /** Show a Download button on channel Videos/Shorts/Live tabs opening the channel batch panel. */
     val channelDownloaderEnabled: Boolean = false,
     /** When channel downloader is enabled, reuse its full panel for playlist pages too. */
-    val useChannelPanelForPlaylists: Boolean = false
+    val useChannelPanelForPlaylists: Boolean = false,
+    /** When true, use the classic picker design; when false (default), use the futuristic HUD design. */
+    val classicFormatPicker: Boolean = false
 ) {
     /** yt-dlp `--sub-langs` value derived from the preference (exact English codes, no wildcards). */
     val subtitleLanguages: String
@@ -74,6 +76,7 @@ object DownloadDefaults {
     private const val KEY_CARD_ACTION_MODE = "card_action_mode"
     private const val KEY_CHANNEL_DOWNLOADER_ENABLED = "channel_downloader_enabled"
     private const val KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS = "use_channel_panel_for_playlists"
+    private const val KEY_CLASSIC_FORMAT_PICKER = "classic_format_picker"
 
     const val SUBTITLE_MODE_OFF = "OFF"
     const val SUBTITLE_MODE_EMBED = "EMBED"
@@ -167,6 +170,7 @@ object DownloadDefaults {
     fun setCardActionMode(context: Context, mode: String) = update(context, KEY_CARD_ACTION_MODE, mode)
     fun setChannelDownloaderEnabled(context: Context, enabled: Boolean) = update(context, KEY_CHANNEL_DOWNLOADER_ENABLED, enabled)
     fun setUseChannelPanelForPlaylists(context: Context, enabled: Boolean) = update(context, KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, enabled)
+    fun setClassicFormatPicker(context: Context, enabled: Boolean) = update(context, KEY_CLASSIC_FORMAT_PICKER, enabled)
 
     private fun update(context: Context, key: String, value: Any) {
         val appContext = context.applicationContext
@@ -210,7 +214,8 @@ object DownloadDefaults {
             showQuickButton = prefs.getBoolean(KEY_SHOW_QUICK_BUTTON, d.showQuickButton),
             cardActionMode = cardActionMode,
             channelDownloaderEnabled = prefs.getBoolean(KEY_CHANNEL_DOWNLOADER_ENABLED, d.channelDownloaderEnabled),
-            useChannelPanelForPlaylists = prefs.getBoolean(KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, d.useChannelPanelForPlaylists)
+            useChannelPanelForPlaylists = prefs.getBoolean(KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, d.useChannelPanelForPlaylists),
+            classicFormatPicker = prefs.getBoolean(KEY_CLASSIC_FORMAT_PICKER, d.classicFormatPicker)
         )
     }
 }

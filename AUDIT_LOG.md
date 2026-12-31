@@ -3820,6 +3820,32 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 
 ---
 
+## December 31, 2026: Futuristic HUD Format Picker Design (Default) + Theme & Classic Toggle
+
+### 1. Context
+
+- User supplied 3 design archives (`single_Video_download_sheet_futuristic-project(1).zip`, `Playlist_video_list_futuristic-project.zip`, `channel_picker,panel_futuristic-project(3).zip`) covering Single Video, Standard Playlist, and Channel/Batch Playlist sheets.
+- Requested:
+  - Toggle **Classic format picker design** placed right below **Theme & Appearance** in Settings (**OFF by default** = new futuristic design, **ON** = existing classic design).
+  - Exact futuristic cyan/purple palette added as a selectable **Futuristic** theme (with **Cyan** accent swatch) + full adaptation to any other selected theme/accent.
+  - Bundled `Oxanium` font weights (`400`, `500`, `700`).
+  - Only `AAC (M4A)` and `Opus (WebM)` on Channel/Playlist Format tabs.
+  - Audio tab matches each panel's own Video tab `Audio quality` selector (2-column compact box on Single Video; 5-bar rising equalizer on Playlist & Channel).
+  - Zero dummy controls — all new UI controls wired to real data/logic.
+
+### 2. Changes (Uncommitted on `v2`)
+
+- **`app/src/main/res/font/oxanium_{regular,medium,bold}.ttf`**: bundled official Google Fonts `Oxanium` TTFs (~85 KB total).
+- **`app/src/main/java/com/youdrop/app/ui/theme/AppTheme.kt`**: added `AppThemes.Futuristic`, `AccentSwatches.Cyan`, and `OxaniumFontFamily`. Selecting `Futuristic` restores `Cyan` accent in one tap (still overridable afterwards).
+- **`app/src/main/java/com/youdrop/app/core/preferences/DownloadDefaults.kt`** & **`SettingsScreen.kt`**: added `classicFormatPicker` (default `false`), aligned the 5th theme card row with `Spacer`, and added the **Classic format picker design** toggle right below **Theme & Appearance**.
+- **`app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`** & **`ChannelDownloaderViewModel.kt`**: enhanced `vgCollectListItems()` to also scrape `totalCount` from YouTube headers / `ytInitialData` and store `totalAvailableCount` for real `loaded/total` stat display.
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticPickerComponents.kt`** (new): shared HUD palette (exact `#090D17`/`#5CF2E3`/`#8B7CFF` on `Futuristic`+`Cyan`, adaptive on all other themes), shell, glowing handle, outlined fieldset box, 3-col & 2-col proportional size-bar cards, inline pill rows, 5-bar rising equalizer, stacked Video/Audio bar, 20-tick radial gauge, floating-label inputs, glowing switch, and `Options` tab (quick `Downloads`/`Music`/`Movies` + pencil custom dialog + 2×2 option tiles).
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticSingleAndPlaylistSheet.kt`** (new): single-video sheet (real `Audio language` grouping + `"All languages"` dialog, `Audio codec`, 2-col `Audio quality` on both Video & Audio tabs) and standard playlist sheet (3-col size bars, `Video codec`, `AAC`/`Opus`, 5-bar equalizer on both Video & Audio tabs, draggable `Videos` list with optional parsed `E02`/`EP` badges).
+- **`app/src/main/java/com/youdrop/app/ui/modal/FuturisticChannelSheet.kt`** (new): channel/batch playlist sheet (2-col compact resolution grid, `Video codec`, `AAC`/`Opus`, 5-bar equalizer on both Video & Audio tabs, 20-tick radial gauge + `loaded/total`/`selected`/`already queued` pills, `Choose videos…`, `See N skipped…`, `Estimate exact sizes`, `Range` with auto-load hint, min/max duration filter, 3 switch rows, and `Options` tab).
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`** & **`ChannelDownloaderSheet.kt`**: branched cleanly on `DownloadDefaults.defaults.collectAsState().value.classicFormatPicker`.
+
+---
+
 ## December 30, 2026: Channel/Playlist Panel Already-Queued Picker Selection
 
 ### 1. Context

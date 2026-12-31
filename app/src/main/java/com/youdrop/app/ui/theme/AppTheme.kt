@@ -14,6 +14,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import com.youdrop.app.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -146,7 +150,31 @@ object AppThemes {
         errorRed = Color(0xFFB3261E)
     )
 
-    val ALL = listOf(Obsidian, Daylight, Botanical, WarmSand)
+    val Futuristic = AppThemePalette(
+        id = "futuristic",
+        name = "Futuristic",
+        modeLabel = "HUD",
+        isDark = true,
+        outerBg = Color(0xFF03050A),
+        phoneBg = Color(0xFF03050A),
+        cardBg = Color(0xFF0E1422),
+        cardAltBg = Color(0xFF090D17),
+        sheetBg = Color(0xFF090D17),
+        pillBg = Color(0xFF0D2A33),
+        pillTrackBg = Color(0xFF101727),
+        textPrimary = Color(0xFFEAF2FF),
+        textSecondary = Color(0xFFB9C6DE),
+        textMuted = Color(0xFF8FA0BD),
+        ctaBg = Color(0xFF5CF2E3),
+        ctaText = Color(0xFF060A12),
+        swatchBg = Color(0xFF090D17),
+        swatchCard = Color(0xFF0E1422),
+        dividerColor = Color(0xFF1F2A40),
+        successGreen = Color(0xFF5CF2E3),
+        errorRed = Color(0xFFFF6B7A)
+    )
+
+    val ALL = listOf(Obsidian, Daylight, Botanical, WarmSand, Futuristic)
 
     fun fromId(id: String): AppThemePalette {
         return ALL.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Obsidian
@@ -154,6 +182,7 @@ object AppThemes {
 }
 
 object AccentSwatches {
+    val Cyan = AccentSwatch("cyan", "Cyan", Color(0xFF5CF2E3), Color(0xFF060A12))
     val Sky = AccentSwatch("sky", "Sky", Color(0xFF9BE4F8), Color(0xFF0B1920))
     val Lime = AccentSwatch("lime", "Lime", Color(0xFFC8F169), Color(0xFF141C04))
     val Mint = AccentSwatch("mint", "Mint", Color(0xFF80F5C9), Color(0xFF072117))
@@ -161,12 +190,18 @@ object AccentSwatches {
     val Rose = AccentSwatch("rose", "Rose", Color(0xFFF6A6C1), Color(0xFF260B15))
     val Gold = AccentSwatch("gold", "Gold", Color(0xFFE5A93C), Color(0xFF1F1410))
 
-    val ALL = listOf(Sky, Lime, Mint, Coral, Rose, Gold)
+    val ALL = listOf(Cyan, Sky, Lime, Mint, Coral, Rose, Gold)
 
     fun fromId(id: String): AccentSwatch {
         return ALL.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Sky
     }
 }
+
+val OxaniumFontFamily = FontFamily(
+    Font(R.font.oxanium_regular, FontWeight.Normal),
+    Font(R.font.oxanium_medium, FontWeight.Medium),
+    Font(R.font.oxanium_bold, FontWeight.Bold)
+)
 
 class ThemeManager private constructor(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences("youdrop_theme_prefs", Context.MODE_PRIVATE)
@@ -180,7 +215,13 @@ class ThemeManager private constructor(context: Context) {
     fun setTheme(themeId: String) {
         val palette = AppThemes.fromId(themeId)
         _themeState.value = palette
-        prefs.edit().putString(KEY_THEME, palette.id).apply()
+        val editor = prefs.edit().putString(KEY_THEME, palette.id)
+        // Restore the exact futuristic cyan/purple palette in one tap when Futuristic is chosen.
+        if (palette.id == AppThemes.Futuristic.id) {
+            _accentState.value = AccentSwatches.Cyan
+            editor.putString(KEY_ACCENT, AccentSwatches.Cyan.id)
+        }
+        editor.apply()
     }
 
     fun setAccent(accentId: String) {

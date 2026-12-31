@@ -373,6 +373,9 @@ fun SettingsScreen(
                                         }
                                     }
                                 }
+                                repeat(2 - rowThemes.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
                             }
                         }
                     }
@@ -436,6 +439,53 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // SECTION 0B: CLASSIC FORMAT PICKER TOGGLE (OFF = new futuristic HUD design)
+            Surface(
+                color = currentTheme.cardBg,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, currentTheme.dividerColor),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Classic format picker design",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            color = currentTheme.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (downloadDefaults.classicFormatPicker) {
+                                "On: using the classic picker sheets."
+                            } else {
+                                "Off (default): using the new futuristic picker design."
+                            },
+                            fontSize = 11.5.sp,
+                            color = currentTheme.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = downloadDefaults.classicFormatPicker,
+                        onCheckedChange = { DownloadDefaults.setClassicFormatPicker(context, it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = currentAccent.text,
+                            checkedTrackColor = currentAccent.color,
+                            uncheckedThumbColor = currentTheme.textMuted,
+                            uncheckedTrackColor = currentTheme.pillBg
+                        )
+                    )
                 }
             }
 

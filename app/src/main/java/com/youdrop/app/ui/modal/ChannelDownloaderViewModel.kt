@@ -106,6 +106,8 @@ data class ChannelDownloaderState(
     val embedChapters: Boolean = false,
     val selectedDownloadFolder: String = "Download/YouDrop",
     val items: List<ChannelListVideoItem> = emptyList(),
+    /** Total videos reported by YouTube's playlist/channel header (0 when unknown). */
+    val totalAvailableCount: Int = 0,
     val unpickedIds: Set<String> = emptySet(),
     val forcedIds: Set<String> = emptySet(),
     val queuedMarkersByVid: Map<String, QueuedTaskMarker> = emptyMap(),
@@ -269,7 +271,9 @@ class ChannelDownloaderViewModel : ViewModel() {
         val prev = _state.value?.takeIf { it.listKey == listKey && listKey.isNotBlank() }
             ?: if (listKey.isNotBlank()) draftStates[listKey] else null
         val markerMap = indexMarkers(queuedMarkers)
-        val parsedItems = initialItemsJson?.let { parseCollectedItemsJson(it).second }.orEmpty()
+        val parsedBundle = initialItemsJson?.let { parseCollectedItemsJson(it) }
+        val parsedItems = parsedBundle?.items.orEmpty()
+        val parsedTotal = parsedBundle?.totalCount ?: 0
 
         val base = if (prev != null) {
             prev.copy(
@@ -277,6 +281,7 @@ class ChannelDownloaderViewModel : ViewModel() {
                 title = title.ifBlank { prev.title },
                 isChannel = isChannel,
                 items = if (parsedItems.isNotEmpty()) parsedItems else prev.items,
+                totalAvailableCount = if (parsedTotal > 0) parsedTotal else prev.totalAvailableCount,
                 queuedMarkersByVid = markerMap,
                 isScrolling = false,
                 isMeasuring = false,
@@ -302,6 +307,7 @@ class ChannelDownloaderViewModel : ViewModel() {
                 subtitleLanguages = d.subtitleLanguages,
                 embedChapters = d.embedChapters,
                 items = parsedItems,
+                totalAvailableCount = parsedTotal,
                 queuedMarkersByVid = markerMap
             )
         }
@@ -315,7 +321,9 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     fun applyCollectedItemsJson(json: String) {
         val current = _state.value ?: return
-        val (key, parsed) = parseCollectedItemsJson(json)
+        val bundle = parseCollectedItemsJson(json)
+        val key = bundle.key
+        val parsed = bundle.items
         if (parsed.isEmpty() && current.items.isNotEmpty() && key == current.listKey) return
         val listChanged = key.isNotBlank() && current.listKey.isNotBlank() && key != current.listKey
         val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
@@ -324,6 +332,11 @@ class ChannelDownloaderViewModel : ViewModel() {
         _state.value = current.copy(
             listKey = key.ifBlank { current.listKey },
             items = parsed,
+            totalAvailableCount = when {
+                bundle.totalCount > 0 -> bundle.totalCount
+                listChanged -> 0
+                else -> current.totalAvailableCount
+            },
             rangeError = rangeErr,
             unpickedIds = if (listChanged) emptySet() else current.unpickedIds,
             forcedIds = if (listChanged) emptySet() else current.forcedIds,
@@ -475,7 +488,9 @@ class ChannelDownloaderViewModel : ViewModel() {
         itemsJson: String
     ): PendingScrollAction {
         val current = _state.value ?: return PendingScrollAction.NONE
-        val parsed = if (itemsJson.isNotBlank()) parseCollectedItemsJson(itemsJson).second else current.items
+        val bundle = if (itemsJson.isNotBlank()) parseCollectedItemsJson(itemsJson) else null
+        val parsed = bundle?.items ?: current.items
+        val nextTotal = bundle?.totalCount?.takeIf { it > 0 } ?: current.totalAvailableCount
         val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
             parseBatchRangeSpec(it, null).second
         }
@@ -492,6 +507,7 @@ class ChannelDownloaderViewModel : ViewModel() {
         }
         _state.value = current.copy(
             items = parsed.ifEmpty { current.items },
+            totalAvailableCount = nextTotal,
             rangeError = rangeErr,
             isScrolling = !done,
             scrollLoadedCount = loaded,
@@ -868,11 +884,18 @@ class ChannelDownloaderViewModel : ViewModel() {
         return map
     }
 
-    private fun parseCollectedItemsJson(raw: String): Pair<String, List<ChannelListVideoItem>> {
+    private data class CollectedBundle(
+        val key: String,
+        val totalCount: Int,
+        val items: List<ChannelListVideoItem>
+    )
+
+    private fun parseCollectedItemsJson(raw: String): CollectedBundle {
         return runCatching {
             val root = JSONObject(raw)
             val key = root.optString("key")
-            val arr = root.optJSONArray("items") ?: return key to emptyList()
+            val totalCount = root.optInt("totalCount", 0).coerceAtLeast(0)
+            val arr = root.optJSONArray("items") ?: return CollectedBundle(key, totalCount, emptyList())
             val list = ArrayList<ChannelListVideoItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -885,8 +908,8 @@ class ChannelDownloaderViewModel : ViewModel() {
                 val thumb = obj.optString("thumbnailUrl").ifBlank { "https://i.ytimg.com/vi/$vid/default.jpg" }
                 list.add(ChannelListVideoItem(vid, url, idx, title, dur, thumb))
             }
-            key to list
-        }.getOrElse { "" to emptyList() }
+            CollectedBundle(key, totalCount, list)
+        }.getOrElse { CollectedBundle("", 0, emptyList()) }
     }
 
     private fun computeExactBytesFromPlayerJson(

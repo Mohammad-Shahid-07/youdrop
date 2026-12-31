@@ -98,6 +98,8 @@ fun QualityPickerBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by viewModel.uiState.collectAsState()
+    val defaults by DownloadDefaults.defaults.collectAsState()
+    val useClassic = defaults.classicFormatPicker
     val theme = AppTheme.colors
 
     if (state != null) {
@@ -109,10 +111,49 @@ fun QualityPickerBottomSheet(
             sheetState = sheetState,
             containerColor = Color.Transparent,
             dragHandle = null,
-            scrimColor = Color.Black.copy(alpha = 0.55f)
+            scrimColor = Color.Black.copy(alpha = if (useClassic) 0.55f else 0.72f)
         ) {
             val configuration = LocalConfiguration.current
-            val maxSheetHeight = (configuration.screenHeightDp * 0.88f).dp
+            val maxSheetHeight = (configuration.screenHeightDp * (if (useClassic) 0.88f else 0.92f)).dp
+            val uiState = state
+            if (!useClassic && uiState is QualityPickerUiState.Success) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxSheetHeight)
+                ) {
+                    FuturisticSingleAndPlaylistSheet(
+                        state = uiState,
+                        onTabSelected = { isAudioOnly -> viewModel.selectTab(isAudioOnly) },
+                        onVideoHeightSelected = { h -> viewModel.selectVideoHeight(h) },
+                        onVideoVariantSelected = { variant -> viewModel.selectVideoVariant(variant) },
+                        onMergeAudioStreamSelected = { key -> viewModel.selectMergeAudioStream(key) },
+                        onBatchVideoCodecSelected = { codec -> viewModel.selectBatchVideoCodec(codec) },
+                        onBatchAudioCodecSelected = { codec -> viewModel.selectBatchAudioCodec(codec) },
+                        onBatchAudioQualitySelected = { quality -> viewModel.selectBatchAudioQuality(quality) },
+                        onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
+                        onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
+                        onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
+                        onBatchRangeChanged = { raw -> viewModel.updateBatchRange(raw) },
+                        onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
+                        onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
+                        onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
+                        onToggleSaveSubtitleFile = { enabled -> viewModel.toggleSaveSubtitleFile(enabled) },
+                        onToggleSubtitleAutoFallback = { enabled -> viewModel.toggleSubtitleAutoFallback(enabled) },
+                        onToggleEmbedChapters = { enabled -> viewModel.toggleEmbedChapters(enabled) },
+                        onMoveItemUp = { index -> viewModel.moveBatchItemUp(index) },
+                        onMoveItemDown = { index -> viewModel.moveBatchItemDown(index) },
+                        onMoveItem = { from, to -> viewModel.moveBatchItem(from, to) },
+                        onDownloadFolderSelected = { folder -> viewModel.setDownloadFolder(folder) },
+                        onStartDownload = {
+                            viewModel.buildDownloadRequestSpec()?.let { spec ->
+                                viewModel.dismiss()
+                                onConfirmDownload(spec)
+                            }
+                        }
+                    )
+                }
+            } else {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -126,7 +167,7 @@ fun QualityPickerBottomSheet(
                 border = BorderStroke(1.dp, theme.dividerColor),
                 shadowElevation = 8.dp
             ) {
-                when (val uiState = state) {
+                when (uiState) {
                     is QualityPickerUiState.Loading -> {
                         LoadingView(payloadTitle = uiState.payload.title)
                     }
@@ -167,6 +208,7 @@ fun QualityPickerBottomSheet(
                     }
                     null -> {}
                 }
+            }
             }
         }
     }
