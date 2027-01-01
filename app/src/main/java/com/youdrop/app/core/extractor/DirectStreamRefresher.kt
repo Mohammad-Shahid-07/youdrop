@@ -25,7 +25,7 @@ object DirectStreamRefresher {
         val note: String
     )
 
-    private data class ParsedFormat(
+    internal data class ParsedFormat(
         val url: String,
         val itag: String?,
         val mimeType: String,
@@ -145,6 +145,80 @@ object DirectStreamRefresher {
         return null
     }
 
+    internal fun selectVideoFormat(
+        formats: List<ParsedFormat>,
+        preferredVideoFormatId: String?,
+        targetHeight: Int?,
+        preferredVideoCodec: String?
+    ): ParsedFormat? {
+        val videos = formats.filter { it.hasVideo }
+        if (videos.isEmpty()) return null
+        preferredVideoFormatId?.let { id ->
+            videos.firstOrNull { it.itag == id }?.let { return it }
+        }
+        val pool = videos.filter { !it.progressive }.ifEmpty { videos }
+        val codecOrder = FormatSelectorBuilder.videoCodecFallbackOrder(preferredVideoCodec)
+
+        fun pickByCodec(candidates: List<ParsedFormat>): ParsedFormat? {
+            if (candidates.isEmpty()) return null
+            for (codec in codecOrder) {
+                val match = candidates.filter { it.codecFamily == codec }.maxByOrNull { it.bitrateKbps }
+                if (match != null) return match
+            }
+            return candidates.maxByOrNull { it.bitrateKbps }
+        }
+
+        if (targetHeight == null || targetHeight <= 0) {
+            return pickByCodec(pool)
+        }
+        val heights = pool.map { it.height }.filter { it > 0 }.distinct()
+        val chosenHeight = when {
+            targetHeight in heights -> targetHeight
+            else -> heights.filter { it > targetHeight }.minOrNull()
+                ?: heights.filter { it < targetHeight }.maxOrNull()
+        } ?: return pickByCodec(pool)
+        return pickByCodec(pool.filter { it.height == chosenHeight })
+    }
+
+    internal fun selectAudioFormat(
+        formats: List<ParsedFormat>,
+        preferredAudioFormatId: String?,
+        audioContainerConstraint: String?,
+        preferredAudioBitrateKbps: Int?,
+        preferredAudioTrackId: String?
+    ): ParsedFormat? {
+        val allAudios = formats.filter { it.hasAudio }
+        if (allAudios.isEmpty()) return null
+        // A language-specific task must never silently switch to another audio track.
+        val trackPool = if (!preferredAudioTrackId.isNullOrBlank()) {
+            allAudios.filter { it.audioTrackId == preferredAudioTrackId }
+        } else {
+            allAudios
+        }
+        if (trackPool.isEmpty()) return null
+
+        val preferredPool = if (audioContainerConstraint != null) {
+            trackPool.filter { it.container == audioContainerConstraint }.ifEmpty { trackPool }
+        } else {
+            trackPool
+        }
+        preferredAudioFormatId?.let { id ->
+            preferredPool.firstOrNull { it.itag == id }?.let { return it }
+            trackPool.firstOrNull { it.itag == id }?.let { return it }
+        }
+        if (preferredAudioBitrateKbps == null || preferredAudioBitrateKbps <= 0) {
+            return preferredPool.maxByOrNull { it.bitrateKbps }
+        }
+        val tolerance = 16
+        return preferredPool
+            .filter { abs(it.bitrateKbps - preferredAudioBitrateKbps) <= tolerance }
+            .maxByOrNull { it.bitrateKbps }
+            ?: preferredPool
+                .filter { it.bitrateKbps <= preferredAudioBitrateKbps + tolerance }
+                .maxByOrNull { it.bitrateKbps }
+            ?: preferredPool.minByOrNull { abs(it.bitrateKbps - preferredAudioBitrateKbps) }
+    }
+
     private fun buildFromOutcome(
         videoId: String,
         outcome: InnerTubeFastClient.PlayerFetchOutcome,
@@ -188,21 +262,17 @@ object DirectStreamRefresher {
             if (isWebPoClient && !gvsPo.isNullOrBlank()) {
                 WebViewSessionManager.appendPotToStreamUrl(rawUrl, gvsPo)
             } else rawUrl
-        val requestedCodec = normalizeCodecFamily(preferredVideoCodec)
         val requestedContainer = preferredAudioContainer?.lowercase()?.takeIf { it == "mp4" || it == "webm" }
 
         val videoFormat = if (audioOnly) {
             null
         } else {
-            val videos = formats.filter { it.hasVideo }
-            val exact = preferredVideoFormatId?.let { id -> videos.firstOrNull { it.itag == id } }
-            exact ?: videos
-                .filter { !it.progressive }
-                .firstOrNull { candidate ->
-                    val heightOk = targetHeight == null || targetHeight <= 0 || candidate.height == targetHeight
-                    val codecOk = requestedCodec == null || candidate.codecFamily == requestedCodec
-                    heightOk && codecOk
-                }
+            selectVideoFormat(
+                formats = formats,
+                preferredVideoFormatId = preferredVideoFormatId,
+                targetHeight = targetHeight,
+                preferredVideoCodec = preferredVideoCodec
+            )
         }
 
         val audioContainerConstraint = requestedContainer ?: run {
@@ -210,7 +280,7 @@ object DirectStreamRefresher {
             if (audioOnly) {
                 when (outputContainer) {
                     "m4a" -> "mp4"
-                    "webm" -> "webm"
+                    "webm", "opus" -> "webm"
                     else -> null
                 }
             } else {
@@ -222,28 +292,13 @@ object DirectStreamRefresher {
             }
         }
 
-        val audioFormat = run {
-            val allAudios = formats.filter { it.hasAudio }
-            // A language-specific task must never silently switch to another audio track.
-            val audios = if (!preferredAudioTrackId.isNullOrBlank()) {
-                allAudios.filter { it.audioTrackId == preferredAudioTrackId }
-            } else {
-                allAudios
-            }
-            val containerOk = { candidate: ParsedFormat ->
-                audioContainerConstraint == null || candidate.container == audioContainerConstraint
-            }
-            val exact = preferredAudioFormatId?.let { id ->
-                audios.firstOrNull { it.itag == id && containerOk(it) }
-            }
-            exact ?: audios
-                .filter(containerOk)
-                .filter { candidate ->
-                    preferredAudioBitrateKbps == null ||
-                        abs(candidate.bitrateKbps - preferredAudioBitrateKbps) <= 16
-                }
-                .maxByOrNull { it.bitrateKbps }
-        }
+        val audioFormat = selectAudioFormat(
+            formats = formats,
+            preferredAudioFormatId = preferredAudioFormatId,
+            audioContainerConstraint = audioContainerConstraint,
+            preferredAudioBitrateKbps = preferredAudioBitrateKbps,
+            preferredAudioTrackId = preferredAudioTrackId
+        )
 
         val video = videoFormat?.let {
             DirectStreamSource(

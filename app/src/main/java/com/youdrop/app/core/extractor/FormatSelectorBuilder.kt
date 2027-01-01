@@ -9,7 +9,25 @@ package com.youdrop.app.core.extractor
 object FormatSelectorBuilder {
 
     /**
-     * Builds the yt-dlp video format selector for a given max height constraint, video codec
+     * Video codec fallback order with VP9 placed last unless the user explicitly requested VP9.
+     */
+    fun videoCodecFallbackOrder(preferredCodec: String?): List<String> {
+        val raw = preferredCodec.orEmpty().trim().uppercase()
+        return when {
+            raw.contains("AV1") || raw.contains("AV01") -> listOf("AV1", "H.264", "VP9")
+            raw.contains("VP9") || raw.contains("VP09") || raw.contains("VP8") -> listOf("VP9", "H.264", "AV1")
+            else -> listOf("H.264", "AV1", "VP9")
+        }
+    }
+
+    private fun videoSelectorClause(codecFamily: String, heightExpr: String): String = when (codecFamily) {
+        "AV1" -> "bestvideo[$heightExpr][vcodec^=av01]"
+        "VP9" -> "bestvideo[$heightExpr][vcodec^=vp9]"
+        else -> "bestvideo[$heightExpr][vcodec^=avc1]"
+    }
+
+    /**
+     * Builds the yt-dlp video format selector for a given height constraint, video codec
      * preference, and audio container preference.
      *
      * [vcodec] accepts "H.264", "VP9", "AV1" or "Auto" (null / blank also means Auto).
@@ -22,14 +40,7 @@ object FormatSelectorBuilder {
         audioLanguage: String? = null,
         audioBitrateKbps: Int? = null
     ): String {
-        val rawCodec = vcodec.trim().uppercase()
-        val normalizedCodec = when {
-            rawCodec.contains("264") || rawCodec.contains("AVC") -> "H.264"
-            rawCodec.contains("VP9") || rawCodec.contains("VP09") || rawCodec.contains("VP8") -> "VP9"
-            rawCodec.contains("AV1") || rawCodec.contains("AV01") -> "AV1"
-            rawCodec.isBlank() || rawCodec == "AUTO" -> "AUTO"
-            else -> rawCodec
-        }
+        val codecOrder = videoCodecFallbackOrder(vcodec)
         val normalizedAudio = audioPreference.trim().uppercase()
         val languageFilter = audioLanguage
             ?.trim()
@@ -42,32 +53,6 @@ object FormatSelectorBuilder {
             // and an exact cap would otherwise exclude the very stream the user picked.
             ?.let { "[abr<=${it + 16}]" }
 
-        // Preserve the proven default chains when no explicit audio preference is requested.
-        if (normalizedAudio == "AUTO" && languageFilter == null && bitrateCap == null) {
-            return when (normalizedCodec) {
-                "VP9" -> "bestvideo[height<=$height][vcodec^=vp9]+bestaudio[acodec^=opus]/" +
-                        "bestvideo[height<=$height][vcodec^=vp09]+bestaudio/" +
-                        "bestvideo[height<=$height]+bestaudio/best"
-                "AV1" -> "bestvideo[height<=$height][vcodec^=av01]+bestaudio[acodec^=mp4a]/" +
-                        "bestvideo[height<=$height][vcodec^=av01]+bestaudio/" +
-                        "bestvideo[height<=$height]+bestaudio/best"
-                "H.264", "H264", "AVC", "AUTO", "" -> "bestvideo[height<=$height][vcodec^=avc1]+bestaudio[acodec^=mp4a]/" +
-                        "bestvideo[height<=$height][ext=mp4]+bestaudio[ext=m4a]/" +
-                        "bestvideo[height<=$height]+bestaudio/" +
-                        "best[height<=$height]/best"
-                else -> "bestvideo[height<=$height]+bestaudio/" +
-                        "best[height<=$height]/best"
-            }
-        }
-
-        val videoBase = when (normalizedCodec) {
-            "VP9" -> "bestvideo[height<=$height][vcodec^=vp9]"
-            "AV1" -> "bestvideo[height<=$height][vcodec^=av01]"
-            "H.264", "H264", "AVC" -> "bestvideo[height<=$height][vcodec^=avc1]"
-            // Auto with an explicit audio preference: bias to H.264 first for MP4 safety,
-            // then let the generic fallback pick whatever exists at this height.
-            else -> "bestvideo[height<=$height][vcodec^=avc1]"
-        }
         val audioBase = when (normalizedAudio) {
             "M4A", "AAC" -> "bestaudio[ext=m4a]"
             "OPUS", "WEBM" -> "bestaudio[ext=webm]"
@@ -75,20 +60,58 @@ object FormatSelectorBuilder {
         }
         val preferredAudio = "$audioBase${bitrateCap.orEmpty()}${languageFilter.orEmpty()}"
 
+        // Preserve exact codec order (VP9 last unless requested) across exact height, then
+        // height<=target, then any available video+audio if nothing <= target exists.
+        if (normalizedAudio == "AUTO" && languageFilter == null && bitrateCap == null) {
+            val defaultAudio = when (codecOrder.first()) {
+                "VP9" -> "bestaudio[acodec^=opus]"
+                else -> "bestaudio[acodec^=mp4a]"
+            }
+            return buildString {
+                codecOrder.forEachIndexed { idx, codec ->
+                    val vClause = videoSelectorClause(codec, "height=$height")
+                    append("$vClause+$defaultAudio/")
+                    if (idx == 0 && codec == "VP9") {
+                        append("bestvideo[height=$height][vcodec^=vp09]+bestaudio/")
+                    }
+                    append("$vClause+bestaudio/")
+                }
+                codecOrder.forEach { codec ->
+                    val vClause = videoSelectorClause(codec, "height<=$height")
+                    append("$vClause+$defaultAudio/")
+                    append("$vClause+bestaudio/")
+                }
+                append("bestvideo[height<=$height]+bestaudio/")
+                append("best[height<=$height]/")
+                append("bestvideo+bestaudio/best")
+            }
+        }
+
         return buildString {
-            append("$videoBase+$preferredAudio/")
-            if (preferredAudio != audioBase) {
-                append("$videoBase+$audioBase/")
+            codecOrder.forEach { codec ->
+                val vClause = videoSelectorClause(codec, "height=$height")
+                append("$vClause+$preferredAudio/")
+                if (preferredAudio != audioBase) {
+                    append("$vClause+$audioBase/")
+                }
+            }
+            codecOrder.forEach { codec ->
+                val vClause = videoSelectorClause(codec, "height<=$height")
+                append("$vClause+$preferredAudio/")
+                if (preferredAudio != audioBase) {
+                    append("$vClause+$audioBase/")
+                }
             }
             append("bestvideo[height<=$height]+bestaudio/")
-            append("best[height<=$height]/best")
+            append("best[height<=$height]/")
+            append("bestvideo+bestaudio/best")
         }
     }
 
     /**
      * Builds the yt-dlp audio-only format selector.
      * [bitrateKbps] caps the chosen stream (with a small tolerance) when the user picked a
-     * concrete bitrate in the audio tab.
+     * concrete bitrate in the audio tab, falling back to the closest container/audio stream.
      */
     fun buildAudioSelector(extension: String, bitrateKbps: Int? = null): String {
         val cap = bitrateKbps
@@ -96,9 +119,23 @@ object FormatSelectorBuilder {
             ?.let { "[abr<=${it + 16}]" }
             .orEmpty()
         return when (extension.lowercase()) {
-            "m4a", "aac" -> "bestaudio[ext=m4a]$cap/bestaudio[acodec^=mp4a]$cap/bestaudio$cap/best"
-            "opus", "webm" -> "bestaudio[ext=webm]$cap/bestaudio[acodec^=opus]$cap/bestaudio$cap/best"
-            else -> "bestaudio$cap/best"
+            "m4a", "aac" -> buildString {
+                if (cap.isNotEmpty()) {
+                    append("bestaudio[ext=m4a]$cap/bestaudio[acodec^=mp4a]$cap/")
+                }
+                append("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/")
+                if (cap.isNotEmpty()) append("bestaudio$cap/")
+                append("bestaudio/best")
+            }
+            "opus", "webm" -> buildString {
+                if (cap.isNotEmpty()) {
+                    append("bestaudio[ext=webm]$cap/bestaudio[acodec^=opus]$cap/")
+                }
+                append("bestaudio[ext=webm]/bestaudio[acodec^=opus]/")
+                if (cap.isNotEmpty()) append("bestaudio$cap/")
+                append("bestaudio/best")
+            }
+            else -> if (cap.isNotEmpty()) "bestaudio$cap/bestaudio/best" else "bestaudio/best"
         }
     }
 

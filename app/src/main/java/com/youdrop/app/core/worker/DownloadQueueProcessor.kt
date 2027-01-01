@@ -85,7 +85,7 @@ object DownloadQueueProcessor {
             val appContext = context.applicationContext
             val database = AppDatabase.getInstance(appContext)
             val dao = database.downloadDao()
-            val maxConcurrency = AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)
+            val initialConcurrency = AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)
             var observedWake = wakeCounter.get()
             val loopMode = DownloadEnginePreferences.getMode(appContext)
             val loopFragmentN = if (loopMode == DownloadEngineMode.FAST) 8 else 1
@@ -93,12 +93,12 @@ object DownloadQueueProcessor {
             DebugEventLog.record(
                 appContext,
                 "worker",
-                "loop started runner=$runner maxConcurrency=$maxConcurrency mode=${loopMode.name} fragmentN=$loopFragmentN"
+                "loop started runner=$runner maxConcurrency=$initialConcurrency mode=${loopMode.name} fragmentN=$loopFragmentN"
             )
             Timber.i(
                 "DownloadQueueProcessor started (runner=%s, maxConcurrency=%d, mode=%s, -N %d)",
                 runner,
-                maxConcurrency,
+                initialConcurrency,
                 loopMode.name,
                 loopFragmentN
             )
@@ -135,6 +135,7 @@ object DownloadQueueProcessor {
                                 PlayerCacheSingleFlightGate.release(orphanLeader)
                             }
                         }
+                        val maxConcurrency = AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)
                         val availableSlots = maxConcurrency - activeJobs.size
                         if (availableSlots > 0) {
                             val pendingTasks = dao.getNextPendingTasks(availableSlots)

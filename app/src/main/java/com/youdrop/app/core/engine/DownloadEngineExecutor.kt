@@ -534,7 +534,7 @@ object DownloadEngineExecutor {
                 else -> isFresh(directVideoSource) && isFresh(directAudioSource)
             }
 
-            fun exactMatchReason(): String? {
+            fun exactMatchReason(allowFallbackPair: Boolean = false): String? {
                 if (!nativeAllowed) return nativeSkipReason
                 if (requiresYtDlpExtras) return "chapter embedding requires yt-dlp"
                 if (!nativeAudioCompatible) return "audio output .$outputExtLower requires yt-dlp transcode"
@@ -545,6 +545,7 @@ object DownloadEngineExecutor {
                         else -> "video/audio source"
                     }
                 }
+                if (allowFallbackPair) return null
                 if (task.isAudioOnly) {
                     val source = directAudioSource!!
                     val ok = when (outputExtLower) {
@@ -637,14 +638,15 @@ object DownloadEngineExecutor {
             }
 
             // Resolve/validate URLs at download start. An expired or missing URL gets one refresh.
-            if (isYouTube && nativeAllowed && nativeAudioCompatible) {
-                val startIssue = exactMatchReason()
+            // Skip completely when resuming an active yt-dlp download (native will not be used).
+            if (isYouTube && nativeAllowed && nativeAudioCompatible && !resumeWithYtDlp) {
+                val startIssue = exactMatchReason(allowFallbackPair = false)
                 if (startIssue != null) {
                     diag("start", "native precheck: $startIssue")
                     tryRefresh("start precheck: $startIssue")
                 }
             }
-            val startReason = exactMatchReason()
+            val startReason = exactMatchReason(allowFallbackPair = refreshAttempted)
             diag(
                 "start",
                 buildString {
@@ -668,7 +670,7 @@ object DownloadEngineExecutor {
             var firstByteLogged = false
             var tailRejected = false
             val attemptFastDirect: suspend () -> File? = {
-                val precheck = if (!nativeAllowed) nativeSkipReason else exactMatchReason()
+                val precheck = if (!nativeAllowed) nativeSkipReason else exactMatchReason(allowFallbackPair = refreshAttempted)
                 if (precheck != null) {
                     diag("fast", "skipped: $precheck")
                     null
@@ -738,7 +740,7 @@ object DownloadEngineExecutor {
                                 val (refreshed, verifiedProbe) = rotated
                                 if (!task.isAudioOnly) directVideoSource = refreshed.video
                                 directAudioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else refreshed.audio
-                                val matchErr = exactMatchReason()
+                                val matchErr = exactMatchReason(allowFallbackPair = true)
                                 if (matchErr == null) {
                                     selectedHeaderMode = verifiedProbe.headerMode
                                     tailVerified = true
@@ -760,7 +762,16 @@ object DownloadEngineExecutor {
                         null
                     } else {
                     val sanitizedTitle = task.title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
-                    val directOutputFile = File(workDir, "$sanitizedTitle.${task.outputExt}")
+                    fun resolveDirectOutputFile(): File {
+                        val effectiveNativeExt = when {
+                            task.isAudioOnly -> if (directAudioSource?.container == "mp4") "m4a" else "opus"
+                            task.isDirectMuxed -> directVideoSource?.container ?: task.outputExt
+                            directVideoSource != null && directAudioSource != null ->
+                                expectedMergeContainer(directVideoSource!!, directAudioSource!!)
+                            else -> task.outputExt
+                        }
+                        return File(workDir, "$sanitizedTitle.$effectiveNativeExt")
+                    }
                     val fastStarted = System.currentTimeMillis()
                     try {
                         Timber.i("DownloadEngine [Direct/Fast]: Attempting FastDirectDownloader for task %s", task.id)
@@ -776,7 +787,7 @@ object DownloadEngineExecutor {
                             taskId = task.id,
                             videoUrl = if (task.isAudioOnly) null else directVideoSource?.url,
                             audioUrl = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource?.url,
-                            outputFile = directOutputFile,
+                            outputFile = resolveDirectOutputFile(),
                             videoSource = if (task.isAudioOnly) null else directVideoSource,
                             audioSource = if (!task.isAudioOnly && task.isDirectMuxed) null else directAudioSource,
                             concurrency = downloadConcurrency,
@@ -831,7 +842,7 @@ object DownloadEngineExecutor {
                         val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
                         val skipOn403 = failedClient?.takeIf { it.equals("VISIONOS", ignoreCase = true) }?.let { setOf(it) }.orEmpty()
                         if (failure != null && isDeadStreamFailure(failure) && tryRefresh("403/410 during fast download", skipOn403)) {
-                            val retryReason = exactMatchReason()
+                            val retryReason = exactMatchReason(allowFallbackPair = true)
                             if (retryReason == null) {
                                 diag("fast", "retrying with refreshed URL(s) client=${directVideoSource?.clientKey ?: directAudioSource?.clientKey ?: "-"}")
                                 fastResult = runFast()
@@ -902,7 +913,7 @@ object DownloadEngineExecutor {
                     tailRejected -> "tail probe already rejected this stream"
                     !nativeAllowed -> nativeSkipReason
                     !isYouTube -> "non-YouTube direct task"
-                    else -> exactMatchReason()
+                    else -> exactMatchReason(allowFallbackPair = refreshAttempted)
                 }
                 if (precheck != null) {
                     diag("jvm", "skipped: $precheck")
@@ -962,7 +973,7 @@ object DownloadEngineExecutor {
                             val failedClient = directVideoSource?.clientKey ?: directAudioSource?.clientKey
                             val skipOn403 = failedClient?.takeIf { it.equals("VISIONOS", ignoreCase = true) }?.let { setOf(it) }.orEmpty()
                             if (isDeadStreamFailure(e) && tryRefresh("403/410 during jvm", skipOn403)) {
-                                val retryReason = exactMatchReason()
+                                val retryReason = exactMatchReason(allowFallbackPair = true)
                                 if (retryReason == null) {
                                     diag(
                                         "jvm",

@@ -76,7 +76,8 @@ object InnerTubeFastClient {
         val json: JSONObject?,
         val clientKey: String?,
         val attempts: List<String>,
-        val elapsedMs: Long
+        val elapsedMs: Long,
+        val abortedDueToNetwork: Boolean = false
     )
 
     val httpClient: okhttp3.OkHttpClient get() = fastHttpClient
@@ -159,8 +160,10 @@ object InnerTubeFastClient {
         supportsWebCookies = false
     )
 
-    /** Exact v1/main client order: IOS -> ANDROID -> VISIONOS -> ANDROID_VR. */
-    private val clientStrategies = listOf(iosProfile, androidProfile, visionOsProfile, androidVrProfile)
+    /** Client order: IOS -> VISIONOS -> ANDROID (ANDROID_VR removed: returns LOGIN_REQUIRED anonymously). */
+    private val clientStrategies = listOf(iosProfile, visionOsProfile, androidProfile)
+
+    internal fun resolveClientStrategyKeys(): List<String> = clientStrategies.map { it.key }
 
     private fun captureTokensFromInnerTubeJson(json: JSONObject, clientKey: String) {
         com.youdrop.app.core.webview.WebViewSessionManager.captureTokensFromPlayerJson(
@@ -396,6 +399,9 @@ object InnerTubeFastClient {
         }
         val normalizedSkip = skipClients.map { it.trim().uppercase() }.toSet()
         val attempts = mutableListOf<String>()
+        var sawHttpResponse = false
+        var consecutiveTimeouts = 0
+        var abortedDueToNetwork = false
 
         for (config in clientStrategies) {
             if (config.key in normalizedSkip) continue
@@ -423,6 +429,8 @@ object InnerTubeFastClient {
                 }
 
                 fastHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    sawHttpResponse = true
+                    consecutiveTimeouts = 0
                     val elapsed = System.currentTimeMillis() - attemptStart
                     if (!response.isSuccessful) {
                         val attempt = ClientAttempt(
@@ -528,14 +536,32 @@ object InnerTubeFastClient {
                     hasPoToken = clientHasPo
                 ).toLogLine()
                 Timber.d(e, "InnerTubeFastClient [%s]: Request failed for %s", config.key, videoId)
+                if (e is java.net.UnknownHostException) {
+                    abortedDueToNetwork = true
+                    break
+                }
+                if (e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException) {
+                    consecutiveTimeouts++
+                    if (consecutiveTimeouts >= 2) {
+                        abortedDueToNetwork = true
+                        break
+                    }
+                } else {
+                    consecutiveTimeouts = 0
+                }
             }
+        }
+
+        if (!sawHttpResponse && attempts.isNotEmpty() && attempts.all { it.contains("result=exception:") }) {
+            abortedDueToNetwork = true
         }
 
         PlayerFetchOutcome(
             json = null,
             clientKey = null,
             attempts = attempts.toList(),
-            elapsedMs = System.currentTimeMillis() - startTime
+            elapsedMs = System.currentTimeMillis() - startTime,
+            abortedDueToNetwork = abortedDueToNetwork
         )
     }
 

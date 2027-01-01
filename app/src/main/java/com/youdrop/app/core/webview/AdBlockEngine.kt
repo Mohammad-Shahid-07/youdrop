@@ -77,6 +77,7 @@ object AdBlockEngine {
             .edit()
             .putInt(KEY_MAX_CONCURRENT, clamped)
             .apply()
+        com.youdrop.app.core.worker.DownloadQueueProcessor.wake()
         Timber.i("AdBlockEngine: maxConcurrentDownloads set to %d", clamped)
     }
 

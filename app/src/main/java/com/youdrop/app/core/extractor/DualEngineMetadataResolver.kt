@@ -81,6 +81,7 @@ object DualEngineMetadataResolver {
         // TIER 1: In-Memory WebView Live JSON (<5ms, guaranteed exact CDN sizes & formats)
         // =====================================================================
         var bestSingle: ResolvedMediaInfo.SingleVideo? = null
+        var innerTubeAbortedDueToNetwork = false
         if (effectiveItemType == "VIDEO" && targetVideoId != null) {
             val candidate = payload.inlinePlayerJson ?: if (WebViewSessionManager.latestVideoId == targetVideoId) {
                 WebViewSessionManager.latestPlayerResponseJson
@@ -132,6 +133,7 @@ object DualEngineMetadataResolver {
             // =================================================================
             try {
                 val outcome = InnerTubeFastClient.fetchPlayerResponseDetailed(targetVideoId)
+                innerTubeAbortedDueToNetwork = outcome.abortedDueToNetwork
                 diagnostics += outcome.attempts
                 val innerTubeJson = outcome.json
                 if (innerTubeJson != null) {
@@ -378,10 +380,15 @@ object DualEngineMetadataResolver {
                 }
 
                 else -> {
-                    // Standard Video NewPipe scrape fallback (no probeStreamBytes!)
-                    val streamInfo = withTimeoutOrNull(4000L) {
-                        StreamInfo.getInfo(ServiceList.YouTube, cleanUrl)
-                    }
+                    if (innerTubeAbortedDueToNetwork && bestSingle == null) {
+                        diagnostics += DownloadDiagnostics.format(
+                            "tier3-newpipe skipped: innerTube aborted due to network/timeout"
+                        )
+                    } else {
+                        // Standard Video NewPipe scrape fallback (no probeStreamBytes!)
+                        val streamInfo = withTimeoutOrNull(4000L) {
+                            StreamInfo.getInfo(ServiceList.YouTube, cleanUrl)
+                        }
                     if (streamInfo != null) {
                         val durationSec = streamInfo.duration.coerceAtLeast(1L).takeIf { it > 1L }
                             ?: payload.durationSeconds.takeIf { it > 0L }
@@ -549,6 +556,7 @@ object DualEngineMetadataResolver {
                                 diagnostics = diagnostics.distinct()
                             )
                         }
+                    }
                     }
                 }
             }

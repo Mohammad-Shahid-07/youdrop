@@ -4239,3 +4239,34 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
   - `app-arm64-v8a-release.apk`: `65,532,645` bytes, `2027-01-01 16:43:27`, SHA-256 `fe325680c5a6886fc1d8cfcc8f0e533848ed68b41d89be0fd934f561019d7bea`
   - `app-universal-release.apk`: `225,994,112` bytes, `2027-01-01 16:43:27`, SHA-256 `ff3cf242682ee24431400d4298d121b5414a137d80911c61541f3f125c7b6b56`
 - Unit test execution (`:app:testDebugUnitTest`) left for user to run per environment rules.
+
+## 2027-01-01 — Live Concurrency, `ytdlp1` Resume Precheck Skip, `IOS -> VISIONOS -> ANDROID` & Smart Quality/Codec/Audio Fallback (`v2`)
+
+### 1. Summary
+
+- Diagnosed and fixed issues reported from 5 device task logs (`1.txt`–`5.txt`):
+  1. **Live `maxConcurrency` updates**: `DownloadQueueProcessor` now reads `AdBlockEngine.maxConcurrentDownloads.value.coerceIn(1, 5)` inside the queue loop on every iteration instead of once at startup, and `AdBlockEngine.setMaxConcurrentDownloads` calls `DownloadQueueProcessor.wake()` so raising `2 -> 5` starts waiting tasks immediately.
+  2. **Skip useless native precheck when resuming `yt-dlp`**: gated `DownloadEngineExecutor` start precheck with `&& !resumeWithYtDlp`, removing up to 18s–24s of discarded InnerTube timeouts on `ytdlp1` resumes.
+  3. **Client list & dead-network bailout**: removed `ANDROID_VR` from `InnerTubeFastClient.clientStrategies` (kept in `profileForKey()` for legacy URL lookup), ordered strategies as `IOS -> VISIONOS -> ANDROID`, broke early on `UnknownHostException` or 2 consecutive timeouts (`abortedDueToNetwork`), and skipped the ~23s `tier3-newpipe` single-video scrape in `DualEngineMetadataResolver` when InnerTube aborted from DNS/network timeout.
+  4. **Smart resolution, codec (`VP9` last), and audio bitrate/container fallback**:
+     - Added `FormatSelectorBuilder.videoCodecFallbackOrder()` (`VP9` last unless explicitly requested) and updated `buildVideoSelector()` / `buildAudioSelector()`.
+     - Extracted `DirectStreamRefresher.selectVideoFormat()` (exact height -> next upper height -> next lower height; codec fallback with `VP9` last) and `selectAudioFormat()` (fixes `Medium 100k` Opus picking `itag 250 ~70k` instead of returning `audio=none`, plus container fallback while preserving language track ID).
+     - Allowed fallback pairs in `DownloadEngineExecutor` after refresh and merged using `expectedMergeContainer(video, audio)` (or the actual audio container for audio-only).
+
+### 2. Files Changed
+
+- `app/src/main/java/com/youdrop/app/core/webview/AdBlockEngine.kt`
+- `app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`
+- `app/src/main/java/com/youdrop/app/core/extractor/InnerTubeFastClient.kt`
+- `app/src/main/java/com/youdrop/app/core/extractor/DualEngineMetadataResolver.kt`
+- `app/src/main/java/com/youdrop/app/core/extractor/FormatSelectorBuilder.kt`
+- `app/src/main/java/com/youdrop/app/core/extractor/DirectStreamRefresher.kt`
+- `app/src/main/java/com/youdrop/app/core/engine/DownloadEngineExecutor.kt`
+- `app/src/test/java/com/youdrop/app/core/extractor/StreamSelectionFallbackTest.kt` (new)
+
+### 3. Verification
+
+- Hoisted `innerTubeAbortedDueToNetwork` to outer scope in `DualEngineMetadataResolver.kt` after initial compile caught the scoping error.
+- `.\gradlew.bat :app:compileDebugKotlin :app:compileDebugUnitTestKotlin :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 4m 45s` (75 actionable tasks; zero new warnings in edited/new files).
+- Release APK (`arm64-v8a`): `app/build/outputs/apk/release/app-arm64-v8a-release.apk` (`65,535,717` bytes, `2027-01-01 17:44:30`, SHA-256 `b56afce8e341dcd674850a2914cfe6c4c6515a4eb7c7a0d5bf80e1ed6d960e03`).
+- Unit test execution (`:app:testDebugUnitTest`) and `adb install -r` left for user to run per environment rules.
