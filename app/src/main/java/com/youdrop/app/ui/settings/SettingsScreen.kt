@@ -444,7 +444,7 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // SECTION 0B: CLASSIC FORMAT PICKER TOGGLE (OFF = new futuristic HUD design)
+            // SECTION 0B: CLASSIC FORMAT PICKER TOGGLE (OFF = Modern app-theme design)
             Surface(
                 color = currentTheme.cardBg,
                 shape = RoundedCornerShape(18.dp),
@@ -470,7 +470,7 @@ fun SettingsScreen(
                             text = if (downloadDefaults.classicFormatPicker) {
                                 "On: using the classic picker sheets."
                             } else {
-                                "Off (default): using the new futuristic picker design."
+                                "Off (default): using the Modern picker design."
                             },
                             fontSize = 11.5.sp,
                             color = currentTheme.textSecondary

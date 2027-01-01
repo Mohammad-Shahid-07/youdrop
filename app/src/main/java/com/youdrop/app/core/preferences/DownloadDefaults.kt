@@ -40,7 +40,7 @@ data class DownloadDefaultsData(
     val channelDownloaderEnabled: Boolean = false,
     /** When channel downloader is enabled, reuse its full panel for playlist pages too. */
     val useChannelPanelForPlaylists: Boolean = false,
-    /** When true, use the classic picker design; when false (default), use the futuristic HUD design. */
+    /** When true, use the classic picker design; when false (default), use the Modern app-theme design. */
     val classicFormatPicker: Boolean = false
 ) {
     /** yt-dlp `--sub-langs` value derived from the preference (exact English codes, no wildcards). */

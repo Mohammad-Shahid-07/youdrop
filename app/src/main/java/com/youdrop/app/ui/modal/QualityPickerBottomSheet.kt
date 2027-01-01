@@ -100,7 +100,7 @@ fun QualityPickerBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val state by viewModel.uiState.collectAsState()
     val defaults by DownloadDefaults.defaults.collectAsState()
-    val useClassic = defaults.classicFormatPicker
+    val renderer = PickerDesignRegistry.rendererFor(PickerDesign.fromClassicToggle(defaults.classicFormatPicker))
     val theme = AppTheme.colors
 
     if (state != null) {
@@ -112,104 +112,79 @@ fun QualityPickerBottomSheet(
             sheetState = sheetState,
             containerColor = Color.Transparent,
             dragHandle = null,
-            scrimColor = Color.Black.copy(alpha = if (useClassic) 0.55f else 0.72f)
+            scrimColor = Color.Black.copy(alpha = renderer.scrimAlpha)
         ) {
             val configuration = LocalConfiguration.current
-            val maxSheetHeight = (configuration.screenHeightDp * (if (useClassic) 0.88f else 0.92f)).dp
+            val maxSheetHeight = (configuration.screenHeightDp * (if (renderer.useFloatingCardChrome) 0.88f else 0.92f)).dp
             val uiState = state
-            if (!useClassic && uiState is QualityPickerUiState.Success) {
+            val actions = remember(viewModel, onConfirmDownload) {
+                SingleOrPlaylistPickerActions(
+                    onTabSelected = { isAudioOnly -> viewModel.selectTab(isAudioOnly) },
+                    onVideoHeightSelected = { h -> viewModel.selectVideoHeight(h) },
+                    onVideoVariantSelected = { variant -> viewModel.selectVideoVariant(variant) },
+                    onMergeAudioStreamSelected = { key -> viewModel.selectMergeAudioStream(key) },
+                    onBatchVideoCodecSelected = { codec -> viewModel.selectBatchVideoCodec(codec) },
+                    onBatchAudioCodecSelected = { codec -> viewModel.selectBatchAudioCodec(codec) },
+                    onBatchAudioQualitySelected = { quality -> viewModel.selectBatchAudioQuality(quality) },
+                    onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
+                    onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
+                    onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
+                    onBatchRangeChanged = { raw -> viewModel.updateBatchRange(raw) },
+                    onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
+                    onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
+                    onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
+                    onToggleSaveSubtitleFile = { enabled -> viewModel.toggleSaveSubtitleFile(enabled) },
+                    onToggleSubtitleAutoFallback = { enabled -> viewModel.toggleSubtitleAutoFallback(enabled) },
+                    onToggleEmbedChapters = { enabled -> viewModel.toggleEmbedChapters(enabled) },
+                    onMoveItemUp = { index -> viewModel.moveBatchItemUp(index) },
+                    onMoveItemDown = { index -> viewModel.moveBatchItemDown(index) },
+                    onMoveItem = { from, to -> viewModel.moveBatchItem(from, to) },
+                    onDownloadFolderSelected = { folder -> viewModel.setDownloadFolder(folder) },
+                    onStartDownload = {
+                        viewModel.buildDownloadRequestSpec()?.let { spec ->
+                            viewModel.dismiss()
+                            onConfirmDownload(spec)
+                        }
+                    }
+                )
+            }
+            if (!renderer.useFloatingCardChrome && uiState is QualityPickerUiState.Success) {
+                val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = maxSheetHeight)
                 ) {
-                    FuturisticSingleAndPlaylistSheet(
-                        state = uiState,
-                        onTabSelected = { isAudioOnly -> viewModel.selectTab(isAudioOnly) },
-                        onVideoHeightSelected = { h -> viewModel.selectVideoHeight(h) },
-                        onVideoVariantSelected = { variant -> viewModel.selectVideoVariant(variant) },
-                        onMergeAudioStreamSelected = { key -> viewModel.selectMergeAudioStream(key) },
-                        onBatchVideoCodecSelected = { codec -> viewModel.selectBatchVideoCodec(codec) },
-                        onBatchAudioCodecSelected = { codec -> viewModel.selectBatchAudioCodec(codec) },
-                        onBatchAudioQualitySelected = { quality -> viewModel.selectBatchAudioQuality(quality) },
-                        onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
-                        onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
-                        onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
-                        onBatchRangeChanged = { raw -> viewModel.updateBatchRange(raw) },
-                        onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
-                        onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
-                        onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
-                        onToggleSaveSubtitleFile = { enabled -> viewModel.toggleSaveSubtitleFile(enabled) },
-                        onToggleSubtitleAutoFallback = { enabled -> viewModel.toggleSubtitleAutoFallback(enabled) },
-                        onToggleEmbedChapters = { enabled -> viewModel.toggleEmbedChapters(enabled) },
-                        onMoveItemUp = { index -> viewModel.moveBatchItemUp(index) },
-                        onMoveItemDown = { index -> viewModel.moveBatchItemDown(index) },
-                        onMoveItem = { from, to -> viewModel.moveBatchItem(from, to) },
-                        onDownloadFolderSelected = { folder -> viewModel.setDownloadFolder(folder) },
-                        onStartDownload = {
-                            viewModel.buildDownloadRequestSpec()?.let { spec ->
-                                viewModel.dismiss()
-                                onConfirmDownload(spec)
-                            }
-                        }
-                    )
+                    renderer.RenderSingleOrPlaylist(model = model, actions = actions)
                 }
             } else {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
-                    .padding(bottom = 20.dp)
-                    .heightIn(max = maxSheetHeight)
-                    .animateContentSize(),
-                color = theme.sheetBg,
-                contentColor = theme.textPrimary,
-                shape = RoundedCornerShape(26.dp),
-                border = BorderStroke(1.dp, theme.dividerColor),
-                shadowElevation = 8.dp
-            ) {
-                when (uiState) {
-                    is QualityPickerUiState.Loading -> {
-                        LoadingView(payloadTitle = uiState.payload.title)
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 20.dp)
+                        .heightIn(max = maxSheetHeight)
+                        .animateContentSize(),
+                    color = theme.sheetBg,
+                    contentColor = theme.textPrimary,
+                    shape = RoundedCornerShape(26.dp),
+                    border = BorderStroke(1.dp, theme.dividerColor),
+                    shadowElevation = 8.dp
+                ) {
+                    when (uiState) {
+                        is QualityPickerUiState.Loading -> {
+                            LoadingView(payloadTitle = uiState.payload.title)
+                        }
+                        is QualityPickerUiState.Success -> {
+                            val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
+                            renderer.RenderSingleOrPlaylist(model = model, actions = actions)
+                        }
+                        is QualityPickerUiState.Error -> {
+                            ErrorView(message = uiState.message, onDismiss = onDismiss)
+                        }
+                        null -> {}
                     }
-                    is QualityPickerUiState.Success -> {
-                        SuccessContentView(
-                            state = uiState,
-                            onTabSelected = { isAudioOnly -> viewModel.selectTab(isAudioOnly) },
-                            onVideoHeightSelected = { h -> viewModel.selectVideoHeight(h) },
-                            onVideoVariantSelected = { variant -> viewModel.selectVideoVariant(variant) },
-                            onMergeAudioStreamSelected = { key -> viewModel.selectMergeAudioStream(key) },
-                            onBatchVideoCodecSelected = { codec -> viewModel.selectBatchVideoCodec(codec) },
-                            onBatchAudioCodecSelected = { codec -> viewModel.selectBatchAudioCodec(codec) },
-                            onBatchAudioQualitySelected = { quality -> viewModel.selectBatchAudioQuality(quality) },
-                            onAudioSelected = { streamKey -> viewModel.selectAudioStreamByKey(streamKey) },
-                            onToggleBatchItem = { url -> viewModel.toggleBatchItem(url) },
-                            onToggleSelectAll = { selectAll -> viewModel.toggleSelectAllBatch(selectAll) },
-                            onBatchRangeChanged = { raw -> viewModel.updateBatchRange(raw) },
-                            onToggleNumberPrefix = { enabled -> viewModel.toggleNumberPrefix(enabled) },
-                            onToggleCutSponsor = { enabled -> viewModel.toggleCutSponsor(enabled) },
-                            onToggleEmbedSubtitles = { enabled -> viewModel.toggleEmbedSubtitles(enabled) },
-                            onToggleSaveSubtitleFile = { enabled -> viewModel.toggleSaveSubtitleFile(enabled) },
-                            onToggleSubtitleAutoFallback = { enabled -> viewModel.toggleSubtitleAutoFallback(enabled) },
-                            onToggleEmbedChapters = { enabled -> viewModel.toggleEmbedChapters(enabled) },
-                            onMoveItemUp = { index -> viewModel.moveBatchItemUp(index) },
-                            onMoveItemDown = { index -> viewModel.moveBatchItemDown(index) },
-                            onMoveItem = { from, to -> viewModel.moveBatchItem(from, to) },
-                            onDownloadFolderSelected = { folder -> viewModel.setDownloadFolder(folder) },
-                            onStartDownload = {
-                                viewModel.buildDownloadRequestSpec()?.let { spec ->
-                                    viewModel.dismiss()
-                                    onConfirmDownload(spec)
-                                }
-                            }
-                        )
-                    }
-                    is QualityPickerUiState.Error -> {
-                        ErrorView(message = uiState.message, onDismiss = onDismiss)
-                    }
-                    null -> {}
                 }
-            }
             }
         }
     }
@@ -425,7 +400,7 @@ fun SuccessContentView(
                     height = height,
                     durationSeconds = totalSelectedDurationSec,
                     videoCodec = s.batchVideoCodec,
-                    audioCodec = normalizeBatchAudioCodecForHud(s.batchAudioCodec, s.batchVideoCodec),
+                    audioCodec = normalizeBatchAudioCodecChoice(s.batchAudioCodec, s.batchVideoCodec),
                     audioQuality = s.batchAudioQuality
                 ).totalBytes
             )

@@ -96,10 +96,10 @@ fun ChannelDownloaderSheet(
     val toast by viewModel.toast.collectAsState()
     val current = state ?: return
     val defaults by DownloadDefaults.defaults.collectAsState()
-    val useClassic = defaults.classicFormatPicker
+    val renderer = PickerDesignRegistry.rendererFor(PickerDesign.fromClassicToggle(defaults.classicFormatPicker))
     val theme = AppTheme.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * (if (useClassic) 0.9f else 0.92f)).dp
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * (if (renderer.useFloatingCardChrome) 0.9f else 0.92f)).dp
 
     ModalBottomSheet(
         onDismissRequest = {
@@ -108,33 +108,25 @@ fun ChannelDownloaderSheet(
             onDismiss()
         },
         sheetState = sheetState,
-        containerColor = if (useClassic) theme.cardBg else Color.Transparent,
-        scrimColor = Color.Black.copy(alpha = if (useClassic) 0.55f else 0.72f),
+        containerColor = if (renderer.useFloatingCardChrome) theme.cardBg else Color.Transparent,
+        scrimColor = Color.Black.copy(alpha = renderer.scrimAlpha),
         dragHandle = null,
-        shape = RoundedCornerShape(topStart = if (useClassic) 24.dp else 28.dp, topEnd = if (useClassic) 24.dp else 28.dp)
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
+        val model = remember(current, viewModel) { buildChannelModel(current, viewModel) }
+        val actions = remember(current, onQueueRequested, onOpenPickerRequested, onStopScroll) {
+            ChannelPickerActions(
+                onQueueRequested = { onQueueRequested(current) },
+                onOpenPickerRequested = { onOpenPickerRequested(current) },
+                onStopScroll = onStopScroll
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = maxSheetHeight)
         ) {
-            if (useClassic) {
-                ChannelDownloaderContent(
-                    state = current,
-                    viewModel = viewModel,
-                    onQueueRequested = { onQueueRequested(current) },
-                    onOpenPickerRequested = { onOpenPickerRequested(current) },
-                    onStopScroll = onStopScroll
-                )
-            } else {
-                FuturisticChannelSheet(
-                    state = current,
-                    viewModel = viewModel,
-                    onQueueRequested = { onQueueRequested(current) },
-                    onOpenPickerRequested = { onOpenPickerRequested(current) },
-                    onStopScroll = onStopScroll
-                )
-            }
+            renderer.RenderChannel(model = model, actions = actions)
             toast?.let { item ->
                 Box(
                     modifier = Modifier
@@ -180,7 +172,7 @@ fun ChannelDownloaderSheet(
 }
 
 @Composable
-private fun ChannelDownloaderContent(
+internal fun ChannelDownloaderContent(
     state: ChannelDownloaderState,
     viewModel: ChannelDownloaderViewModel,
     onQueueRequested: () -> Unit,

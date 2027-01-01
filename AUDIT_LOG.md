@@ -4104,3 +4104,41 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (54 tests, 0 failures).
 - No live Android device/UI verification available; relies on Gradle compile/tests and code review.
+
+## 2027-01-01 — Modern App-Theme Picker Design + Pluggable `PickerDesignContract` Architecture (`v2`)
+
+### 1. Summary
+
+- Replaced the futuristic HUD picker sheets with the new app-theme design (`Playlist_panel_app_theme-project.zip`) across all three panels (**Single Video**, **Standard Playlist**, and **Channel/Batch Playlist**), preserving all 3 requested visual variations:
+  1. Unselected video resolution boxes share the same dark fill as audio quality boxes (`#101014`, border `#1C1C22` on dark themes).
+  2. Every selected control (resolution, video codec, audio codec, audio language, audio quality, download folder presets, playlist index badges) uses the same solid accent fill (`accent.color` bg + `accent.text` fg, non-transparent).
+  3. Replaced the lined/ticked radial gauge on the Playlist/Channel filter tab with a smooth solid circular completion ring (`ModernCompletionRing`, rounded-cap `drawArc` filling proportionally to `count / totalBase`).
+- Introduced a pluggable, compile-time feature-consistent architecture (`PickerDesignContract.kt` + `PickerDesignRegistry`) so future designs can be added without drifting feature parity.
+- Preserved the smooth drag-following `SlidingTabPager` (Video/Audio header capsule + section nav + per-page scroll state + fixed max height) from commit `716f498`.
+- Kept `AppThemes.Futuristic`, `AccentSwatches.Cyan`, and `oxanium_*.ttf` intact as a selectable app theme, and kept `ChannelDownloaderSheet.kt`'s `toast` overlay, `EpisodeBadge`, and `ChannelVideoPickerDialog`.
+
+### 2. Files Changed
+
+- **Added `app/src/main/java/com/youdrop/app/ui/modal/PickerDesignContract.kt`**:
+  - Defines `PickerDesign` (`MODERN`, `CLASSIC`), `PickerDesignRenderer`, `PickerDesignRegistry`, shared `SingleOrPlaylistPickerModel`/`Actions`, `ChannelPickerModel`/`Actions`, `ClassicPickerDesignRenderer`, and shared builders (`buildSingleOrPlaylistModel`, `buildChannelModel`, `buildStandardPickerOptionTiles`, `buildPickerAudioTrackGroups`, `pickClosestAudioStream`, `normalizeBatchAudioCodecChoice`, `extractPickerEpisodeBadge`, `BATCH_AUDIO_QUALITY_PRESETS`).
+- **Added `app/src/main/java/com/youdrop/app/ui/modal/ModernAppThemePickerComponents.kt`**:
+  - Adaptive `ModernPickerPalette` (`#17161B` sheet, `#101014` unselected boxes, solid `accent.color` selections on Obsidian; adapts across all themes/accents).
+  - `ModernSheetShell` integrated with `SlidingTabPager` (outer media pager + inner section pager + sliding indicators + per-page `rememberScrollState()`).
+  - `ModernFieldsetBox`, `ModernSelectionTile`, `ModernSelectionChip`, `ModernDashedChip`, `ModernStackedSizeBar`, `ModernCompletionRing`, `ModernOutlinedField`, `ModernSwitch`, `ModernOptionsTabContent`, `ModernNoticeCard`.
+- **Added `app/src/main/java/com/youdrop/app/ui/modal/ModernPickerDesignRenderer.kt`**:
+  - Implements `ModernPickerDesignRenderer` for Single Video, Standard Playlist, and Channel/Batch Playlist with per-page `pageState` / batch estimate / container calculations during horizontal drags.
+- **Updated `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**:
+  - Routed sheet rendering through `PickerDesignRegistry`, `buildSingleOrPlaylistModel`, and `SingleOrPlaylistPickerActions`.
+- **Updated `app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**:
+  - Routed sheet rendering through `PickerDesignRegistry`, `buildChannelModel`, and `ChannelPickerActions`; flipped `ChannelDownloaderContent` visibility from `private` to `internal`; preserved `toast` overlay and `ChannelVideoPickerDialog`.
+- **Updated `app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt` & `app/src/main/java/com/youdrop/app/core/preferences/DownloadDefaults.kt`**:
+  - Updated toggle subtitle/comment from futuristic HUD design to Modern picker design (label `"Classic format picker design"` unchanged).
+- **Removed superseded HUD files**:
+  - `FuturisticPickerComponents.kt`, `FuturisticSingleAndPlaylistSheet.kt`, `FuturisticChannelSheet.kt`.
+
+### 3. Verification
+
+- Fixed one leftover helper reference in `QualityPickerBottomSheet.kt:403` (`normalizeBatchAudioCodecForHud` -> `normalizeBatchAudioCodecChoice`).
+- `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 9m 56s` (73 actionable tasks, zero warnings in new or edited picker files).
+- Release APK (`arm64-v8a`): `app/build/outputs/apk/release/app-arm64-v8a-release.apk` (`65,522,445` bytes, `2027-01-01 13:37:06`, SHA-256 `8a2e1c7889ca87be6b8439142be4ebca10fd9f7e47e2940459f7ee3f652d0aaf`).
+- Unit tests and `adb install -r` left for user to run on device; changes kept uncommitted on `v2` pending device testing.
