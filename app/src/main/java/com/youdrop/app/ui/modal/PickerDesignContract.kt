@@ -158,6 +158,7 @@ data class ChannelPickerModel(
     val queuedInRange: Int,
     val skippedPreviewCount: Int,
     val outsideDuration: Int,
+    val ctaEstimate: ChannelCtaEstimate,
     val measuredBytes: Long,
     val measuredCount: Int,
     val measuredTotal: Int,
@@ -450,12 +451,9 @@ fun buildChannelModel(
     // queued videos are intentionally excluded from selection, which previously made this 0.
     val queuedInRange = state.queuedInRangeCount()
     val skippedQueuedCount = state.skippedQueuedItems().size
-    val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
-        state.lastSkippedIds.size
-    } else if (state.skipAlreadyQueued) {
-        skippedQueuedCount
-    } else 0
+    val skippedPreviewCount = state.skippedItemsForDialog().size
     val outsideDuration = state.outsideDurationCountInRange()
+    val ctaEstimate = state.ctaEstimate()
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
     val hasMeasured = measuredCount > 0 && state.measureSignature == state.qualitySignature
     val effectiveAudioCodec = normalizeBatchAudioCodecChoice(state.audioCodec, state.videoCodec)
@@ -486,8 +484,9 @@ fun buildChannelModel(
     val unit = if (state.isAudioOnlyTab) "tracks" else "videos"
     val canQueue = state.rangeError == null && (toDownload.isNotEmpty() || state.autoScroll || rangeNeedsAutoLoad)
     val displaySize = when {
-        hasMeasured -> "~${formatBytes(measuredBytes)}"
-        est.totalBytes > 0L -> formatBytes(est.totalBytes)
+        hasMeasured && ctaEstimate.unloadedCount == 0 -> "~${formatBytes(measuredBytes)}"
+        ctaEstimate.scaledTotalBytes > 0L ->
+            "${if (ctaEstimate.isSizeApproximate) "~" else ""}${formatBytes(ctaEstimate.scaledTotalBytes)}"
         else -> ""
     }
     val targetLabel = if (state.isAudioOnlyTab) "$audioCodecLabel ${audioKbps}k" else "${state.resolutionHeight}p ${state.videoCodec}"
@@ -498,17 +497,18 @@ fun buildChannelModel(
     }
     val ctaSubtitle = when {
         state.isScrolling -> "${state.scrollLoadedCount} videos loaded so far"
-        rangeNeedsAutoLoad && state.rangeError == null ->
-            "${toDownload.size} ready · loads up to $rangeNeed · ${effectiveContainer.uppercase(Locale.ROOT)}"
-        canQueue -> listOfNotNull(
-            "${toDownload.size} $unit",
+        state.rangeError != null -> state.rangeError
+        !canQueue && skippedQueuedCount > 0 && state.skipAlreadyQueued ->
+            "$skippedQueuedCount already queued · use Choose videos to re-download"
+        !canQueue -> "No matching videos loaded"
+        ctaEstimate.downloadCount == 0 && (state.autoScroll || rangeNeedsAutoLoad) ->
+            "Loads videos when queued · ${effectiveContainer.uppercase(Locale.ROOT)}"
+        else -> listOfNotNull(
+            "${if (ctaEstimate.isApproximate) "~" else ""}${ctaEstimate.downloadCount} $unit",
+            if (ctaEstimate.queuedCount > 0 && state.skipAlreadyQueued) "${ctaEstimate.queuedCount} already queued" else null,
             displaySize.takeIf { it.isNotBlank() },
             effectiveContainer.uppercase(Locale.ROOT)
         ).joinToString(" · ")
-        state.rangeError != null -> state.rangeError
-        skippedQueuedCount > 0 && state.skipAlreadyQueued ->
-            "$skippedQueuedCount already queued · use Choose videos to re-download"
-        else -> "No matching videos loaded"
     }
     return ChannelPickerModel(
         state = state,
@@ -521,6 +521,7 @@ fun buildChannelModel(
         queuedInRange = queuedInRange,
         skippedPreviewCount = skippedPreviewCount,
         outsideDuration = outsideDuration,
+        ctaEstimate = ctaEstimate,
         measuredBytes = measuredBytes,
         measuredCount = measuredCount,
         measuredTotal = measuredTotal,
@@ -604,6 +605,7 @@ object ClassicPickerDesignRenderer : PickerDesignRenderer {
         ChannelDownloaderContent(
             state = model.state,
             viewModel = model.viewModel,
+            model = model,
             onQueueRequested = actions.onQueueRequested,
             onOpenPickerRequested = actions.onOpenPickerRequested,
             onStopScroll = actions.onStopScroll

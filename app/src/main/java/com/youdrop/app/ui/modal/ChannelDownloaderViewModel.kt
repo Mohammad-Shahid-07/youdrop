@@ -49,6 +49,24 @@ enum class ChannelPickerSort {
     LONGEST
 }
 
+enum class ChannelSkipReason {
+    DURATION,
+    ALREADY_QUEUED,
+    UNPICKED
+}
+
+data class ChannelCtaEstimate(
+    val targetTotal: Int,
+    val downloadCount: Int,
+    val isApproximate: Boolean,
+    val queuedCount: Int,
+    val unloadedCount: Int,
+    val scaledVideoBytes: Long,
+    val scaledAudioBytes: Long,
+    val scaledTotalBytes: Long,
+    val isSizeApproximate: Boolean
+)
+
 enum class PendingScrollAction {
     NONE,
     QUEUE,
@@ -117,6 +135,7 @@ data class ChannelDownloaderState(
     val forcedIds: Set<String> = emptySet(),
     val queuedMarkersByVid: Map<String, QueuedTaskMarker> = emptyMap(),
     val lastSkippedIds: List<String> = emptyList(),
+    val lastSkippedReasons: Map<String, List<ChannelSkipReason>> = emptyMap(),
     val isScrolling: Boolean = false,
     val scrollLoadedCount: Int = 0,
     val scrollTargetCount: Int = 0,
@@ -218,6 +237,120 @@ data class ChannelDownloaderState(
     fun outsideDurationCountInRange(): Int =
         if (durationLimits.active) rangedItems().count { isOutsideDuration(it) && it.videoId !in forcedIds } else 0
 
+    /** Reasons a ranged item is currently skipped (empty when the item is picked). */
+    fun skipReasonsFor(item: ChannelListVideoItem): List<ChannelSkipReason> {
+        if (isPicked(item)) return emptyList()
+        val reasons = mutableListOf<ChannelSkipReason>()
+        if (isOutsideDuration(item)) reasons.add(ChannelSkipReason.DURATION)
+        if (skipAlreadyQueued && isAlreadyQueued(item.videoId)) reasons.add(ChannelSkipReason.ALREADY_QUEUED)
+        if (reasons.isEmpty() && item.videoId in unpickedIds) reasons.add(ChannelSkipReason.UNPICKED)
+        return reasons
+    }
+
+    /** Live preview of all ranged items that will be skipped (duration, queued, or deselected). */
+    fun skippedItemsPreview(): List<ChannelListVideoItem> =
+        rangedItems().filter { !isPicked(it) }
+
+    /** Items shown in the Skipped dialog: post-queue snapshot when present, otherwise live preview. */
+    fun skippedItemsForDialog(): List<ChannelListVideoItem> {
+        if (lastSkippedIds.isNotEmpty()) {
+            val skippedSet = lastSkippedIds.toSet()
+            return items.filter { it.videoId in skippedSet }
+        }
+        return skippedItemsPreview()
+    }
+
+    /** Per-item reasons for the Skipped dialog (snapshot reasons after queueing, live before). */
+    fun skipReasonsForDialog(item: ChannelListVideoItem): List<ChannelSkipReason> {
+        if (lastSkippedIds.isNotEmpty()) {
+            return lastSkippedReasons[item.videoId] ?: skipReasonsFor(item)
+        }
+        return skipReasonsFor(item)
+    }
+
+    /**
+     * Target download count and scaled byte estimate for the Queue CTA, accounting for unloaded
+     * videos when auto-scroll or an explicit range will load more rows before queueing.
+     */
+    fun ctaEstimate(): ChannelCtaEstimate {
+        val loadedCount = items.size
+        val ranged = rangedItems()
+        val loadedTargets = toDownloadItems()
+        val queuedLoaded = queuedInRangeCount()
+        val trimmed = rangeText.trim()
+        val hasValidRange = trimmed.isNotEmpty() && rangeError == null
+        val targetTotal = if (!hasValidRange) {
+            if (autoScroll && totalAvailableCount > loadedCount) totalAvailableCount else loadedCount
+        } else {
+            val need = rangeNeededCount()
+            if (need > 0) {
+                if (!autoScroll && loadedCount >= need) {
+                    ranged.size
+                } else {
+                    val rawIndices = parseBatchRangeSpec(trimmed, null).first
+                    when {
+                        rawIndices == null -> ranged.size
+                        totalAvailableCount > 0 -> rawIndices.count { it in 1..totalAvailableCount }
+                        else -> rawIndices.size
+                    }
+                }
+            } else {
+                val upperBound = if (autoScroll && totalAvailableCount > loadedCount) {
+                    totalAvailableCount
+                } else {
+                    loadedCount
+                }
+                if (upperBound <= 0) 0 else parseBatchRangeSpec(trimmed, upperBound).first?.size ?: ranged.size
+            }
+        }
+        val unloadedCount = (targetTotal - ranged.size).coerceAtLeast(0)
+        val downloadCount = loadedTargets.size + unloadedCount
+        val loadedVideoIds = items.mapTo(HashSet()) { it.videoId }
+        val hasUnmatchedQueuedMarkers = skipAlreadyQueued &&
+            queuedMarkersByVid.keys.any { it !in loadedVideoIds }
+        val isApproximate = unloadedCount > 0 && (durationLimits.active || hasUnmatchedQueuedMarkers)
+
+        val knownDurations = loadedTargets.map { it.durationSeconds }.filter { it > 0L }
+            .ifEmpty { items.map { it.durationSeconds }.filter { it > 0L } }
+        val avgSec = if (knownDurations.isNotEmpty()) {
+            (knownDurations.sum() / knownDurations.size).coerceAtLeast(1L)
+        } else {
+            180L
+        }
+        val loadedDurationSec = if (loadedTargets.isEmpty()) {
+            0L
+        } else {
+            resolveBatchDurationSeconds(
+                selectedItems = loadedTargets.map {
+                    BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds)
+                },
+                allItems = items.map {
+                    BatchPlaylistItem(it.url, it.title, durationSeconds = it.durationSeconds)
+                }
+            )
+        }
+        val totalSec = loadedDurationSec + (avgSec * unloadedCount)
+        val est = if (totalSec <= 0L) {
+            BatchSizeEstimate(0L, 0L)
+        } else if (isAudioOnlyTab) {
+            val audioKbps = batchAudioTargetKbps(videoCodec, audioCodec, audioQuality)
+            BatchSizeEstimate(videoBytes = 0L, audioBytes = (audioKbps * 1000L * totalSec) / 8L)
+        } else {
+            estimateBatchSize(resolutionHeight, totalSec, videoCodec, audioCodec, audioQuality)
+        }
+        return ChannelCtaEstimate(
+            targetTotal = targetTotal,
+            downloadCount = downloadCount,
+            isApproximate = isApproximate,
+            queuedCount = queuedLoaded,
+            unloadedCount = unloadedCount,
+            scaledVideoBytes = est.videoBytes,
+            scaledAudioBytes = est.audioBytes,
+            scaledTotalBytes = est.totalBytes,
+            isSizeApproximate = unloadedCount > 0
+        )
+    }
+
     internal fun toBatchEstimate(): BatchSizeEstimate {
         val targets = toDownloadItems()
         if (targets.isEmpty()) return BatchSizeEstimate(0L, 0L)
@@ -259,16 +392,20 @@ internal fun channelQueueConfirmationMessage(
     queuedCount: Int,
     skippedCount: Int,
     isRequeue: Boolean,
-    isAudioOnly: Boolean
+    isAudioOnly: Boolean,
+    skippedAllQueued: Boolean = true
 ): String {
     val singular = if (isAudioOnly) "track" else "video"
     fun counted(count: Int): String = if (count == 1) "1 $singular" else "$count ${singular}s"
     return when {
         isRequeue -> "Re-queued $queuedCount skipped ${if (queuedCount == 1) singular else "${singular}s"}"
-        queuedCount == 0 && skippedCount > 0 ->
+        queuedCount == 0 && skippedCount > 0 && skippedAllQueued ->
             if (skippedCount == 1) "1 selected $singular is already queued or completed"
             else "All $skippedCount selected ${singular}s are already queued or completed"
-        skippedCount > 0 -> "Queued $queuedCount · skipped $skippedCount (already queued)"
+        queuedCount == 0 && skippedCount > 0 ->
+            "No ${singular}s queued · skipped $skippedCount"
+        skippedCount > 0 && skippedAllQueued -> "Queued $queuedCount · skipped $skippedCount (already queued)"
+        skippedCount > 0 -> "Queued $queuedCount · skipped $skippedCount"
         queuedCount == 0 -> "No matching ${singular}s to queue"
         else -> "Queued ${counted(queuedCount)}"
     }
@@ -368,10 +505,17 @@ class ChannelDownloaderViewModel : ViewModel() {
     }
 
     fun applyCollectedItemsJson(json: String) {
-        val current = _state.value ?: return
+        if (_state.value == null) return
         val bundle = parseCollectedItemsJson(json)
-        val key = bundle.key
-        val parsed = bundle.items
+        applyCollectedItems(bundle.key, bundle.items, bundle.totalCount)
+    }
+
+    internal fun applyCollectedItems(
+        key: String,
+        parsed: List<ChannelListVideoItem>,
+        totalCount: Int = 0
+    ) {
+        val current = _state.value ?: return
         if (parsed.isEmpty() && current.items.isNotEmpty() && key == current.listKey) return
         val listChanged = key.isNotBlank() && current.listKey.isNotBlank() && key != current.listKey
         val rangeErr = current.rangeText.trim().takeIf { it.isNotEmpty() }?.let {
@@ -381,14 +525,15 @@ class ChannelDownloaderViewModel : ViewModel() {
             listKey = key.ifBlank { current.listKey },
             items = parsed,
             totalAvailableCount = when {
-                bundle.totalCount > 0 -> bundle.totalCount
+                totalCount > 0 -> totalCount
                 listChanged -> 0
                 else -> current.totalAvailableCount
             },
             rangeError = rangeErr,
             unpickedIds = if (listChanged) emptySet() else current.unpickedIds,
             forcedIds = if (listChanged) emptySet() else current.forcedIds,
-            lastSkippedIds = if (listChanged) emptyList() else current.lastSkippedIds
+            lastSkippedIds = if (listChanged) emptyList() else current.lastSkippedIds,
+            lastSkippedReasons = if (listChanged) emptyMap() else current.lastSkippedReasons
         )
     }
 
@@ -458,17 +603,42 @@ class ChannelDownloaderViewModel : ViewModel() {
         val current = _state.value ?: return
         val trimmed = raw.trim()
         val err = if (trimmed.isEmpty()) null else parseBatchRangeSpec(trimmed, null).second
-        _state.value = current.copy(rangeText = raw, rangeError = err, statusMessage = null)
+        val changed = raw != current.rangeText
+        _state.value = current.copy(
+            rangeText = raw,
+            rangeError = err,
+            lastSkippedIds = if (changed) emptyList() else current.lastSkippedIds,
+            lastSkippedReasons = if (changed) emptyMap() else current.lastSkippedReasons,
+            statusMessage = null
+        )
     }
 
     fun updateMinMinutes(raw: String) {
         val current = _state.value ?: return
-        _state.value = current.copy(minMinutesText = raw.filter { it.isDigit() || it == '.' }, statusMessage = null)
+        val filtered = raw.filter { it.isDigit() || it == '.' }
+        val changed = filtered != current.minMinutesText
+        _state.value = current.copy(
+            minMinutesText = filtered,
+            forcedIds = if (changed) emptySet() else current.forcedIds,
+            unpickedIds = if (changed) emptySet() else current.unpickedIds,
+            lastSkippedIds = if (changed) emptyList() else current.lastSkippedIds,
+            lastSkippedReasons = if (changed) emptyMap() else current.lastSkippedReasons,
+            statusMessage = null
+        )
     }
 
     fun updateMaxMinutes(raw: String) {
         val current = _state.value ?: return
-        _state.value = current.copy(maxMinutesText = raw.filter { it.isDigit() || it == '.' }, statusMessage = null)
+        val filtered = raw.filter { it.isDigit() || it == '.' }
+        val changed = filtered != current.maxMinutesText
+        _state.value = current.copy(
+            maxMinutesText = filtered,
+            forcedIds = if (changed) emptySet() else current.forcedIds,
+            unpickedIds = if (changed) emptySet() else current.unpickedIds,
+            lastSkippedIds = if (changed) emptyList() else current.lastSkippedIds,
+            lastSkippedReasons = if (changed) emptyMap() else current.lastSkippedReasons,
+            statusMessage = null
+        )
     }
 
     fun toggleNumberPrefix(enabled: Boolean) {
@@ -480,7 +650,15 @@ class ChannelDownloaderViewModel : ViewModel() {
     }
 
     fun toggleSkipAlreadyQueued(enabled: Boolean) {
-        _state.value = _state.value?.copy(skipAlreadyQueued = enabled)
+        val current = _state.value ?: return
+        val changed = enabled != current.skipAlreadyQueued
+        _state.value = current.copy(
+            skipAlreadyQueued = enabled,
+            forcedIds = if (changed) emptySet() else current.forcedIds,
+            unpickedIds = if (changed) emptySet() else current.unpickedIds,
+            lastSkippedIds = if (changed) emptyList() else current.lastSkippedIds,
+            lastSkippedReasons = if (changed) emptyMap() else current.lastSkippedReasons
+        )
     }
 
     fun toggleEmbedSubtitles(enabled: Boolean) {
@@ -580,14 +758,8 @@ class ChannelDownloaderViewModel : ViewModel() {
 
     fun openSkippedPicker() {
         val current = _state.value ?: return
-        val skippedIds = if (current.lastSkippedIds.isNotEmpty()) {
-            current.lastSkippedIds
-        } else {
-            current.skippedQueuedItems().map { it.videoId }
-        }
-        if (skippedIds.isEmpty()) return
+        if (current.skippedItemsForDialog().isEmpty()) return
         _state.value = current.copy(
-            lastSkippedIds = skippedIds,
             pickerMode = ChannelPickerMode.SKIPPED,
             pickerSearch = "",
             pickerSort = ChannelPickerSort.PAGE,
@@ -621,14 +793,18 @@ class ChannelDownloaderViewModel : ViewModel() {
             if (!next.add(item.videoId)) next.remove(item.videoId)
             _state.value = current.copy(
                 forcedIds = next,
-                unpickedIds = current.unpickedIds - item.videoId
+                unpickedIds = current.unpickedIds - item.videoId,
+                lastSkippedIds = emptyList(),
+                lastSkippedReasons = emptyMap()
             )
         } else {
             val next = current.unpickedIds.toMutableSet()
             if (!next.add(item.videoId)) next.remove(item.videoId)
             _state.value = current.copy(
                 unpickedIds = next,
-                forcedIds = current.forcedIds - item.videoId
+                forcedIds = current.forcedIds - item.videoId,
+                lastSkippedIds = emptyList(),
+                lastSkippedReasons = emptyMap()
             )
         }
     }
@@ -638,8 +814,7 @@ class ChannelDownloaderViewModel : ViewModel() {
         val current = _state.value ?: return
         val term = current.pickerSearch.trim().lowercase()
         val eligible = if (current.pickerMode == ChannelPickerMode.SKIPPED) {
-            val skippedSet = current.lastSkippedIds.toSet()
-            current.items.filter { it.videoId in skippedSet && (term.isEmpty() || it.title.lowercase().contains(term)) }
+            current.skippedItemsForDialog().filter { term.isEmpty() || it.title.lowercase().contains(term) }
         } else {
             current.rangedItems().filter {
                 !current.isOutsideDuration(it) && (term.isEmpty() || it.title.lowercase().contains(term))
@@ -673,7 +848,12 @@ class ChannelDownloaderViewModel : ViewModel() {
                     nextForced.remove(it.videoId)
                 }
             }
-            _state.value = current.copy(unpickedIds = nextUnpicked, forcedIds = nextForced)
+            _state.value = current.copy(
+                unpickedIds = nextUnpicked,
+                forcedIds = nextForced,
+                lastSkippedIds = emptyList(),
+                lastSkippedReasons = emptyMap()
+            )
         }
     }
 
@@ -814,27 +994,32 @@ class ChannelDownloaderViewModel : ViewModel() {
         } else {
             current.selectedItems()
         }
-        val skippedIds = if (!isRequeue && current.skipAlreadyQueued) {
-            current.skippedQueuedItems().map { it.videoId }
-        } else {
-            emptyList()
+        val skippedItems = if (!isRequeue) current.skippedItemsPreview() else emptyList()
+        val skippedIds = skippedItems.map { it.videoId }
+        val skippedReasons = skippedItems.associate { it.videoId to current.skipReasonsFor(it) }
+        val allSkippedAreQueuedOnly = skippedItems.isNotEmpty() && skippedReasons.values.all {
+            it == listOf(ChannelSkipReason.ALREADY_QUEUED)
         }
         val confirmation = channelQueueConfirmationMessage(
             queuedCount = finalItems.size,
             skippedCount = skippedIds.size,
             isRequeue = isRequeue,
-            isAudioOnly = current.isAudioOnlyTab
+            isAudioOnly = current.isAudioOnlyTab,
+            skippedAllQueued = allSkippedAreQueuedOnly
         )
 
         if (!isRequeue) {
             _state.value = current.copy(
                 lastSkippedIds = skippedIds,
+                lastSkippedReasons = skippedReasons,
                 statusMessage = confirmation
             )
         } else {
             val remainingSkipped = current.lastSkippedIds.filterNot { it in onlyVideoIds }
+            val remainingReasons = current.lastSkippedReasons.filterKeys { it !in onlyVideoIds }
             _state.value = current.copy(
                 lastSkippedIds = remainingSkipped,
+                lastSkippedReasons = remainingReasons,
                 pickerMode = null,
                 skippedSelection = emptySet(),
                 statusMessage = confirmation

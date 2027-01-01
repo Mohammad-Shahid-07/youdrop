@@ -180,6 +180,7 @@ fun ChannelDownloaderSheet(
 internal fun ChannelDownloaderContent(
     state: ChannelDownloaderState,
     viewModel: ChannelDownloaderViewModel,
+    model: ChannelPickerModel = buildChannelModel(state, viewModel),
     onQueueRequested: () -> Unit,
     onOpenPickerRequested: () -> Unit,
     onStopScroll: () -> Unit
@@ -205,11 +206,7 @@ internal fun ChannelDownloaderContent(
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
     val queuedInRange = state.queuedInRangeCount()
     val skippedQueuedCount = state.skippedQueuedItems().size
-    val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
-        state.lastSkippedIds.size
-    } else {
-        skippedQueuedCount
-    }
+    val skippedPreviewCount = model.skippedPreviewCount
     val outsideDuration = state.outsideDurationCountInRange()
     val hasMeasured = measuredCount > 0 && state.measureSignature == state.qualitySignature
     val controlsEnabled = !state.isScrolling
@@ -626,7 +623,7 @@ internal fun ChannelDownloaderContent(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "See $skippedPreviewCount skipped (already queued)…",
+                                text = "See $skippedPreviewCount skipped…",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accent.color
@@ -747,8 +744,8 @@ internal fun ChannelDownloaderContent(
 
         if (state.isScrolling) {
             DownloadCtaButton(
-                title = "Stop scrolling",
-                subtitle = "${state.scrollLoadedCount} videos loaded so far",
+                title = model.ctaTitle,
+                subtitle = model.ctaSubtitle,
                 enabled = true,
                 accentColor = Color(0xFFD32F2F),
                 contentColor = Color.White,
@@ -757,30 +754,10 @@ internal fun ChannelDownloaderContent(
                 onClick = onStopScroll
             )
         } else {
-            val unit = if (state.isAudioOnlyTab) "tracks" else "videos"
-            val canQueue = state.rangeError == null && (toDownload.isNotEmpty() || state.autoScroll || rangeNeedsAutoLoad)
-            val displaySize = when {
-                hasMeasured -> "~${formatBytes(measuredBytes)}"
-                batchEstimate.totalBytes > 0L -> formatBytes(batchEstimate.totalBytes)
-                else -> ""
-            }
-            val subtitle = when {
-                rangeNeedsAutoLoad && state.rangeError == null ->
-                    "${toDownload.size} ready · loads up to $rangeNeed · ${state.effectiveOutputContainer.uppercase()}"
-                canQueue -> listOfNotNull(
-                    "${toDownload.size} $unit",
-                    displaySize.takeIf { it.isNotBlank() },
-                    state.effectiveOutputContainer.uppercase()
-                ).joinToString(" · ")
-                state.rangeError != null -> state.rangeError
-                skippedQueuedCount > 0 && state.skipAlreadyQueued ->
-                    "$skippedQueuedCount already queued · use Choose videos to re-download"
-                else -> "No matching videos loaded"
-            }
             DownloadCtaButton(
                 title = if (state.isChannel) "Queue Channel" else "Queue Playlist",
-                subtitle = subtitle,
-                enabled = canQueue,
+                subtitle = model.ctaSubtitle,
+                enabled = model.canQueue,
                 accentColor = accent.color,
                 contentColor = accent.text,
                 disabledContainerColor = theme.dividerColor,
@@ -841,10 +818,20 @@ private fun ChannelVideoPickerDialog(
     val theme = AppTheme.colors
     val accent = AppTheme.accent
     val isSkippedMode = state.pickerMode == ChannelPickerMode.SKIPPED
-    val baseItems = remember(state.items, state.rangeText, state.lastSkippedIds, isSkippedMode) {
+    val baseItems = remember(
+        state.items,
+        state.rangeText,
+        state.lastSkippedIds,
+        state.unpickedIds,
+        state.forcedIds,
+        state.minMinutesText,
+        state.maxMinutesText,
+        state.skipAlreadyQueued,
+        state.queuedMarkersByVid,
+        isSkippedMode
+    ) {
         if (isSkippedMode) {
-            val skippedSet = state.lastSkippedIds.toSet()
-            state.items.filter { it.videoId in skippedSet }
+            state.skippedItemsForDialog()
         } else {
             state.rangedItems()
         }
@@ -916,7 +903,11 @@ private fun ChannelVideoPickerDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (isSkippedMode) "Skipped (already queued)" else "Choose videos",
+                            text = if (isSkippedMode) {
+                                if (state.lastSkippedIds.isNotEmpty()) "Skipped" else "Will skip"
+                            } else {
+                                "Choose videos"
+                            },
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = theme.textPrimary,
@@ -1132,15 +1123,33 @@ private fun ChannelVideoPickerDialog(
                                             append(" · ")
                                             append(if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s))
                                         }
-                                        if (isSkippedMode && marker != null) {
-                                            append(" · ${marker.status.name.lowercase(Locale.ROOT)} ${dateFmt.format(Date(marker.createdAt))}")
-                                        }
-                                        if (isQueued) {
-                                            append(" · already queued")
-                                            marker?.let { append(" (${it.status.name.lowercase(Locale.ROOT)})") }
-                                        }
-                                        if (isOutside) {
-                                            append(" · outside duration filter (tick to include)")
+                                        if (isSkippedMode) {
+                                            val reasons = state.skipReasonsForDialog(item)
+                                            for (reason in reasons) {
+                                                when (reason) {
+                                                    ChannelSkipReason.DURATION -> {
+                                                        append(" · ")
+                                                        append(state.durationLimits.label().lowercase(Locale.ROOT))
+                                                    }
+                                                    ChannelSkipReason.ALREADY_QUEUED -> {
+                                                        append(" · already queued")
+                                                        marker?.let {
+                                                            append(" (${it.status.name.lowercase(Locale.ROOT)} ${dateFmt.format(Date(it.createdAt))})")
+                                                        }
+                                                    }
+                                                    ChannelSkipReason.UNPICKED -> append(" · deselected")
+                                                }
+                                            }
+                                        } else {
+                                            if (isQueued) {
+                                                append(" · already queued")
+                                                marker?.let { append(" (${it.status.name.lowercase(Locale.ROOT)})") }
+                                            }
+                                            if (isOutside) {
+                                                append(" · outside duration filter (tick to include)")
+                                            } else if (!isQueuedSkipped && !checked) {
+                                                append(" · deselected")
+                                            }
                                         }
                                     }
                                     Row(

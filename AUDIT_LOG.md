@@ -4204,3 +4204,38 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (62 tests, 0 failures across 10 test classes).
 - No live Android device/emulator UI gesture verification; behavior validated against decompiled Material3 1.3.1 `ModalBottomSheet` modifier chain and Compose UI 1.7.5 / Foundation 1.7.6 nested-scroll + drag dispatch ordering.
+
+## 2027-01-01 — Channel Picker Skipped Preview, Filter Override Reset & Shared Target-Count CTA (`v2`)
+
+### 1. Summary
+
+- Completed the 3-part fix planned in `create-v2-branch-on-github.json` (following commits `3915dfe` and `31d899d`):
+  1. **Unified "See skipped…" view (pre-queue preview + post-queue snapshot with reasons)**:
+     - Added `ChannelSkipReason` (`DURATION`, `ALREADY_QUEUED`, `UNPICKED`), `lastSkippedReasons`, `skipReasonsFor()`, `skippedItemsPreview()`, `skippedItemsForDialog()`, and `skipReasonsForDialog()`.
+     - Before queueing, `See N skipped…` and the shared `ChannelVideoPickerDialog` (`Will skip`) show a live preview of duration-filtered, already-queued (when enabled), and manually deselected items with per-item reasons.
+     - After queueing, `lastSkippedIds` / `lastSkippedReasons` hold the snapshot of everything skipped (`Skipped`). Changing range, min/max duration, `Skip already queued`, or Choose-videos selections clears the snapshot so the button returns to the live preview.
+     - `openSkippedPicker()` no longer freezes `lastSkippedIds` prior to queueing.
+  2. **Duration filters & `Skip already queued` supersede manual overrides**:
+     - Changing `minMinutesText`, `maxMinutesText`, or `skipAlreadyQueued` clears `forcedIds`, `unpickedIds`, and any post-queue skipped snapshot so `Choose videos…` checkmarks, counts, skipped list, estimates, and download set update live for every row.
+     - Updated `remember(...)` keys in `ChannelVideoPickerDialog` so live changes always recompose cleanly.
+  3. **Shared target-count Queue CTA before whole playlist loads**:
+     - Added `ChannelCtaEstimate` and `ChannelDownloaderState.ctaEstimate()` used by both Modern and Classic sheets via `buildChannelModel` (Classic `ChannelDownloaderContent` now consumes `model.ctaTitle`, `model.ctaSubtitle`, `model.canQueue`, and `model.skippedPreviewCount`).
+     - Shows target total from `totalAvailableCount`, range (including closed ranges like `1-30` and open-ended ranges like `5-`), and `autoScroll`, with scaled byte estimates using loaded items' average duration.
+     - Marks counts with `~` only when unloaded rows could be excluded by an active duration filter or unmatched queued markers (no `(loaded)` suffix, per user preference).
+
+### 2. Files Changed
+
+- `app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/PickerDesignContract.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`
+- `app/src/test/java/com/youdrop/app/ui/modal/ChannelDownloaderStateTest.kt`
+
+### 3. Verification
+
+- `git diff --check` clean (LF/CRLF warnings only).
+- `.\gradlew.bat :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --console=plain` -> `BUILD SUCCESSFUL in 1m 12s` (21 actionable tasks, zero warnings in modified files).
+- `.\gradlew.bat :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 4m 6s` (54 actionable tasks; fresh daemon after previous 8-build daemon hit native OOM).
+- Release APKs:
+  - `app-arm64-v8a-release.apk`: `65,532,645` bytes, `2027-01-01 16:43:27`, SHA-256 `fe325680c5a6886fc1d8cfcc8f0e533848ed68b41d89be0fd934f561019d7bea`
+  - `app-universal-release.apk`: `225,994,112` bytes, `2027-01-01 16:43:27`, SHA-256 `ff3cf242682ee24431400d4298d121b5414a137d80911c61541f3f125c7b6b56`
+- Unit test execution (`:app:testDebugUnitTest`) left for user to run per environment rules.
