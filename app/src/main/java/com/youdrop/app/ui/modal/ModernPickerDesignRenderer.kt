@@ -748,7 +748,7 @@ private fun ModernChannelSheet(
                     ) {
                         ModernStatPill(palette, palette.textPrimary, loadedText, "loaded")
                         ModernStatPill(palette, palette.accent, "${model.selected.size}", "selected")
-                        ModernStatPill(palette, palette.textMuted.copy(alpha = 0.7f), "${model.queuedInSelection}", "already queued")
+                        ModernStatPill(palette, palette.textMuted.copy(alpha = 0.7f), "${model.queuedInRange}", "already queued")
                     }
                 }
 

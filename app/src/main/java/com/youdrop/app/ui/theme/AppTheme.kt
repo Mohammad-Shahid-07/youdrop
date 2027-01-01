@@ -150,9 +150,10 @@ object AppThemes {
         errorRed = Color(0xFFB3261E)
     )
 
-    val Futuristic = AppThemePalette(
+    /** Formerly "Futuristic"; renamed after its signature cyan colour while keeping its old id. */
+    val Cyan = AppThemePalette(
         id = "futuristic",
-        name = "Futuristic",
+        name = "Cyan",
         modeLabel = "HUD",
         isDark = true,
         outerBg = Color(0xFF03050A),
@@ -174,7 +175,138 @@ object AppThemes {
         errorRed = Color(0xFFFF6B7A)
     )
 
-    val ALL = listOf(Obsidian, Daylight, Botanical, WarmSand, Futuristic)
+    val Midnight = AppThemePalette(
+        id = "midnight",
+        name = "Midnight",
+        modeLabel = "Dark",
+        isDark = true,
+        outerBg = Color(0xFF05070D),
+        phoneBg = Color(0xFF0A0F1C),
+        cardBg = Color(0xFF111A2E),
+        cardAltBg = Color(0xFF0E1627),
+        sheetBg = Color(0xFF0D1526),
+        pillBg = Color(0xFF1A2742),
+        pillTrackBg = Color(0xFF080D18),
+        textPrimary = Color(0xFFF1F5FF),
+        textSecondary = Color(0xFF9FB0CC),
+        textMuted = Color(0xFF6E80A0),
+        ctaBg = Color(0xFF6EA8FF),
+        ctaText = Color(0xFF061224),
+        swatchBg = Color(0xFF0A0F1C),
+        swatchCard = Color(0xFF1A2742),
+        dividerColor = Color(0xFF1C2B48),
+        successGreen = Color(0xFF6EE7B7),
+        errorRed = Color(0xFFFF7A8A)
+    )
+
+    val Lavender = AppThemePalette(
+        id = "lavender",
+        name = "Lavender",
+        modeLabel = "Dark",
+        isDark = true,
+        outerBg = Color(0xFF09060F),
+        phoneBg = Color(0xFF110C1D),
+        cardBg = Color(0xFF1B1430),
+        cardAltBg = Color(0xFF171025),
+        sheetBg = Color(0xFF160F27),
+        pillBg = Color(0xFF291E45),
+        pillTrackBg = Color(0xFF0D0916),
+        textPrimary = Color(0xFFF5F0FF),
+        textSecondary = Color(0xFFB9A8D9),
+        textMuted = Color(0xFF8B7AAE),
+        ctaBg = Color(0xFFC4B5FD),
+        ctaText = Color(0xFF1B1035),
+        swatchBg = Color(0xFF110C1D),
+        swatchCard = Color(0xFF2D2149),
+        dividerColor = Color(0xFF2A1F47),
+        successGreen = Color(0xFF86EFAC),
+        errorRed = Color(0xFFFF8FA3)
+    )
+
+    val Ember = AppThemePalette(
+        id = "ember",
+        name = "Ember",
+        modeLabel = "Dark",
+        isDark = true,
+        outerBg = Color(0xFF0B0604),
+        phoneBg = Color(0xFF140D09),
+        cardBg = Color(0xFF21150F),
+        cardAltBg = Color(0xFF1B110C),
+        sheetBg = Color(0xFF1A100B),
+        pillBg = Color(0xFF332016),
+        pillTrackBg = Color(0xFF100906),
+        textPrimary = Color(0xFFFFF4EC),
+        textSecondary = Color(0xFFD3B39E),
+        textMuted = Color(0xFF9C7C66),
+        ctaBg = Color(0xFFFF9A62),
+        ctaText = Color(0xFF2A1002),
+        swatchBg = Color(0xFF140D09),
+        swatchCard = Color(0xFF38231A),
+        dividerColor = Color(0xFF35231A),
+        successGreen = Color(0xFF7FE0B0),
+        errorRed = Color(0xFFFF7B6E)
+    )
+
+    val Blush = AppThemePalette(
+        id = "blush",
+        name = "Blush",
+        modeLabel = "Light",
+        isDark = false,
+        outerBg = Color(0xFFEADFE2),
+        phoneBg = Color(0xFFFAF4F5),
+        cardBg = Color(0xFFFFFFFF),
+        cardAltBg = Color(0xFFFFFFFF),
+        sheetBg = Color(0xFFFFF8F9),
+        pillBg = Color(0xFFF3E4E8),
+        pillTrackBg = Color(0xFFECDCE1),
+        textPrimary = Color(0xFF26171C),
+        textSecondary = Color(0xFF7A5C66),
+        textMuted = Color(0xFFA88C95),
+        ctaBg = Color(0xFFB83D63),
+        ctaText = Color(0xFFFFFFFF),
+        swatchBg = Color(0xFFFAF4F5),
+        swatchCard = Color(0xFFFFFFFF),
+        dividerColor = Color(0xFFF0E0E5),
+        successGreen = Color(0xFF1C7A5A),
+        errorRed = Color(0xFFB3261E)
+    )
+
+    val Ocean = AppThemePalette(
+        id = "ocean",
+        name = "Ocean",
+        modeLabel = "Light",
+        isDark = false,
+        outerBg = Color(0xFFD7E5E8),
+        phoneBg = Color(0xFFF0F7F8),
+        cardBg = Color(0xFFFFFFFF),
+        cardAltBg = Color(0xFFFFFFFF),
+        sheetBg = Color(0xFFF7FBFC),
+        pillBg = Color(0xFFE0EEF1),
+        pillTrackBg = Color(0xFFD6E5E9),
+        textPrimary = Color(0xFF0E2226),
+        textSecondary = Color(0xFF4F6B72),
+        textMuted = Color(0xFF7E9AA1),
+        ctaBg = Color(0xFF0F5D69),
+        ctaText = Color(0xFFFFFFFF),
+        swatchBg = Color(0xFFF0F7F8),
+        swatchCard = Color(0xFFFFFFFF),
+        dividerColor = Color(0xFFDCECEF),
+        successGreen = Color(0xFF1C7A5A),
+        errorRed = Color(0xFFB3261E)
+    )
+
+    val ALL = listOf(
+        Obsidian,
+        Daylight,
+        Botanical,
+        WarmSand,
+        Cyan,
+        Midnight,
+        Lavender,
+        Ember,
+        Blush,
+        Ocean
+    )
 
     fun fromId(id: String): AppThemePalette {
         return ALL.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Obsidian
@@ -189,8 +321,18 @@ object AccentSwatches {
     val Coral = AccentSwatch("coral", "Coral", Color(0xFFF26849), Color(0xFFFFFFFF))
     val Rose = AccentSwatch("rose", "Rose", Color(0xFFF6A6C1), Color(0xFF260B15))
     val Gold = AccentSwatch("gold", "Gold", Color(0xFFE5A93C), Color(0xFF1F1410))
+    val Teal = AccentSwatch("teal", "Teal", Color(0xFF2DD4BF), Color(0xFF04201C))
+    val Blue = AccentSwatch("blue", "Blue", Color(0xFF60A5FA), Color(0xFF081A33))
+    val Indigo = AccentSwatch("indigo", "Indigo", Color(0xFF818CF8), Color(0xFF0D0F2E))
+    val Violet = AccentSwatch("violet", "Violet", Color(0xFFC084FC), Color(0xFF200A33))
+    val Magenta = AccentSwatch("magenta", "Magenta", Color(0xFFF472B6), Color(0xFF2B0A1B))
+    val Amber = AccentSwatch("amber", "Amber", Color(0xFFFBBF24), Color(0xFF2B1B02))
+    val Slate = AccentSwatch("slate", "Slate", Color(0xFFCBD5E1), Color(0xFF111827))
 
-    val ALL = listOf(Cyan, Sky, Lime, Mint, Coral, Rose, Gold)
+    val ALL = listOf(
+        Cyan, Sky, Lime, Mint, Coral, Rose, Gold,
+        Teal, Blue, Indigo, Violet, Magenta, Amber, Slate
+    )
 
     fun fromId(id: String): AccentSwatch {
         return ALL.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: Sky
@@ -216,8 +358,8 @@ class ThemeManager private constructor(context: Context) {
         val palette = AppThemes.fromId(themeId)
         _themeState.value = palette
         val editor = prefs.edit().putString(KEY_THEME, palette.id)
-        // Restore the exact futuristic cyan/purple palette in one tap when Futuristic is chosen.
-        if (palette.id == AppThemes.Futuristic.id) {
+        // Restore the exact cyan HUD palette in one tap when the Cyan theme is chosen.
+        if (palette.id == AppThemes.Cyan.id) {
             _accentState.value = AccentSwatches.Cyan
             editor.putString(KEY_ACCENT, AccentSwatches.Cyan.id)
         }

@@ -324,7 +324,7 @@ fun SettingsScreen(
                                                         Box(
                                                             modifier = Modifier
                                                                 .size(7.dp)
-                                                                .background(currentAccent.color, CircleShape)
+                                                                .background(t.ctaBg, CircleShape)
                                                         )
                                                         Box(
                                                             modifier = Modifier
@@ -388,51 +388,76 @@ fun SettingsScreen(
                         shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Default.Palette,
-                                    contentDescription = null,
-                                    tint = currentTheme.textSecondary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Palette,
+                                        contentDescription = null,
+                                        tint = currentTheme.textSecondary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Accent Tone",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = currentTheme.textSecondary
+                                    )
+                                }
                                 Text(
-                                    text = "Accent Tone",
-                                    fontSize = 11.sp,
+                                    text = currentAccent.label,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = currentTheme.textSecondary
                                 )
                             }
 
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                AccentSwatches.ALL.forEach { sw ->
-                                    val isSelected = currentAccent.id == sw.id
-                                    Box(
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .background(sw.color, CircleShape)
-                                            .clickable {
-                                                themeManager.setAccent(sw.id)
-                                            },
-                                        contentAlignment = Alignment.Center
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AccentSwatches.ALL.chunked(7).forEach { rowSwatches ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = null,
-                                                tint = sw.text,
-                                                modifier = Modifier.size(13.dp)
-                                            )
+                                        rowSwatches.forEach { sw ->
+                                            val isSelected = currentAccent.id == sw.id
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .background(sw.color)
+                                                    .border(
+                                                        width = if (isSelected) 2.dp else 0.dp,
+                                                        color = if (isSelected) currentTheme.textPrimary else Color.Transparent,
+                                                        shape = CircleShape
+                                                    )
+                                                    .clickable {
+                                                        themeManager.setAccent(sw.id)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (isSelected) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = null,
+                                                        tint = sw.text,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        repeat(7 - rowSwatches.size) {
+                                            Spacer(modifier = Modifier.size(28.dp))
                                         }
                                     }
                                 }

@@ -97,6 +97,36 @@ class ChannelDownloaderStateTest {
     }
 
     @Test
+    fun channelModelCountsAlreadyQueuedInRangeAndTracksLiveMarkers() {
+        val items = listOf(item("a", 1), item("b", 2), item("c", 3))
+        val queued = ChannelDownloaderState(
+            items = items,
+            queuedMarkersByVid = mapOf("b" to marker("b"))
+        )
+
+        val model = buildChannelModel(queued, ChannelDownloaderViewModel())
+        assertEquals(1, model.queuedInRange)
+        assertEquals(1, model.skippedPreviewCount)
+        assertEquals(listOf("a", "c"), model.selected.map { it.videoId })
+
+        val liveUpdated = buildChannelModel(
+            queued.copy(queuedMarkersByVid = mapOf("a" to marker("a"), "b" to marker("b"))),
+            ChannelDownloaderViewModel()
+        )
+        assertEquals(2, liveUpdated.queuedInRange)
+        assertEquals(2, liveUpdated.skippedPreviewCount)
+        assertEquals(listOf("c"), liveUpdated.selected.map { it.videoId })
+
+        val cleared = buildChannelModel(
+            queued.copy(queuedMarkersByVid = emptyMap()),
+            ChannelDownloaderViewModel()
+        )
+        assertEquals(0, cleared.queuedInRange)
+        assertEquals(0, cleared.skippedPreviewCount)
+        assertEquals(listOf("a", "b", "c"), cleared.selected.map { it.videoId })
+    }
+
+    @Test
     fun autoLoadWholeListIsOnByDefault() {
         assertTrue(ChannelDownloaderState().autoScroll)
         assertTrue(ChannelDownloaderState().skipAlreadyQueued)

@@ -4142,3 +4142,38 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `.\gradlew.bat :app:compileDebugKotlin :app:lintAnalyzeDebug :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 9m 56s` (73 actionable tasks, zero warnings in new or edited picker files).
 - Release APK (`arm64-v8a`): `app/build/outputs/apk/release/app-arm64-v8a-release.apk` (`65,522,445` bytes, `2027-01-01 13:37:06`, SHA-256 `8a2e1c7889ca87be6b8439142be4ebca10fd9f7e47e2940459f7ee3f652d0aaf`).
 - Unit tests and `adb install -r` left for user to run on device; changes kept uncommitted on `v2` pending device testing.
+
+## 2027-01-01 — Picker Regression Fixes + Theme & Accent Expansion (`v2`)
+
+### 1. Context
+
+- User reported three regressions after the redesign: futuristic picker "already queued" stat stuck at `0` / not updating live, classic pickers showing overlapping content, and requested more themes/accent tones plus renaming the Futuristic theme to its colour name.
+- Also reported scrolling up in long classic/modern pickers sometimes dismisses the sheet; user instructed to finish the other fixes first and defer the scroll-dismiss issue if it needs more time.
+
+### 2. Changes
+
+- **Classic picker overlap fixed** — `app/src/main/java/com/youdrop/app/ui/modal/SlidingTabPager.kt`:
+  - Page wrapper changed from `Box` to `Column`. Classic page lambdas emit multiple sibling composables (resolution grid, codec chips, size summary, etc.), and `Box` stacked them on top of each other. `Column` restores the original vertical stacking while retaining fixed page width, tallest-page height, and drag-following translation.
+- **Modern picker "already queued" live count fixed**:
+  - `app/src/main/java/com/youdrop/app/ui/modal/PickerDesignContract.kt`: `ChannelPickerModel.queuedInSelection` renamed to `queuedInRange`; `buildChannelModel` now uses `state.queuedInRangeCount()` for the stat pill and `state.skippedQueuedItems().size` for the skipped count/CTA subtitle (matching the removed HUD sheet and classic `ChannelDownloaderContent`). Previously the count was computed from `selectedItems()`, which excludes queued videos when "Skip already queued" is on (default), leaving it at `0`.
+  - `app/src/main/java/com/youdrop/app/ui/modal/ModernPickerDesignRenderer.kt`: stat pill renders `model.queuedInRange`.
+  - Live updates already flow from `YouTubeBrowserScreen` (`allTasks` -> `channelQueuedMarkers` -> `channelDownloaderViewModel.updateQueuedMarkers(...)`); `ChannelDownloaderSheet` rebuilds `buildChannelModel(current, viewModel)` whenever the state changes, so the count now updates while the sheet is open.
+- **Themes & accent tones** — `app/src/main/java/com/youdrop/app/ui/theme/AppTheme.kt`:
+  - Renamed `AppThemes.Futuristic` to `AppThemes.Cyan` with display name `"Cyan"`; kept persisted id `"futuristic"` and `modeLabel = "HUD"`, and `ThemeManager.setTheme` still forces `AccentSwatches.Cyan` for it.
+  - Added themes `Midnight`, `Lavender`, `Ember` (dark) and `Blush`, `Ocean` (light) — 10 total.
+  - Added accent swatches `Teal`, `Blue`, `Indigo`, `Violet`, `Magenta`, `Amber`, `Slate` — 14 total.
+- **Settings UI & modern picker palette adaptation**:
+  - `app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`: accent swatches wrap in rows of 7 with a current-accent label, 28dp circles, and selected ring; theme preview dot uses `t.ctaBg` so each palette's own CTA colour shows.
+  - `app/src/main/java/com/youdrop/app/ui/modal/ModernAppThemePickerComponents.kt`: hardcoded Obsidian dark-palette overrides now apply only when `theme.id == "obsidian"`; other dark themes (Cyan, Midnight, Lavender, Ember) use their own palette fields.
+- **Tests**:
+  - `app/src/test/java/com/youdrop/app/ui/modal/ChannelDownloaderStateTest.kt`: added `channelModelCountsAlreadyQueuedInRangeAndTracksLiveMarkers` (1 queued -> live update to 2 -> cleared 0).
+  - `app/src/test/java/com/youdrop/app/ui/theme/AppThemeRegistryTest.kt` (new): verifies unique theme/accent ids, 10 themes / 14 accents, legacy `"futuristic"` id resolves to `AppThemes.Cyan`, and new accent tones resolve.
+
+### 3. Deferred
+
+- Scroll-up-to-dismiss issue in classic and modern pickers (sheet closes while inner content still has room to scroll up) left for a follow-up per user instruction.
+- `image_resizer.html` left untouched/untracked; no APK built/uploaded for this batch.
+
+### 4. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (57 tests, 0 failures across 9 test classes).

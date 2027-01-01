@@ -155,7 +155,7 @@ data class ChannelPickerModel(
     val toDownload: List<ChannelListVideoItem>,
     val rangeNeed: Int,
     val rangeNeedsAutoLoad: Boolean,
-    val queuedInSelection: Int,
+    val queuedInRange: Int,
     val skippedPreviewCount: Int,
     val outsideDuration: Int,
     val measuredBytes: Long,
@@ -446,11 +446,14 @@ fun buildChannelModel(
     val toDownload = state.toDownloadItems()
     val rangeNeed = state.rangeNeededCount()
     val rangeNeedsAutoLoad = state.rangeNeedsAutoLoad()
-    val queuedInSelection = selected.count { state.isAlreadyQueued(it.videoId) }
+    // Count the ranged selection, not `selectedItems()`: with "Skip already queued" enabled the
+    // queued videos are intentionally excluded from selection, which previously made this 0.
+    val queuedInRange = state.queuedInRangeCount()
+    val skippedQueuedCount = state.skippedQueuedItems().size
     val skippedPreviewCount = if (state.lastSkippedIds.isNotEmpty()) {
         state.lastSkippedIds.size
     } else if (state.skipAlreadyQueued) {
-        queuedInSelection
+        skippedQueuedCount
     } else 0
     val outsideDuration = state.outsideDurationCountInRange()
     val (measuredBytes, measuredCount, measuredTotal) = state.measuredSummary()
@@ -503,7 +506,8 @@ fun buildChannelModel(
             effectiveContainer.uppercase(Locale.ROOT)
         ).joinToString(" · ")
         state.rangeError != null -> state.rangeError
-        queuedInSelection > 0 && state.skipAlreadyQueued -> "All ${selected.size} selected are already queued"
+        skippedQueuedCount > 0 && state.skipAlreadyQueued ->
+            "$skippedQueuedCount already queued · use Choose videos to re-download"
         else -> "No matching videos loaded"
     }
     return ChannelPickerModel(
@@ -514,7 +518,7 @@ fun buildChannelModel(
         toDownload = toDownload,
         rangeNeed = rangeNeed,
         rangeNeedsAutoLoad = rangeNeedsAutoLoad,
-        queuedInSelection = queuedInSelection,
+        queuedInRange = queuedInRange,
         skippedPreviewCount = skippedPreviewCount,
         outsideDuration = outsideDuration,
         measuredBytes = measuredBytes,

@@ -5,7 +5,7 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -226,7 +226,9 @@ internal fun SlidingTabPager(
         content = {
             for (index in 0 until count) {
                 key(index) {
-                    Box(
+                    // A page can emit multiple siblings (grid + chip rows + summary). Column keeps
+                    // them vertically stacked instead of letting Box overlap them on top of each other.
+                    Column(
                         modifier = Modifier.graphicsLayer {
                             translationX = (index - state.offset) * size.width
                         }
