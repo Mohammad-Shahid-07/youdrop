@@ -48,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -121,31 +122,35 @@ fun ChannelDownloaderSheet(
                 onStopScroll = onStopScroll
             )
         }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetHeight)
-        ) {
-            renderer.RenderChannel(model = model, actions = actions)
-            toast?.let { item ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 24.dp)
-                        .zIndex(10f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xE61C1C1E))
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = item.message,
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        lineHeight = 19.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center
-                    )
+        val dismissZone = rememberPickerDismissZone()
+        CompositionLocalProvider(LocalPickerDismissZone provides dismissZone) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .pickerSheetDismissGate(dismissZone)
+            ) {
+                renderer.RenderChannel(model = model, actions = actions)
+                toast?.let { item ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 24.dp)
+                            .zIndex(10f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xE61C1C1E))
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = item.message,
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            lineHeight = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
         }
@@ -181,6 +186,7 @@ internal fun ChannelDownloaderContent(
 ) {
     val theme = AppTheme.colors
     val accent = AppTheme.accent
+    val dismissZone = LocalPickerDismissZone.current
     val scrollState = rememberScrollState()
     val pagerState = rememberSlidingTabPagerState(
         selectedPage = if (state.isAudioOnlyTab) 1 else 0,
@@ -249,9 +255,11 @@ internal fun ChannelDownloaderContent(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Header + Video | Audio switch
+        // Header + Video | Audio switch. Marks the bottom of the dismissable top chrome.
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pickerDismissZone(dismissZone),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {

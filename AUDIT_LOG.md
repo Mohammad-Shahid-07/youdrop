@@ -4177,3 +4177,30 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 ### 4. Verification
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (57 tests, 0 failures across 9 test classes).
+
+## 2027-01-01 — Picker Header-Only Dismiss Gesture (`v2`)
+
+### 1. Summary
+
+- Picker sheets now dismiss only via a vertical drag in the header strip above the Format/Options tabs (the same area where left/right swipes switch Video/Audio), tapping the scrim, or system back.
+- Vertical scrolling/dragging in picker content no longer moves or dismisses the sheet. Applies to every picker and design: classic + modern, single video, standard playlist, and channel/batch playlist.
+- Material3 1.3.1 `ModalBottomSheet` has no public sheet-gesture toggle, so a shared gesture gate wraps picker content inside both picker sheets and blocks its built-in `draggable` / `nestedScroll` dismissal paths outside the header while leaving the header drag untouched.
+
+### 2. Changes
+
+- **Added `app/src/main/java/com/youdrop/app/ui/modal/PickerSheetDismiss.kt`**:
+  - `PickerDismissZone`, `LocalPickerDismissZone`, `rememberPickerDismissZone()`, and `Modifier.pickerDismissZone(zone)`: records the bottom edge of the top chrome in window coordinates via `onGloballyPositioned`; the dismissable strip is full width from the top of the sheet down to that line (drag handle + title/subtitle + Video/Audio capsule).
+  - `Modifier.pickerSheetDismissGate(zone)`:
+    - Root `nestedScroll(PickerSheetNestedScrollBlocker)` consumes leftover vertical `onPostScroll` and `onPostFling` residuals after inner scrollables have consumed what they can, so `ConsumeSwipeWithinBottomSheetBoundsNestedScrollConnection` never drags or hides the sheet from overscroll/fling.
+    - Main-pass `pointerInput`: a down inside the dismiss zone returns early, letting `ModalBottomSheet`'s native drag-follow dismissal work; a down outside the zone waits for touch slop (Euclidean `hasPassedPickerDismissSlop`) then consumes every unconsumed change until pointer up. Child scrollables, `SlidingTabPager` horizontal drags, and reorder drag handles claim gestures first because consumed changes report zero `positionChange()` and are left alone; taps stay unaffected.
+  - Pure helpers `isInPickerDismissZone` and `hasPassedPickerDismissSlop`.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ModernAppThemePickerComponents.kt`**: `ModernSheetShell` header `Column` (title/subtitle + Video | Audio capsule, above the Format/Options nav) marks the dismiss zone.
+- **`app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`**: provides `LocalPickerDismissZone` and wraps the loading/error/content branch in `pickerSheetDismissGate`; `SuccessContentView` header `Row` marks the dismiss zone for the classic design.
+- **`app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`**: provides `LocalPickerDismissZone` and wraps renderer + queued toast overlay in `pickerSheetDismissGate`; `ChannelDownloaderContent` header `Row` marks the dismiss zone for the classic design.
+- **Added `app/src/test/java/com/youdrop/app/ui/modal/PickerSheetDismissTest.kt`**: 5 tests covering zone bounds, unmeasured/NaN zone, slop threshold, vertical drag, and diagonal slop crossing.
+- `image_resizer.html` left untouched/untracked; no APK built/uploaded.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (62 tests, 0 failures across 10 test classes).
+- No live Android device/emulator UI gesture verification; behavior validated against decompiled Material3 1.3.1 `ModalBottomSheet` modifier chain and Compose UI 1.7.5 / Foundation 1.7.6 nested-scroll + drag dispatch ordering.

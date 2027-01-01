@@ -177,6 +177,7 @@ internal fun ModernSheetShell(
         pageCount = navTabs.size.coerceAtLeast(1),
         onPageSelected = onNavSelected
     )
+    val dismissZone = LocalPickerDismissZone.current
     val activeMediaIndex by remember {
         derivedStateOf { mediaPagerState.offset.roundToInt().coerceIn(0, 1) }
     }
@@ -201,10 +202,12 @@ internal fun ModernSheetShell(
             )
         }
 
-        // Header: Title + subtitle + Video | Audio capsule
+        // Header: Title + subtitle + Video | Audio capsule. This strip above the Format/Options tabs
+        // is also the only area where a vertical pull-down drags the sheet closed.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .pickerDismissZone(dismissZone)
                 .slidingPagerDrag(state = mediaPagerState, enabled = mediaSwitchEnabled)
                 .padding(horizontal = 16.dp)
         ) {

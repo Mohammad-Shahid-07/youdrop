@@ -62,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -117,6 +118,7 @@ fun QualityPickerBottomSheet(
             val configuration = LocalConfiguration.current
             val maxSheetHeight = (configuration.screenHeightDp * (if (renderer.useFloatingCardChrome) 0.88f else 0.92f)).dp
             val uiState = state
+            val dismissZone = rememberPickerDismissZone()
             val actions = remember(viewModel, onConfirmDownload) {
                 SingleOrPlaylistPickerActions(
                     onTabSelected = { isAudioOnly -> viewModel.selectTab(isAudioOnly) },
@@ -148,41 +150,49 @@ fun QualityPickerBottomSheet(
                     }
                 )
             }
-            if (!renderer.useFloatingCardChrome && uiState is QualityPickerUiState.Success) {
-                val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
+            CompositionLocalProvider(LocalPickerDismissZone provides dismissZone) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = maxSheetHeight)
+                        .pickerSheetDismissGate(dismissZone)
                 ) {
-                    renderer.RenderSingleOrPlaylist(model = model, actions = actions)
-                }
-            } else {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .padding(bottom = 20.dp)
-                        .heightIn(max = maxSheetHeight)
-                        .animateContentSize(),
-                    color = theme.sheetBg,
-                    contentColor = theme.textPrimary,
-                    shape = RoundedCornerShape(26.dp),
-                    border = BorderStroke(1.dp, theme.dividerColor),
-                    shadowElevation = 8.dp
-                ) {
-                    when (uiState) {
-                        is QualityPickerUiState.Loading -> {
-                            LoadingView(payloadTitle = uiState.payload.title)
-                        }
-                        is QualityPickerUiState.Success -> {
-                            val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
+                    if (!renderer.useFloatingCardChrome && uiState is QualityPickerUiState.Success) {
+                        val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = maxSheetHeight)
+                        ) {
                             renderer.RenderSingleOrPlaylist(model = model, actions = actions)
                         }
-                        is QualityPickerUiState.Error -> {
-                            ErrorView(message = uiState.message, onDismiss = onDismiss)
+                    } else {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp)
+                                .padding(bottom = 20.dp)
+                                .heightIn(max = maxSheetHeight)
+                                .animateContentSize(),
+                            color = theme.sheetBg,
+                            contentColor = theme.textPrimary,
+                            shape = RoundedCornerShape(26.dp),
+                            border = BorderStroke(1.dp, theme.dividerColor),
+                            shadowElevation = 8.dp
+                        ) {
+                            when (uiState) {
+                                is QualityPickerUiState.Loading -> {
+                                    LoadingView(payloadTitle = uiState.payload.title)
+                                }
+                                is QualityPickerUiState.Success -> {
+                                    val model = remember(uiState) { buildSingleOrPlaylistModel(uiState) }
+                                    renderer.RenderSingleOrPlaylist(model = model, actions = actions)
+                                }
+                                is QualityPickerUiState.Error -> {
+                                    ErrorView(message = uiState.message, onDismiss = onDismiss)
+                                }
+                                null -> {}
+                            }
                         }
-                        null -> {}
                     }
                 }
             }
@@ -356,6 +366,7 @@ fun SuccessContentView(
     val isBatch = info is ResolvedMediaInfo.PlaylistOrChannel
     val theme = AppTheme.colors
     val accent = AppTheme.accent
+    val dismissZone = LocalPickerDismissZone.current
 
     var draggingItemUrl by remember { mutableStateOf<String?>(null) }
     var draggingFromIndex by remember { mutableIntStateOf(-1) }
@@ -453,9 +464,12 @@ fun SuccessContentView(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // 2. Header Row: Video Title + Subtitle on Left, Pill Switch (Video | Audio) on Right
+        // 2. Header Row: Video Title + Subtitle on Left, Pill Switch (Video | Audio) on Right.
+        // Marks the bottom of the dismissable top chrome (drag handle + header).
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pickerDismissZone(dismissZone),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
