@@ -1106,6 +1106,35 @@ internal fun mergedVideoAudioBytes(
 }
 
 /**
+ * Size of a resolution tile shared by every picker design. Single-video tiles match the
+ * currently selected codec across all heights via [estimateSingleVideoSizeBytes]; playlist
+ * tiles use [estimateBatchSize].
+ */
+internal fun estimatePickerResolutionSizeBytes(
+    state: QualityPickerUiState.Success,
+    isBatch: Boolean,
+    height: Int,
+    durationSeconds: Long
+): Long {
+    if (isBatch) {
+        return estimateBatchSize(
+            height = height,
+            durationSeconds = durationSeconds,
+            videoCodec = state.batchVideoCodec,
+            audioCodec = normalizeBatchAudioCodecChoice(state.batchAudioCodec, state.batchVideoCodec),
+            audioQuality = state.batchAudioQuality
+        ).totalBytes
+    }
+    return estimateSingleVideoSizeBytes(
+        info = state.mediaInfo,
+        height = height,
+        selectedOption = state.selectedVideoOption,
+        durationSeconds = durationSeconds,
+        mergeAudio = state.effectiveMergeAudio
+    )
+}
+
+/**
  * Size shown on each resolution tile of a single-video picker. Uses the concrete stream at
  * [height] matching the currently selected codec when available, otherwise a codec-aware bitrate
  * estimate. This keeps every tile in sync when the user switches between H.264 / VP9 / AV1.

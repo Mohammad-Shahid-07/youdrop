@@ -4270,3 +4270,25 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `.\gradlew.bat :app:compileDebugKotlin :app:compileDebugUnitTestKotlin :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 4m 45s` (75 actionable tasks; zero new warnings in edited/new files).
 - Release APK (`arm64-v8a`): `app/build/outputs/apk/release/app-arm64-v8a-release.apk` (`65,535,717` bytes, `2027-01-01 17:44:30`, SHA-256 `b56afce8e341dcd674850a2914cfe6c4c6515a4eb7c7a0d5bf80e1ed6d960e03`).
 - Unit test execution (`:app:testDebugUnitTest`) and `adb install -r` left for user to run per environment rules.
+
+## 2027-01-01 — Shared Single-Video Resolution Sizing Across Classic & Modern Pickers (`v2`)
+
+### 1. Summary
+
+- Fixed modern single-video picker codec change only updating the selected resolution tile's size while all other resolution tiles stayed stale.
+- Root cause: `ModernPickerDesignRenderer` duplicated resolution sizing instead of using the shared helper; it hard-coded an `H.264`/first-option lookup for non-selected heights and a codec-less bitrate fallback.
+- Moved all resolution tile sizing into shared `estimatePickerResolutionSizeBytes()` (`QualityPickerViewModel.kt`) and exposed `SingleOrPlaylistPickerModel.resolutionSizeBytes()`.
+- Updated both `ModernPickerDesignRenderer` (single + batch tiles and selected-format summary) and classic `QualityPickerBottomSheet` to use the shared helper, so codec/audio changes update every resolution consistently in both designs.
+- Added `modelResolutionSizesFollowSelectedCodecForAllHeights` to `QualityPickerSizingTest`.
+
+### 2. Files Changed
+
+- `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/PickerDesignContract.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/ModernPickerDesignRenderer.kt`
+- `app/src/test/java/com/youdrop/app/ui/modal/QualityPickerSizingTest.kt`
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL in 2m 30s` (all unit tests passed).

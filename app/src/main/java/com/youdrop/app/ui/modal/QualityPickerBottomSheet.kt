@@ -395,28 +395,14 @@ fun SuccessContentView(
     fun calculateVideoSizeText(
         height: Int,
         s: QualityPickerUiState.Success = state
-    ): String {
-        if (!isBatch) {
-            val bytes = estimateSingleVideoSizeBytes(
-                info = info,
-                height = height,
-                selectedOption = s.selectedVideoOption,
-                durationSeconds = totalSelectedDurationSec,
-                mergeAudio = s.effectiveMergeAudio
-            )
-            return formatBytes(bytes)
-        } else {
-            return formatBytes(
-                estimateBatchSize(
-                    height = height,
-                    durationSeconds = totalSelectedDurationSec,
-                    videoCodec = s.batchVideoCodec,
-                    audioCodec = normalizeBatchAudioCodecChoice(s.batchAudioCodec, s.batchVideoCodec),
-                    audioQuality = s.batchAudioQuality
-                ).totalBytes
-            )
-        }
-    }
+    ): String = formatBytes(
+        estimatePickerResolutionSizeBytes(
+            state = s,
+            isBatch = isBatch,
+            height = height,
+            durationSeconds = totalSelectedDurationSec
+        )
+    )
 
     fun calculateAudioSizeText(extension: String = "", bitrateKbps: Int): String {
         if (!isBatch) {

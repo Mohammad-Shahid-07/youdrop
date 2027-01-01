@@ -120,6 +120,17 @@ data class SingleOrPlaylistPickerModel(
         val aBytes = state.effectiveMergeAudio?.estimatedBytes?.takeIf { it > 0L } ?: option.audioStreamBytes
         return option.videoOnlyBytes + aBytes
     }
+
+    /** Shared resolution-tile size used by all picker designs. */
+    fun resolutionSizeBytes(
+        height: Int,
+        stateOverride: QualityPickerUiState.Success = state
+    ): Long = estimatePickerResolutionSizeBytes(
+        state = stateOverride,
+        isBatch = isBatch,
+        height = height,
+        durationSeconds = selectedDurationSec
+    )
 }
 
 data class SingleOrPlaylistPickerActions(

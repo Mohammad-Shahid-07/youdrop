@@ -108,6 +108,25 @@ class QualityPickerSizingTest {
     }
 
     @Test
+    fun modelResolutionSizesFollowSelectedCodecForAllHeights() {
+        val info = singleInfo(options)
+        val selectedAv1 = options.first { it.height == 1080 && it.vcodec == "AV1" }
+        val selectedVp9 = options.first { it.height == 1080 && it.vcodec == "VP9" }
+        val av1State = QualityPickerUiState.Success(
+            mediaInfo = info,
+            selectedVideoHeight = 1080,
+            selectedVideoOption = selectedAv1
+        )
+        val vp9State = av1State.copy(selectedVideoOption = selectedVp9)
+        val av1Model = buildSingleOrPlaylistModel(av1State)
+        val vp9Model = buildSingleOrPlaylistModel(vp9State)
+
+        assertEquals(21_000_000L, av1Model.resolutionSizeBytes(720))
+        assertEquals(33_000_000L, vp9Model.resolutionSizeBytes(720))
+        assertTrue(av1Model.resolutionSizeBytes(720) < vp9Model.resolutionSizeBytes(720))
+    }
+
+    @Test
     fun missingVariantFallsBackToCodecAwareBitrateEstimate() {
         val limited = listOf(
             videoOption(1080, "AV1", 40_000_000L),

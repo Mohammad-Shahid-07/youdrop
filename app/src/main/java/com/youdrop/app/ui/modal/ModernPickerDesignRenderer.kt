@@ -64,7 +64,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.youdrop.app.core.extractor.AudioQualityOption
-import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.formatBytes
 import com.youdrop.app.core.preferences.DownloadDefaults
 import java.util.Locale
@@ -202,13 +201,7 @@ private fun ModernSingleAndPlaylistSheet(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     row.forEach { h ->
-                                        val est = estimateBatchSize(
-                                            h,
-                                            model.selectedDurationSec,
-                                            state.batchVideoCodec,
-                                            model.effectiveBatchAudioCodec,
-                                            state.batchAudioQuality
-                                        ).totalBytes
+                                        val est = model.resolutionSizeBytes(h, pageState)
                                         ModernSelectionTile(
                                             palette = palette,
                                             title = "${h}p",
@@ -337,11 +330,7 @@ private fun ModernSingleAndPlaylistSheet(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     row.forEach { h ->
-                                        val opt = if (h == state.selectedVideoHeight) state.selectedVideoOption
-                                        else info.videoOptions.firstOrNull { it.height == h && it.vcodec == "H.264" }
-                                            ?: info.videoOptions.firstOrNull { it.height == h }
-                                        val bytes = model.mergedBytesFor(opt).takeIf { it > 0L }
-                                            ?: ((FormatSelectorBuilder.estimateVideoBitrateBps(h, null) * model.selectedDurationSec) / 8L)
+                                        val bytes = model.resolutionSizeBytes(h, pageState)
                                         ModernSelectionTile(
                                             palette = palette,
                                             title = "${h}p",
@@ -394,7 +383,7 @@ private fun ModernSingleAndPlaylistSheet(
                             state.selectedVideoOption?.let { sel ->
                                 Spacer(modifier = Modifier.height(7.dp))
                                 Text(
-                                    text = "Selected: ${sel.vcodec} · ${state.effectiveOutputContainer.uppercase(Locale.ROOT)} · ${sel.fps}fps · ${formatBytes(model.mergedBytesFor(sel))}",
+                                    text = "Selected: ${sel.vcodec} · ${state.effectiveOutputContainer.uppercase(Locale.ROOT)} · ${sel.fps}fps · ${formatBytes(model.resolutionSizeBytes(sel.height, pageState))}",
                                     fontSize = 11.sp,
                                     color = palette.textMuted,
                                     textAlign = TextAlign.Center,
