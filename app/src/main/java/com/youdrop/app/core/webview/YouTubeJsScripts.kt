@@ -1396,7 +1396,9 @@ object YouTubeJsScripts {
         var anchor = menuContainer;
         var parent = anchor ? anchor.parentNode : null;
         for (var depth = 0; anchor && parent && parent !== topCard && depth < 7; depth++) {
-            if (vgIsRowContainer(parent)) {
+            // Skip single-child action/menu wrappers: inserting into them drops the chip
+            // inside the 3-dot button instead of the card's metadata row (notably on playlists).
+            if (vgIsRowContainer(parent) && parent.children && parent.children.length > 1) {
                 return { target: parent, before: anchor };
             }
             anchor = parent;
@@ -1462,7 +1464,13 @@ object YouTubeJsScripts {
     var vgGlobalStyleAdded = false;
 
     function vgEnsureGlobalStyle() {
-        if (vgGlobalStyleAdded) return;
+        try {
+            var existingStyle = document.getElementById('__youdrop_quick_style__');
+            if (existingStyle && existingStyle.isConnected) {
+                vgGlobalStyleAdded = true;
+                return;
+            }
+        } catch (e) {}
         vgGlobalStyleAdded = true;
         try {
             var st = document.createElement('style');
@@ -1529,17 +1537,19 @@ object YouTubeJsScripts {
     }
 
     function vgApplyCardMode(announce) {
-        if (vgCardMode === 'off') {
-            try {
-                var hosts = document.querySelectorAll('[data-youdrop-host]');
-                for (var i = 0; i < hosts.length; i++) hosts[i].remove();
-                var marked = document.querySelectorAll('[data-youdrop-has-btn]');
-                for (var j = 0; j < marked.length; j++) marked[j].removeAttribute('data-youdrop-has-btn');
-            } catch (e) {}
-            if (vgQfab) vgQfab.hidden = true;
-        } else if (window.__youdropScanNodes) {
-            window.__youdropScanNodes();
-        }
+        try {
+            if (vgCardMode === 'off') {
+                try {
+                    var hosts = document.querySelectorAll('[data-youdrop-host]');
+                    for (var i = 0; i < hosts.length; i++) hosts[i].remove();
+                    var marked = document.querySelectorAll('[data-youdrop-has-btn]');
+                    for (var j = 0; j < marked.length; j++) marked[j].removeAttribute('data-youdrop-has-btn');
+                } catch (e) {}
+                if (vgQfab) vgQfab.hidden = true;
+            } else if (window.__youdropScanNodes) {
+                window.__youdropScanNodes();
+            }
+        } catch (e) {}
         vgUpdateQuickFab();
         if (announce) {
             showToast(vgCardMode === 'quick' ? 'Card buttons: one tap download' :
@@ -1574,6 +1584,11 @@ object YouTubeJsScripts {
     }
 
     function vgUpdateQuickFab() {
+        var mode = String(vgCardMode || 'quick').trim().toLowerCase();
+        if (mode !== 'quick' && mode !== 'panel' && mode !== 'off') mode = 'quick';
+        vgCardMode = mode;
+        // Both quick and panel card modes must keep the single-video quick button visible;
+        // only 'off' (or the separate showQuickButton setting) hides it.
         var show = vgCardMode !== 'off' && vgShowQuickButton;
         var single = /^\/(?:watch|shorts|live|v|embed)(?:\/|$)/.test(window.location.pathname || '');
         var vid = show && single ? vgCurrentVideoId() : '';
@@ -1582,11 +1597,18 @@ object YouTubeJsScripts {
             return;
         }
         vgEnsureGlobalStyle();
-        if (!vgQfab) {
-            vgQfab = document.createElement('div');
-            vgQfab.id = 'idmyt-qfab';
-            vgQfab.setAttribute('role', 'button');
-            (document.body || document.documentElement).appendChild(vgQfab);
+        // YouTube can replace DOM subtrees during SPA navigation, detaching the old node.
+        // Recreate/reattach whenever the cached reference is gone so quick mode never loses it.
+        if (!vgQfab || !vgQfab.isConnected) {
+            var existing = document.getElementById('idmyt-qfab');
+            if (existing && existing.isConnected) {
+                vgQfab = existing;
+            } else {
+                vgQfab = document.createElement('div');
+                vgQfab.id = 'idmyt-qfab';
+                vgQfab.setAttribute('role', 'button');
+                (document.body || document.documentElement).appendChild(vgQfab);
+            }
         }
         vgQfab.setAttribute(
             'aria-label',
@@ -1597,6 +1619,7 @@ object YouTubeJsScripts {
         }
         vgQfab.dataset.s = vgCardBusy[vid] ? 'busy' : (vgCardFinal[vid] || (vgQueuedVids[vid] ? 'done' : 'idle'));
         vgQfab.hidden = false;
+        vgQfab.removeAttribute('hidden');
     }
 
     function vgQueuedArm(vid) {
@@ -1801,10 +1824,12 @@ object YouTubeJsScripts {
     window.__youdropConfigure = function(cfg) {
         try {
             if (!cfg) return;
-            if (typeof cfg.cardMode === 'string' &&
-                (cfg.cardMode === 'quick' || cfg.cardMode === 'panel' || cfg.cardMode === 'off')) {
-                vgCardMode = cfg.cardMode;
-                try { localStorage.setItem('idmyt-card-mode', vgCardMode); } catch (e) {}
+            if (typeof cfg.cardMode === 'string') {
+                var cfgMode = cfg.cardMode.trim().toLowerCase();
+                if (cfgMode === 'quick' || cfgMode === 'panel' || cfgMode === 'off') {
+                    vgCardMode = cfgMode;
+                    try { localStorage.setItem('idmyt-card-mode', vgCardMode); } catch (e) {}
+                }
             }
             if (typeof cfg.showQuickButton === 'boolean') vgShowQuickButton = cfg.showQuickButton;
             if (Object.prototype.toString.call(cfg.queued) === '[object Array]') {

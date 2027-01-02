@@ -519,6 +519,8 @@ fun YouTubeBrowserScreen(
             val currentType = browserViewModel.classifyUrl(currentUrl)
             val isChannelTab = downloadDefaults.channelDownloaderEnabled &&
                 browserViewModel.isChannelMediaTab(currentUrl)
+            // Keep the playlist-page FAB clear of YouTube's bottom navigation / playlist controls.
+            val fabBottomPadding = if (currentType == "PLAYLIST") 72.dp else 8.dp
             AnimatedVisibility(
                 visible = currentNavScreen == BrowserNavScreen.BROWSER &&
                     (currentType == "VIDEO" || currentType == "PLAYLIST" || isChannelTab),
@@ -602,7 +604,7 @@ fun YouTubeBrowserScreen(
                         webViewInstance?.evaluateJavascript(jsCode, null)
                     },
                     modifier = Modifier
-                        .padding(8.dp)
+                        .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = fabBottomPadding)
                         .size(68.dp),
                     shape = CircleShape,
                     containerColor = accent.color,
