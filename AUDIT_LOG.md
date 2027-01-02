@@ -4349,4 +4349,12 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (new unit tests pass; no new warnings in edited files).
 - `git diff --check` clean (LF/CRLF warnings only).
-- No live Android device/emulator UI verification; behavior validated via compile, unit tests, and code review. `image_resizer.html` left untouched/untracked; quick-button visibility and playlist FAB placement left unchanged; no APK built/uploaded.
+- No live Android device/emulator UI verification; behavior validated via compile, unit tests, and code review. `image_resizer.html` left untouched/untracked; quick-button visibility and playlist FAB placement left unchanged; release APKs built and uploaded afterward (see Section 4).
+
+### 4. Release APK Build & Upload
+
+- Committed and pushed to `v2` as `edacb08` (`feat(v2): refresh link and per-tab downloads multi-select`).
+- Built release APKs from `edacb08` with `.\gradlew.bat :app:assembleRelease --console=plain` -> `BUILD SUCCESSFUL in 3m 43s`.
+- Verified `app-arm64-v8a-release.apk`: `com.youdrop.app`, versionCode `1`, versionName `0.01`, minSdk `28`, targetSdk `35`, `native-code: 'arm64-v8a'`, 65,576,329 bytes, SHA-256 `69cd2d4471a62c8900ddcccf53170e5b0205d1acc0bba1a9a1826ca00e0d5c4d`; `apksigner` V2 signer cert SHA-256 `21249cb9dc2c2c12f86771ce4aef597b0377d525621b973c18770eb3c61ba25f`.
+- Verified `app-universal-release.apk`: `native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'`, 226,037,796 bytes, SHA-256 `4505b455807ce2fad7ee50553fba8e78e840650a80a6e027cfdd8bf4570c5d0e`; same V2 signer certificate.
+- Uploaded `YouDrop-v0.01-native-direct-arm64-v8a.apk`, `YouDrop-v0.01-native-direct-universal.apk`, and `SHA256SUMS.txt` to GitHub release `v0.01-native-direct` with `gh release upload --clobber`. Remote asset digests and sizes match local artifacts (`SHA256SUMS.txt` SHA-256 `0913f9bf147d066117cf69b34b0a417778462772538e47d624c3572ee6e28355`).
