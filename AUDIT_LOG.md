@@ -4292,3 +4292,36 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 ### 3. Verification
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL in 2m 30s` (all unit tests passed).
+
+## 2027-01-02 — Settings Menu Restructure, Download Defaults & Redownload Action (`v2`)
+
+### 1. Summary
+
+- Rebuilt Settings as a menu-only root with five subpages matching the app's settings card style: Theme & Appearance, Download Engine, Download Defaults, Browser & Playback, and Storage.
+  - Theme & Appearance: active theme grid, accent tone swatches, and two-option Classic/Modern format picker design selector replacing the old on/off switch.
+  - Download Engine: engine mode, extraction engine/yt-dlp version, and diagnostics; removed the outdated VisionOS/PO-Token footnote and old "yt-dlp & QuickJS" wording, and trimmed long footnotes.
+  - Download Defaults: Parallel Downloads card at the top, dedicated Redownload card above the main Download Defaults card, main defaults, YouTube Buttons, and separate Channel Downloader card.
+  - Browser & Playback: Ad Blocking (accurate local URL-pattern description), Background Audio Playback, and conditional Background Stability card.
+  - Storage: destination path, MediaStore note, and Android 9 storage permission flow.
+- Added Redownload to the 3-dots menu on every Downloads tab row (active/queued/failed/completed). New Redownload default: Always Ask (default), Same Resolution, or Open Format Picker; Always Ask shows a dialog with Yes and No, Open Format Picker. Same-resolution/same-options redownload queues a new task copy while leaving the existing task/file untouched; Open Format Picker loads the single-video picker over Downloads and queues after confirmation.
+- Added Skip Already Queued and Auto-Load Whole Playlist defaults wired to the channel downloader and playlist picker; Prefix Playlist Numbers now applies to both the standard playlist picker and channel downloader panel, including already-open drafts.
+- Normalized labels/options to per-word Title Case (e.g. Always Ask, No, Open Format Picker, Copy Debug) while keeping descriptions as sentences.
+
+### 2. Files Changed
+
+- `app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`
+- `app/src/main/java/com/youdrop/app/ui/settings/SettingsBottomSheet.kt`
+- `app/src/main/java/com/youdrop/app/core/preferences/DownloadDefaults.kt`
+- `app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`
+- `app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`
+- `app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderViewModel.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/ChannelDownloaderSheet.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerViewModel.kt`
+- `app/src/main/java/com/youdrop/app/ui/modal/QualityPickerBottomSheet.kt`
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (all unit tests passed, no warnings in edited files).
+- `git diff --check` clean (LF/CRLF warnings only).
+- No live Android device/emulator UI verification; behavior validated via compile, unit tests, and code review. `image_resizer.html` left untouched/untracked; quick-button visibility and playlist FAB placement left unchanged; no APK built/uploaded.

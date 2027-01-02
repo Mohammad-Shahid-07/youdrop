@@ -386,7 +386,7 @@ internal fun ChannelDownloaderContent(
             SelectionChipRow(
                 label = if (pageState.isAudioOnlyTab) "Audio format" else "Audio format · per video",
                 options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
-                    SelectionChip(key, label.removePrefix("Audio format: "))
+                    SelectionChip(key, label.removePrefix("Audio Format: "))
                 },
                 selectedKey = pageState.audioCodec,
                 accentColor = accent.color,
@@ -397,7 +397,7 @@ internal fun ChannelDownloaderContent(
             SelectionChipRow(
                 label = if (pageState.isAudioOnlyTab) "Audio bitrate" else "Audio bitrate · per video",
                 options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
-                    SelectionChip(key, label.removePrefix("Audio bitrate: "))
+                    SelectionChip(key, label.removePrefix("Audio Bitrate: "))
                 },
                 selectedKey = pageState.audioQuality,
                 accentColor = accent.color,

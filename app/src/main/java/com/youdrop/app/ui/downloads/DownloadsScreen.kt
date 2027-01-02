@@ -87,6 +87,7 @@ import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.diagnostics.DebugReportBuilder
 import com.youdrop.app.core.episode.episodeLabelFor
 import com.youdrop.app.core.extractor.formatBytes
+import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.ui.common.AsyncThumbnailImage
@@ -103,7 +104,8 @@ import java.util.Locale
 fun DownloadsScreen(
     queueRepository: QueueRepository,
     onNavigateBack: () -> Unit,
-    onOpenUrl: (String) -> Unit
+    onOpenUrl: (String) -> Unit,
+    onOpenFormatPicker: (DownloadTaskEntity) -> Unit
 ) {
     BackHandler { onNavigateBack() }
 
@@ -111,9 +113,21 @@ fun DownloadsScreen(
     val completedTasks by queueRepository.completedTasks.collectAsState(initial = emptyList())
     var selectedTab by remember { mutableIntStateOf(0) }
     var renameTarget by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+    var redownloadTarget by remember { mutableStateOf<DownloadTaskEntity?>(null) }
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val startSameRedownload: (DownloadTaskEntity) -> Unit = { task ->
+        queueRepository.redownloadTask(task)
+        Toast.makeText(context, "Redownload Queued", Toast.LENGTH_SHORT).show()
+    }
+    val handleRedownload: (DownloadTaskEntity) -> Unit = { task ->
+        when (DownloadDefaults.current.redownloadAction) {
+            DownloadDefaults.REDOWNLOAD_SAME -> startSameRedownload(task)
+            DownloadDefaults.REDOWNLOAD_PICKER -> onOpenFormatPicker(task)
+            else -> redownloadTarget = task
+        }
+    }
     val copyTaskDebug: (DownloadTaskEntity) -> Unit = { task ->
         scope.launch {
             runCatching { DebugReportBuilder.buildTask(context, task.id) }
@@ -378,6 +392,7 @@ fun DownloadsScreen(
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
+                                    onRedownload = { handleRedownload(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -388,6 +403,7 @@ fun DownloadsScreen(
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
                                     onRename = { renameTarget = task },
+                                    onRedownload = { handleRedownload(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -418,6 +434,7 @@ fun DownloadsScreen(
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
+                                    onRedownload = { handleRedownload(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -441,6 +458,7 @@ fun DownloadsScreen(
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
                                     onRename = { renameTarget = task },
+                                    onRedownload = { handleRedownload(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -465,6 +483,7 @@ fun DownloadsScreen(
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
+                                    onRedownload = { handleRedownload(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -473,6 +492,45 @@ fun DownloadsScreen(
                 }
             }
         }
+    }
+
+    redownloadTarget?.let { task ->
+        AlertDialog(
+            onDismissRequest = { redownloadTarget = null },
+            title = {
+                Text(
+                    text = "Redownload",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Download again in the same resolution with the same options?",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        redownloadTarget = null
+                        startSameRedownload(task)
+                    }
+                ) {
+                    Text("Yes")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        redownloadTarget = null
+                        onOpenFormatPicker(task)
+                    }
+                ) {
+                    Text("No, Open Format Picker")
+                }
+            }
+        )
     }
 
     renameTarget?.let { task ->
@@ -1053,6 +1111,7 @@ fun DownloadCard(
     onOpenYouTube: () -> Unit,
     onCancel: () -> Unit,
     onRename: () -> Unit = {},
+    onRedownload: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1311,7 +1370,7 @@ fun DownloadCard(
                                 onDismissRequest = { menuExpanded = false }
                             ) {
                                 CardMenuItem(
-                                    label = "link",
+                                    label = "Link",
                                     icon = Icons.Default.SmartDisplay,
                                     tint = accent.color
                                 ) {
@@ -1319,7 +1378,7 @@ fun DownloadCard(
                                     onOpenYouTube()
                                 }
                                 CardMenuItem(
-                                    label = "rename",
+                                    label = "Rename",
                                     icon = Icons.Default.Edit,
                                     tint = accent.color
                                 ) {
@@ -1327,7 +1386,7 @@ fun DownloadCard(
                                     onRename()
                                 }
                                 CardMenuItem(
-                                    label = "remove",
+                                    label = "Remove",
                                     icon = Icons.Default.Close,
                                     tint = theme.textSecondary
                                 ) {
@@ -1335,7 +1394,15 @@ fun DownloadCard(
                                     onCancel()
                                 }
                                 CardMenuItem(
-                                    label = "Copy debug",
+                                    label = "Redownload",
+                                    icon = Icons.Default.Refresh,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onRedownload()
+                                }
+                                CardMenuItem(
+                                    label = "Copy Debug",
                                     icon = Icons.Default.ContentCopy,
                                     tint = theme.textSecondary
                                 ) {
@@ -1387,6 +1454,7 @@ fun CompletedDownloadCard(
     onOpenYouTube: () -> Unit,
     onDelete: () -> Unit,
     onRename: () -> Unit = {},
+    onRedownload: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
 ) {
     val theme = AppTheme.colors
@@ -1482,7 +1550,7 @@ fun CompletedDownloadCard(
                                 onDismissRequest = { menuExpanded = false }
                             ) {
                                 CardMenuItem(
-                                    label = "open",
+                                    label = "Open",
                                     icon = Icons.Default.FileOpen,
                                     tint = accent.color
                                 ) {
@@ -1490,7 +1558,7 @@ fun CompletedDownloadCard(
                                     onOpen()
                                 }
                                 CardMenuItem(
-                                    label = "link",
+                                    label = "Link",
                                     icon = Icons.Default.SmartDisplay,
                                     tint = accent.color
                                 ) {
@@ -1498,7 +1566,7 @@ fun CompletedDownloadCard(
                                     onOpenYouTube()
                                 }
                                 CardMenuItem(
-                                    label = "rename",
+                                    label = "Rename",
                                     icon = Icons.Default.Edit,
                                     tint = accent.color
                                 ) {
@@ -1506,7 +1574,7 @@ fun CompletedDownloadCard(
                                     onRename()
                                 }
                                 CardMenuItem(
-                                    label = "remove",
+                                    label = "Remove",
                                     icon = Icons.Default.Delete,
                                     tint = theme.textSecondary
                                 ) {
@@ -1514,7 +1582,15 @@ fun CompletedDownloadCard(
                                     onDelete()
                                 }
                                 CardMenuItem(
-                                    label = "Copy debug",
+                                    label = "Redownload",
+                                    icon = Icons.Default.Refresh,
+                                    tint = accent.color
+                                ) {
+                                    menuExpanded = false
+                                    onRedownload()
+                                }
+                                CardMenuItem(
+                                    label = "Copy Debug",
                                     icon = Icons.Default.ContentCopy,
                                     tint = theme.textSecondary
                                 ) {

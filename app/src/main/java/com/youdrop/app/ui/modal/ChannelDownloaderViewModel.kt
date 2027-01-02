@@ -10,6 +10,7 @@ import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.extractor.InnerTubeFastClient
 import com.youdrop.app.core.extractor.SubtitleTracks
 import com.youdrop.app.core.preferences.DownloadDefaults
+import com.youdrop.app.core.preferences.DownloadDefaultsData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -422,6 +423,9 @@ class ChannelDownloaderViewModel : ViewModel() {
     /** Per-list panel drafts kept across close/reopen until the WebView page is refreshed. */
     private val draftStates = ConcurrentHashMap<String, ChannelDownloaderState>()
 
+    /** Last defaults seen on open so Settings changes re-apply to an existing draft. */
+    private var defaultsSnapshot: DownloadDefaultsData? = null
+
     private var measureJob: Job? = null
     private var toastJob: Job? = null
     private var toastSeq: Long = 0L
@@ -453,6 +457,15 @@ class ChannelDownloaderViewModel : ViewModel() {
         queuedMarkers: List<QueuedTaskMarker> = emptyList()
     ) {
         val d = DownloadDefaults.current
+        val prevDefaults = defaultsSnapshot
+        defaultsSnapshot = d
+        val defaultsChanged = prevDefaults != null && (
+            prevDefaults.numberPrefix != d.numberPrefix ||
+                prevDefaults.skipAlreadyQueued != d.skipAlreadyQueued ||
+                prevDefaults.autoLoadPlaylist != d.autoLoadPlaylist
+            )
+        val skipDefaultChanged = prevDefaults != null &&
+            prevDefaults.skipAlreadyQueued != d.skipAlreadyQueued
         val prev = _state.value?.takeIf { it.listKey == listKey && listKey.isNotBlank() }
             ?: if (listKey.isNotBlank()) draftStates[listKey] else null
         val markerMap = indexMarkers(queuedMarkers)
@@ -468,6 +481,13 @@ class ChannelDownloaderViewModel : ViewModel() {
                 items = if (parsedItems.isNotEmpty()) parsedItems else prev.items,
                 totalAvailableCount = if (parsedTotal > 0) parsedTotal else prev.totalAvailableCount,
                 queuedMarkersByVid = markerMap,
+                addNumberPrefix = if (defaultsChanged) d.numberPrefix else prev.addNumberPrefix,
+                skipAlreadyQueued = if (defaultsChanged) d.skipAlreadyQueued else prev.skipAlreadyQueued,
+                autoScroll = if (defaultsChanged) d.autoLoadPlaylist else prev.autoScroll,
+                forcedIds = if (skipDefaultChanged) emptySet() else prev.forcedIds,
+                unpickedIds = if (skipDefaultChanged) emptySet() else prev.unpickedIds,
+                lastSkippedIds = if (skipDefaultChanged) emptyList() else prev.lastSkippedIds,
+                lastSkippedReasons = if (skipDefaultChanged) emptyMap() else prev.lastSkippedReasons,
                 isScrolling = false,
                 isMeasuring = false,
                 pendingScrollAction = PendingScrollAction.NONE,
@@ -486,6 +506,8 @@ class ChannelDownloaderViewModel : ViewModel() {
                 audioCodec = d.audioCodec,
                 audioQuality = d.audioQuality,
                 addNumberPrefix = d.numberPrefix,
+                skipAlreadyQueued = d.skipAlreadyQueued,
+                autoScroll = d.autoLoadPlaylist,
                 embedSubtitles = d.embedSubtitles,
                 saveSubtitleFile = d.saveSubtitleFile,
                 writeAutoSubtitles = d.writeAutoSubtitles,

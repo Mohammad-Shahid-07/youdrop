@@ -116,6 +116,9 @@ class QualityPickerViewModel : ViewModel() {
     /** Per-URL picker drafts preserved across close/reopen until the WebView page reloads. */
     private val draftStates = ConcurrentHashMap<String, QualityPickerUiState.Success>()
 
+    /** Last seen number-prefix default so changes apply even when reopening a cached draft. */
+    private var lastNumberPrefixDefault: Boolean? = null
+
     /** Bumped on every load(); stale resolve coroutines are ignored so a refresh can supersede them. */
     private var loadGeneration = 0
 
@@ -153,8 +156,19 @@ class QualityPickerViewModel : ViewModel() {
         url: String,
         resolved: ResolvedMediaInfo
     ): QualityPickerUiState.Success {
+        val defaults = DownloadDefaults.current
+        val prefixDefaultChanged = lastNumberPrefixDefault != null &&
+            lastNumberPrefixDefault != defaults.numberPrefix
+        lastNumberPrefixDefault = defaults.numberPrefix
         val draft = draftStates[url] ?: draftStates[resolved.url]
-        if (draft == null) return buildSuccessState(resolved)
+        if (draft == null) {
+            val fresh = buildSuccessState(resolved)
+            return if (prefixDefaultChanged) {
+                fresh.copy(addNumberPrefix = defaults.numberPrefix)
+            } else {
+                fresh
+            }
+        }
         val matchedVideo = draft.selectedVideoOption?.let { prev ->
             resolved.videoOptions.firstOrNull {
                 it.height == prev.height && it.vcodec == prev.vcodec && it.container == prev.container
@@ -178,7 +192,7 @@ class QualityPickerViewModel : ViewModel() {
         val validBatchUrls = if (isBatch) {
             draft.selectedBatchUrls.intersect(restoredOrder.map { it.url }.toSet())
         } else emptySet()
-        return draft.copy(
+        val restored = draft.copy(
             mediaInfo = resolved,
             selectedVideoOption = matchedVideo,
             selectedAudioStreamKey = matchedAudioKey,
@@ -186,6 +200,11 @@ class QualityPickerViewModel : ViewModel() {
             orderedBatchItems = restoredOrder,
             selectedBatchUrls = validBatchUrls
         )
+        return if (prefixDefaultChanged) {
+            restored.copy(addNumberPrefix = defaults.numberPrefix)
+        } else {
+            restored
+        }
     }
 
     /** Clears saved picker drafts and cached resolutions when the user refreshes/reloads the page. */

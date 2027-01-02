@@ -100,6 +100,7 @@ import com.youdrop.app.core.network.NetworkConstants
 import com.youdrop.app.core.preferences.DownloadDefaults
 import com.youdrop.app.core.queue.QueueRepository
 import com.youdrop.app.core.webview.AdBlockEngine
+import com.youdrop.app.core.webview.DownloadTriggerPayload
 import com.youdrop.app.core.webview.YouTubeJsBridge
 import com.youdrop.app.core.webview.YouTubeJsScripts
 import com.youdrop.app.ui.downloads.DownloadsScreen
@@ -916,6 +917,19 @@ fun YouTubeBrowserScreen(
             onOpenUrl = { url ->
                 currentNavScreen = BrowserNavScreen.BROWSER
                 webViewInstance?.loadUrl(url)
+            },
+            onOpenFormatPicker = { task ->
+                // Open the single-video picker over the Downloads tab so the user can choose
+                // fresh options and queue the same video again.
+                qualityPickerViewModel.load(
+                    DownloadTriggerPayload(
+                        url = task.url,
+                        itemType = "VIDEO",
+                        title = task.title,
+                        inlinePlayerJson = null,
+                        durationSeconds = task.durationSeconds
+                    )
+                )
             }
         )
     }

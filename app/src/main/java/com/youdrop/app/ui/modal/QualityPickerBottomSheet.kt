@@ -798,7 +798,7 @@ fun SuccessContentView(
                     SelectionChipRow(
                         label = "Audio format · per video",
                         options = DownloadDefaults.AUDIO_CODEC_OPTIONS.map { (key, label) ->
-                            SelectionChip(key, label.removePrefix("Audio format: "))
+                            SelectionChip(key, label.removePrefix("Audio Format: "))
                         },
                         selectedKey = pageState.batchAudioCodec,
                         accentColor = accent.color,
@@ -809,7 +809,7 @@ fun SuccessContentView(
                     SelectionChipRow(
                         label = "Audio bitrate · per video",
                         options = DownloadDefaults.AUDIO_QUALITY_OPTIONS.map { (key, label) ->
-                            SelectionChip(key, label.removePrefix("Audio bitrate: "))
+                            SelectionChip(key, label.removePrefix("Audio Bitrate: "))
                         },
                         selectedKey = pageState.batchAudioQuality,
                         accentColor = accent.color,

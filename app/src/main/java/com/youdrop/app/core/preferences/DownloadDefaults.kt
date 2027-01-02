@@ -32,6 +32,8 @@ data class DownloadDefaultsData(
     val subtitlePreference: String = "EN_MANUAL_AUTO",
     val embedChapters: Boolean = false,
     val numberPrefix: Boolean = false,
+    /** Redownload action: ASK (show dialog), SAME (same resolution/options) or PICKER (open format picker). */
+    val redownloadAction: String = "ASK",
     /** Show the compact native quick-download button on video/playlist pages. */
     val showQuickButton: Boolean = true,
     /** Injected card chip action: QUICK (defaults), PANEL (quality picker) or OFF. */
@@ -40,6 +42,10 @@ data class DownloadDefaultsData(
     val channelDownloaderEnabled: Boolean = false,
     /** When channel downloader is enabled, reuse its full panel for playlist pages too. */
     val useChannelPanelForPlaylists: Boolean = false,
+    /** Default for channel/playlist picker: skip videos that are already active or completed. */
+    val skipAlreadyQueued: Boolean = true,
+    /** Default for channel/playlist picker: auto-scroll to load the whole list before queuing. */
+    val autoLoadPlaylist: Boolean = true,
     /** When true, use the classic picker design; when false (default), use the Modern app-theme design. */
     val classicFormatPicker: Boolean = false
 ) {
@@ -72,10 +78,13 @@ object DownloadDefaults {
     private const val KEY_SUBTITLE_PREFERENCE = "subtitle_preference"
     private const val KEY_EMBED_CHAPTERS = "embed_chapters"
     private const val KEY_NUMBER_PREFIX = "number_prefix"
+    private const val KEY_REDOWNLOAD_ACTION = "redownload_action"
     private const val KEY_SHOW_QUICK_BUTTON = "show_quick_button"
     private const val KEY_CARD_ACTION_MODE = "card_action_mode"
     private const val KEY_CHANNEL_DOWNLOADER_ENABLED = "channel_downloader_enabled"
     private const val KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS = "use_channel_panel_for_playlists"
+    private const val KEY_SKIP_ALREADY_QUEUED = "skip_already_queued"
+    private const val KEY_AUTO_LOAD_PLAYLIST = "auto_load_playlist"
     private const val KEY_CLASSIC_FORMAT_PICKER = "classic_format_picker"
 
     const val SUBTITLE_MODE_OFF = "OFF"
@@ -88,6 +97,10 @@ object DownloadDefaults {
     const val CARD_ACTION_QUICK = "QUICK"
     const val CARD_ACTION_PANEL = "PANEL"
     const val CARD_ACTION_OFF = "OFF"
+
+    const val REDOWNLOAD_ASK = "ASK"
+    const val REDOWNLOAD_SAME = "SAME"
+    const val REDOWNLOAD_PICKER = "PICKER"
 
     const val AUDIO_CODEC_ANY = "any"
     const val AUDIO_CODEC_AAC = "AAC"
@@ -116,35 +129,41 @@ object DownloadDefaults {
 
     /** Script `q.acodec` options. */
     val AUDIO_CODEC_OPTIONS: List<Pair<String, String>> = listOf(
-        AUDIO_CODEC_ANY to "Audio format: Best available",
-        AUDIO_CODEC_AAC to "Audio format: AAC (M4A)",
-        AUDIO_CODEC_OPUS to "Audio format: Opus (WebM)"
+        AUDIO_CODEC_ANY to "Audio Format: Best Available",
+        AUDIO_CODEC_AAC to "Audio Format: AAC (M4A)",
+        AUDIO_CODEC_OPUS to "Audio Format: Opus (WebM)"
     )
 
     /** Script `q.audio` options. */
     val AUDIO_QUALITY_OPTIONS: List<Pair<String, String>> = listOf(
-        AUDIO_QUALITY_HIGH to "Audio bitrate: Highest (~130-160 kbps)",
-        AUDIO_QUALITY_128 to "Audio bitrate: ~128 kbps",
-        AUDIO_QUALITY_MEDIUM to "Audio bitrate: Medium",
-        AUDIO_QUALITY_70 to "Audio bitrate: ~70 kbps",
-        AUDIO_QUALITY_LOW to "Audio bitrate: Lowest (~48 kbps)"
+        AUDIO_QUALITY_HIGH to "Audio Bitrate: Highest (~130-160 Kbps)",
+        AUDIO_QUALITY_128 to "Audio Bitrate: ~128 Kbps",
+        AUDIO_QUALITY_MEDIUM to "Audio Bitrate: Medium",
+        AUDIO_QUALITY_70 to "Audio Bitrate: ~70 Kbps",
+        AUDIO_QUALITY_LOW to "Audio Bitrate: Lowest (~48 Kbps)"
     )
 
     val SUBTITLE_MODE_OPTIONS: List<Pair<String, String>> = listOf(
         SUBTITLE_MODE_OFF to "Off",
-        SUBTITLE_MODE_EMBED to "Embed in file",
-        SUBTITLE_MODE_SIDECAR to ".vtt sidecar file"
+        SUBTITLE_MODE_EMBED to "Embed In File",
+        SUBTITLE_MODE_SIDECAR to ".vtt Sidecar File"
     )
 
     val SUBTITLE_PREFERENCE_OPTIONS: List<Pair<String, String>> = listOf(
-        SUBTITLE_PREF_MANUAL_AUTO to "English: manual, then auto fallback",
-        SUBTITLE_PREF_MANUAL_ONLY to "English: manual only"
+        SUBTITLE_PREF_MANUAL_AUTO to "English: Manual, Then Auto Fallback",
+        SUBTITLE_PREF_MANUAL_ONLY to "English: Manual Only"
     )
 
     val CARD_ACTION_OPTIONS: List<Pair<String, String>> = listOf(
-        CARD_ACTION_QUICK to "Quick (default settings)",
-        CARD_ACTION_PANEL to "Panel (quality picker)",
-        CARD_ACTION_OFF to "Off (no card button)"
+        CARD_ACTION_QUICK to "Quick (Default Settings)",
+        CARD_ACTION_PANEL to "Panel (Quality Picker)",
+        CARD_ACTION_OFF to "Off (No Card Button)"
+    )
+
+    val REDOWNLOAD_ACTION_OPTIONS: List<Pair<String, String>> = listOf(
+        REDOWNLOAD_SAME to "Same Resolution",
+        REDOWNLOAD_PICKER to "Open Format Picker",
+        REDOWNLOAD_ASK to "Always Ask"
     )
 
     private val _defaults = MutableStateFlow(DownloadDefaultsData())
@@ -166,10 +185,13 @@ object DownloadDefaults {
     fun setSubtitlePreference(context: Context, pref: String) = update(context, KEY_SUBTITLE_PREFERENCE, pref)
     fun setEmbedChapters(context: Context, enabled: Boolean) = update(context, KEY_EMBED_CHAPTERS, enabled)
     fun setNumberPrefix(context: Context, enabled: Boolean) = update(context, KEY_NUMBER_PREFIX, enabled)
+    fun setRedownloadAction(context: Context, action: String) = update(context, KEY_REDOWNLOAD_ACTION, action)
     fun setShowQuickButton(context: Context, enabled: Boolean) = update(context, KEY_SHOW_QUICK_BUTTON, enabled)
     fun setCardActionMode(context: Context, mode: String) = update(context, KEY_CARD_ACTION_MODE, mode)
     fun setChannelDownloaderEnabled(context: Context, enabled: Boolean) = update(context, KEY_CHANNEL_DOWNLOADER_ENABLED, enabled)
     fun setUseChannelPanelForPlaylists(context: Context, enabled: Boolean) = update(context, KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, enabled)
+    fun setSkipAlreadyQueued(context: Context, enabled: Boolean) = update(context, KEY_SKIP_ALREADY_QUEUED, enabled)
+    fun setAutoLoadPlaylist(context: Context, enabled: Boolean) = update(context, KEY_AUTO_LOAD_PLAYLIST, enabled)
     fun setClassicFormatPicker(context: Context, enabled: Boolean) = update(context, KEY_CLASSIC_FORMAT_PICKER, enabled)
 
     private fun update(context: Context, key: String, value: Any) {
@@ -202,6 +224,8 @@ object DownloadDefaults {
             ?.takeIf { pref -> SUBTITLE_PREFERENCE_OPTIONS.any { it.first == pref } } ?: d.subtitlePreference
         val cardActionMode = prefs.getString(KEY_CARD_ACTION_MODE, d.cardActionMode)
             ?.takeIf { mode -> CARD_ACTION_OPTIONS.any { it.first == mode } } ?: d.cardActionMode
+        val redownloadAction = prefs.getString(KEY_REDOWNLOAD_ACTION, d.redownloadAction)
+            ?.takeIf { action -> REDOWNLOAD_ACTION_OPTIONS.any { it.first == action } } ?: d.redownloadAction
         return DownloadDefaultsData(
             resolutionHeight = resolution,
             videoCodec = videoCodec,
@@ -211,10 +235,13 @@ object DownloadDefaults {
             subtitlePreference = subtitlePreference,
             embedChapters = prefs.getBoolean(KEY_EMBED_CHAPTERS, d.embedChapters),
             numberPrefix = prefs.getBoolean(KEY_NUMBER_PREFIX, d.numberPrefix),
+            redownloadAction = redownloadAction,
             showQuickButton = prefs.getBoolean(KEY_SHOW_QUICK_BUTTON, d.showQuickButton),
             cardActionMode = cardActionMode,
             channelDownloaderEnabled = prefs.getBoolean(KEY_CHANNEL_DOWNLOADER_ENABLED, d.channelDownloaderEnabled),
             useChannelPanelForPlaylists = prefs.getBoolean(KEY_USE_CHANNEL_PANEL_FOR_PLAYLISTS, d.useChannelPanelForPlaylists),
+            skipAlreadyQueued = prefs.getBoolean(KEY_SKIP_ALREADY_QUEUED, d.skipAlreadyQueued),
+            autoLoadPlaylist = prefs.getBoolean(KEY_AUTO_LOAD_PLAYLIST, d.autoLoadPlaylist),
             classicFormatPicker = prefs.getBoolean(KEY_CLASSIC_FORMAT_PICKER, d.classicFormatPicker)
         )
     }

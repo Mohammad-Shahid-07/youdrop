@@ -720,6 +720,66 @@ class QueueRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Creates a fresh pending copy of [task] with the same download options (resolution,
+     * codecs, subtitle flags, folder, etc.). The original task and any completed file are left
+     * untouched so a redownload saves alongside the existing copy. Signed media URLs are cleared
+     * so the new task resolves fresh streams using the preserved options.
+     */
+    fun redownloadTask(task: DownloadTaskEntity) {
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val copy = task.copy(
+                id = UUID.randomUUID().toString(),
+                status = TaskStatus.PENDING,
+                progressPercent = 0f,
+                downloadedBytes = 0L,
+                totalBytes = if (task.totalBytes > 0L) task.totalBytes else task.videoBytes + task.audioBytes,
+                speedText = "",
+                etaSeconds = -1L,
+                outputFileUri = null,
+                outputFilePath = null,
+                errorMessage = null,
+                subtitlesAttached = false,
+                subtitleUrl = null,
+                diagnosticsLog = "",
+                resolvedVideoStreamUrl = null,
+                resolvedAudioStreamUrl = null,
+                directVideoUrl = null,
+                directAudioUrl = null,
+                directVideoClientKey = null,
+                directVideoFormatId = null,
+                directVideoContainer = null,
+                directVideoCodec = null,
+                directAudioClientKey = null,
+                directAudioFormatId = null,
+                directAudioContainer = null,
+                directAudioCodec = null,
+                isDirectMuxed = false,
+                queueGroup = now,
+                queueIndex = 0,
+                activeConnections = 8,
+                segmentProgressCsv = "",
+                createdAt = now,
+                updatedAt = now
+            )
+            runCatching { dao.insertTask(copy) }
+                .onSuccess {
+                    ThumbnailStore.prefetch(copy.thumbnailUrl, copy.videoId)
+                    DebugEventLog.record(
+                        context,
+                        "queue",
+                        "redownload queued task=${copy.id.take(8)} from=${task.id.take(8)}"
+                    )
+                    startQueueWorker()
+                    Timber.i("QueueRepository: Queued redownload of task %s", task.id)
+                }
+                .onFailure { error ->
+                    Timber.w(error, "QueueRepository: Could not queue redownload of task %s", task.id)
+                }
+        }
+    }
+
     fun cancelTask(taskId: String) {
         runControl {
             DownloadEngineExecutor.cancelTask(context, taskId)

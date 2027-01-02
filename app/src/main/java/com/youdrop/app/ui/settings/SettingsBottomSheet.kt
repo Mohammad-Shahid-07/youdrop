@@ -224,9 +224,9 @@ fun SettingsBottomSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // CARD 2: Brave Browser Features
+            // CARD 2: Browser Controls
             SettingsCard(
-                title = "Brave Browser Controls",
+                title = "Browser Controls",
                 icon = Icons.Default.Block
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -238,13 +238,13 @@ fun SettingsBottomSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Brave AdBlock & Sponsor Skip",
+                                text = "Ad Blocking",
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
                                 color = theme.textPrimary
                             )
                             Text(
-                                text = "Blocks ads, tracking endpoints, and auto-skips pre-rolls",
+                                text = "Blocks known ad and tracker URL patterns locally in the built-in browser",
                                 fontSize = 11.sp,
                                 color = theme.textSecondary
                             )
