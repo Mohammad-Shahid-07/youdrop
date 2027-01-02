@@ -10,6 +10,7 @@ import com.youdrop.app.core.database.DownloadTaskEntity
 import com.youdrop.app.core.database.TaskStatus
 import com.youdrop.app.core.diagnostics.DebugEventLog
 import com.youdrop.app.core.diagnostics.DownloadDiagnostics
+import com.youdrop.app.core.engine.CachedStreamResumer
 import com.youdrop.app.core.engine.DownloadEngineExecutor
 import com.youdrop.app.core.extractor.DownloadRequestSpec
 import com.youdrop.app.core.extractor.DualEngineMetadataResolver
@@ -17,6 +18,7 @@ import com.youdrop.app.core.extractor.FormatSelectorBuilder
 import com.youdrop.app.core.storage.MediaStoreExporter
 import com.youdrop.app.core.storage.ThumbnailStore
 import com.youdrop.app.core.worker.DownloadNotificationManager
+import com.youdrop.app.core.worker.DownloadQueueProcessor
 import com.youdrop.app.core.worker.DownloadQueueService
 import com.youdrop.app.core.worker.DownloadQueueWorker
 import kotlinx.coroutines.CoroutineScope
@@ -780,6 +782,95 @@ class QueueRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Refreshes the signed media links for an existing unfinished task and resumes it from its
+     * saved progress/partial files instead of creating a copy or clearing progress.
+     *
+     * Stored direct URLs and the cached yt-dlp stream session are discarded so the normal
+     * native-then-yt-dlp engine flow re-extracts fresh links; resume markers, `.part`/`.vgstate`
+     * files and the task's format/options are preserved so the transfer continues in place.
+     */
+    fun refreshTaskLink(taskId: String) {
+        runControl {
+            val before = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            if (before == null) {
+                DebugEventLog.record(context, "control", "refresh link ignored missing task=${taskId.take(8)}")
+                return@runControl
+            }
+            if (before.status == TaskStatus.COMPLETED || before.status == TaskStatus.CANCELLED) {
+                DebugEventLog.record(
+                    context,
+                    "control",
+                    "refresh link ignored task=${taskId.take(8)} terminal=${before.status}"
+                )
+                return@runControl
+            }
+            val artifacts = runCatching {
+                DownloadEngineExecutor.inspectResumeArtifacts(context, taskId)
+            }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "refresh",
+                "requested previous=${before.status} progress=${before.progressPercent.toInt()}% " +
+                    "downloaded=${before.downloadedBytes} ${artifacts?.summary ?: "artifacts=unavailable"}"
+            )
+            DebugEventLog.record(
+                context,
+                "control",
+                "refresh link requested task=${taskId.take(8)} status=${before.status}"
+            )
+
+            // Stop any runner currently attached without deleting its sandbox or progress.
+            DownloadEngineExecutor.pauseTask(taskId)
+            val runnerStopped = runCatching {
+                DownloadQueueProcessor.cancelJobAndWait(taskId)
+            }.getOrDefault(true)
+            if (!runnerStopped) {
+                runCatching { dao.pauseTask(taskId) }
+                logTaskDiag(taskId, "refresh", "aborted: active runner did not stop")
+                DebugEventLog.record(
+                    context,
+                    "control",
+                    "refresh link aborted task=${taskId.take(8)} runner=still-running"
+                )
+                return@runControl
+            }
+
+            val cacheCleared = runCatching {
+                val workDir = MediaStoreExporter.getTaskWorkDir(context, taskId)
+                CachedStreamResumer.clearCache(workDir)
+            }.isSuccess
+            val rows = runCatching { dao.requeueForLinkRefresh(taskId) }.getOrDefault(0)
+            DownloadEngineExecutor.resumeTask(taskId)
+            val after = runCatching { dao.getTaskById(taskId) }.getOrNull()
+            logTaskDiag(
+                taskId,
+                "refresh",
+                "applied rows=$rows status=${after?.status} progress=${after?.progressPercent?.toInt()}% " +
+                    "downloaded=${after?.downloadedBytes} cacheCleared=$cacheCleared ${artifacts?.summary.orEmpty()}"
+            )
+            DebugEventLog.record(
+                context,
+                "control",
+                "refresh link applied task=${taskId.take(8)} rows=$rows status=${after?.status} cacheCleared=$cacheCleared"
+            )
+            if (rows > 0) {
+                startQueueWorker()
+                Timber.i(
+                    "QueueRepository: Refreshed links and resumed task %s from %d%%",
+                    taskId,
+                    (after?.progressPercent ?: 0f).toInt()
+                )
+            } else {
+                Timber.i(
+                    "QueueRepository: Refresh link had no effect for %s (status=%s)",
+                    taskId,
+                    after?.status
+                )
+            }
+        }
+    }
+
     fun cancelTask(taskId: String) {
         runControl {
             DownloadEngineExecutor.cancelTask(context, taskId)
@@ -885,38 +976,54 @@ class QueueRepository(private val context: Context) {
 
     fun deleteTask(taskId: String) {
         runControl {
-            val task = dao.getTaskById(taskId)
-            DownloadEngineExecutor.cancelTask(context, taskId)
-            dao.deleteTask(taskId)
-            DownloadNotificationManager.cancelProgressNotification(context, taskId)
+            deleteTaskOnControl(taskId)
+        }
+    }
 
-            task?.let { t ->
-                val uriStr = t.outputFileUri
-                if (!uriStr.isNullOrBlank()) {
-                    try {
-                        val uri = android.net.Uri.parse(uriStr)
-                        if (uri.scheme == "content") {
-                            context.contentResolver.delete(uri, null as String?, null as Array<String>?)
-                        } else if (uri.scheme == "file") {
-                            val filePath = uri.path
-                            if (!filePath.isNullOrBlank()) {
-                                File(filePath).delete()
-                            }
+    /** Batch variant of [deleteTask] used by the Downloads multi-select toolbar. */
+    fun deleteTasks(taskIds: Collection<String>) {
+        val ids = taskIds.distinct()
+        if (ids.isEmpty()) return
+        runControl {
+            ids.forEach { taskId -> deleteTaskOnControl(taskId) }
+            DebugEventLog.record(context, "control", "batch delete applied count=${ids.size}")
+            Timber.i("QueueRepository: Deleted %d tasks from database and storage", ids.size)
+        }
+    }
+
+    private suspend fun deleteTaskOnControl(taskId: String) {
+        val task = runCatching { dao.getTaskById(taskId) }.getOrNull()
+        DownloadEngineExecutor.cancelTask(context, taskId)
+        DownloadQueueWorker.cancelJob(taskId)
+        runCatching { dao.deleteTask(taskId) }
+        DownloadNotificationManager.cancelProgressNotification(context, taskId)
+
+        task?.let { t ->
+            val uriStr = t.outputFileUri
+            if (!uriStr.isNullOrBlank()) {
+                try {
+                    val uri = android.net.Uri.parse(uriStr)
+                    if (uri.scheme == "content") {
+                        context.contentResolver.delete(uri, null as String?, null as Array<String>?)
+                    } else if (uri.scheme == "file") {
+                        val filePath = uri.path
+                        if (!filePath.isNullOrBlank()) {
+                            File(filePath).delete()
                         }
-                    } catch (e: Exception) {
-                        Timber.w(e, "Could not delete media file for %s", taskId)
                     }
-                }
-                val displayPath = t.outputFilePath
-                if (!displayPath.isNullOrBlank()) {
-                    try {
-                        val f = File(displayPath)
-                        if (f.exists()) f.delete()
-                    } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Timber.w(e, "Could not delete media file for %s", taskId)
                 }
             }
-            Timber.i("QueueRepository: Deleted task %s from database and storage", taskId)
+            val displayPath = t.outputFilePath
+            if (!displayPath.isNullOrBlank()) {
+                try {
+                    val f = File(displayPath)
+                    if (f.exists()) f.delete()
+                } catch (_: Exception) {}
+            }
         }
+        Timber.i("QueueRepository: Deleted task %s from database and storage", taskId)
     }
 
     companion object {

@@ -60,6 +60,20 @@ object DownloadQueueProcessor {
         Timber.i("DownloadQueueProcessor: cancelJob %s found=%b cancelled=%b", taskId, job != null, cancelled)
     }
 
+    /**
+     * Cancels the active job for [taskId] (if any) and waits up to [timeoutMs] for its
+     * cancellation handler to finish. Used before requeueing a task from the control lane so an
+     * old run can never race the fresh PENDING row or overwrite it with a failure.
+     */
+    suspend fun cancelJobAndWait(taskId: String, timeoutMs: Long = 5_000L): Boolean {
+        val job = activeJobs[taskId] ?: return true
+        job.cancel(CancellationException("Task $taskId was refreshed or requeued"))
+        return withTimeoutOrNull(timeoutMs) {
+            job.join()
+            true
+        } ?: false
+    }
+
     fun cancelAllJobs() {
         // Do NOT clear the map here: each job removes itself in its finally block after its
         // NonCancellable status handler finishes. Clearing early let the loop launch a second job

@@ -4325,3 +4325,28 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (all unit tests passed, no warnings in edited files).
 - `git diff --check` clean (LF/CRLF warnings only).
 - No live Android device/emulator UI verification; behavior validated via compile, unit tests, and code review. `image_resizer.html` left untouched/untracked; quick-button visibility and playlist FAB placement left unchanged; no APK built/uploaded.
+
+## 2027-01-02 — Refresh Link, Per-Tab Downloads Multi-Select & Quick Download Button Card (`v2`)
+
+### 1. Summary
+
+- Added **Refresh Link** to the 3-dots menu of unfinished Downloads cards (active, queued, paused, failed; completed cards intentionally omit it). It keeps the existing task row, stored progress and partial files, discards stale signed media URLs plus the cached yt-dlp stream session, and requeues the task through the normal native-then-yt-dlp resume flow.
+- Added per-tab **multi-select** on Downloads: long-press any unfinished or completed task card enters selection mode for that tab and selects the card; single taps toggle selection; selected cards get an accent border and check indicator while per-card action buttons/menus hide. Each of the four tabs owns independent selection state and selected IDs.
+- Selection top bar shows an exit/close action, `selected/total` count (e.g. `12/22`), a delete icon enabled when at least one task is selected, and `Select All` / `Deselect All` pill actions. Batch delete removes only tasks selected in the active tab; hardware/system back exits selection mode before leaving Downloads.
+- Renamed the Download Defaults **YouTube Buttons** card to **Quick Download Button** and moved it into its own card directly below the Redownload card and above the main Download Defaults card. Existing quick-button visibility and action defaults remain unchanged.
+
+### 2. Files Changed
+
+- `app/src/main/java/com/youdrop/app/core/database/DownloadDao.kt`: added `requeueForLinkRefresh(id)` updating unfinished rows to `PENDING`, clearing error/speed/eta/connections and stored resolved/direct stream URL/client fields while preserving progress, bytes, segment state, format/options, subtitle state and resume artifacts.
+- `app/src/main/java/com/youdrop/app/core/worker/DownloadQueueProcessor.kt`: added `suspend fun cancelJobAndWait(taskId, timeoutMs = 5_000L)` so the control lane can stop an active task job and wait for its `NonCancellable` cancellation handler before requeueing.
+- `app/src/main/java/com/youdrop/app/core/queue/QueueRepository.kt`: added `refreshTaskLink(taskId)` on the serialized control lane (rejects missing/COMPLETED/CANCELLED rows, pauses/kills active engine process, waits for runner cancellation, clears `CachedStreamResumer` cache in the task work dir, requeues via DAO, clears executor paused flag, wakes queue worker), and added batch `deleteTasks(taskIds)` plus extracted `deleteTaskOnControl`.
+- `app/src/main/java/com/youdrop/app/ui/downloads/DownloadsSelection.kt` (new): pure per-tab `DownloadsTabSelection` state and transitions (`enterAndSelect`, `toggle`, `selectAll`, `deselectAll`, `exit`, `prune`, `countLabel`, `validSelectedIds`).
+- `app/src/main/java/com/youdrop/app/ui/downloads/DownloadsScreen.kt`: per-tab selection state, selection top bar/pills/check composables, `combinedClickable` long-press/tap handling and selected styling on `DownloadCard`/`CompletedDownloadCard`, `Refresh Link` menu item wired to `QueueRepository.refreshTaskLink`, batch delete flow, conditional back handler, hidden Pause/Resume All row while selecting.
+- `app/src/main/java/com/youdrop/app/ui/settings/SettingsScreen.kt`: moved the renamed `Quick Download Button` card between `Redownload` and `Download Defaults`.
+- `app/src/main/java/com/youdrop/app/ui/downloads/DownloadsSelectionTest.kt` (new): tests per-tab isolation, toggle/select/deselect, `12/22` count formatting, stale ID pruning, and empty-tab exit.
+
+### 3. Verification
+
+- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (new unit tests pass; no new warnings in edited files).
+- `git diff --check` clean (LF/CRLF warnings only).
+- No live Android device/emulator UI verification; behavior validated via compile, unit tests, and code review. `image_resizer.html` left untouched/untracked; quick-button visibility and playlist FAB placement left unchanged; no APK built/uploaded.

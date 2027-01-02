@@ -5,9 +5,11 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -107,13 +111,14 @@ fun DownloadsScreen(
     onOpenUrl: (String) -> Unit,
     onOpenFormatPicker: (DownloadTaskEntity) -> Unit
 ) {
-    BackHandler { onNavigateBack() }
-
     val allTasks by queueRepository.allTasks.collectAsState(initial = emptyList())
     val completedTasks by queueRepository.completedTasks.collectAsState(initial = emptyList())
     var selectedTab by remember { mutableIntStateOf(0) }
     var renameTarget by remember { mutableStateOf<DownloadTaskEntity?>(null) }
     var redownloadTarget by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+    var selectionStates by remember {
+        mutableStateOf(List(4) { DownloadsTabSelection() })
+    }
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -144,6 +149,10 @@ fun DownloadsScreen(
                 }
         }
     }
+    val refreshTaskLink: (DownloadTaskEntity) -> Unit = { task ->
+        queueRepository.refreshTaskLink(task.id)
+        Toast.makeText(context, "Refreshing Link", Toast.LENGTH_SHORT).show()
+    }
 
     val unfinishedTasks = remember(allTasks) {
         allTasks.filter { it.status != TaskStatus.COMPLETED && it.status != TaskStatus.CANCELLED }
@@ -173,6 +182,82 @@ fun DownloadsScreen(
             )
     }
 
+    val tabTasks = listOf(
+        unfinishedTasks + completedTasks,
+        activeAndPendingTasks,
+        completedTasks,
+        pausedTasks
+    )
+    val activeTabTasks = tabTasks.getOrElse(selectedTab) { emptyList() }
+    val activeTabIds = remember(activeTabTasks) {
+        activeTabTasks.mapTo(LinkedHashSet()) { it.id }
+    }
+    val activeSelection = selectionStates.getOrElse(selectedTab) { DownloadsTabSelection() }
+    val activeSelectedIds = remember(activeSelection.selectedIds, activeTabIds) {
+        DownloadsSelection.validSelectedIds(activeSelection, activeTabIds)
+    }
+
+    val updateTabSelection: (Int, (DownloadsTabSelection) -> DownloadsTabSelection) -> Unit =
+        { tab, transform ->
+            selectionStates = selectionStates.mapIndexed { index, state ->
+                if (index == tab) transform(state) else state
+            }
+        }
+    val toggleTabSelection: (Int, String) -> Unit = { tab, taskId ->
+        updateTabSelection(tab) { DownloadsSelection.toggle(it, taskId) }
+    }
+    val enterTabSelection: (Int, String) -> Unit = { tab, taskId ->
+        updateTabSelection(tab) { DownloadsSelection.enterAndSelect(it, taskId) }
+    }
+    val exitTabSelection: (Int) -> Unit = { tab ->
+        updateTabSelection(tab) { DownloadsSelection.exit() }
+    }
+    val selectAllInTab: (Int) -> Unit = { tab ->
+        val ids = tabTasks.getOrElse(tab) { emptyList() }.map { it.id }
+        updateTabSelection(tab) { DownloadsSelection.selectAll(it, ids) }
+    }
+    val deselectAllInTab: (Int) -> Unit = { tab ->
+        updateTabSelection(tab) { DownloadsSelection.deselectAll(it) }
+    }
+    val deleteSelectedInTab: (Int) -> Unit = { tab ->
+        val state = selectionStates.getOrElse(tab) { DownloadsTabSelection() }
+        val visibleIds = tabTasks.getOrElse(tab) { emptyList() }.mapTo(LinkedHashSet()) { it.id }
+        val ids = DownloadsSelection.validSelectedIds(state, visibleIds).toList()
+        if (ids.isNotEmpty()) {
+            updateTabSelection(tab) { DownloadsSelection.exit() }
+            queueRepository.deleteTasks(ids)
+            val message = if (ids.size == 1) {
+                "Removed 1 download"
+            } else {
+                "Removed ${ids.size} downloads"
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(allTasks, completedTasks) {
+        val visibleByTab = listOf(
+            (unfinishedTasks + completedTasks).mapTo(LinkedHashSet()) { it.id },
+            activeAndPendingTasks.mapTo(LinkedHashSet()) { it.id },
+            completedTasks.mapTo(LinkedHashSet()) { it.id },
+            pausedTasks.mapTo(LinkedHashSet()) { it.id }
+        )
+        val pruned = selectionStates.mapIndexed { tab, state ->
+            DownloadsSelection.prune(state, visibleByTab.getOrElse(tab) { emptySet() })
+        }
+        if (pruned != selectionStates) {
+            selectionStates = pruned
+        }
+    }
+
+    BackHandler {
+        if (activeSelection.active) {
+            exitTabSelection(selectedTab)
+        } else {
+            onNavigateBack()
+        }
+    }
+
     val theme = AppTheme.colors
     val accent = AppTheme.accent
 
@@ -181,43 +266,55 @@ fun DownloadsScreen(
         containerColor = theme.phoneBg,
         contentColor = theme.textPrimary,
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Downloads",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 21.sp,
-                            color = theme.textPrimary
-                        )
-                        if (activeAndPendingTasks.isNotEmpty()) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Box(
-                                modifier = Modifier
-                                    .background(accent.color, CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = "${activeAndPendingTasks.size} active",
-                                    color = accent.text,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+            if (activeSelection.active) {
+                SelectionTopBar(
+                    countLabel = DownloadsSelection.countLabel(activeSelection, activeTabIds),
+                    selectedCount = activeSelectedIds.size,
+                    totalCount = activeTabIds.size,
+                    onExit = { exitTabSelection(selectedTab) },
+                    onDelete = { deleteSelectedInTab(selectedTab) },
+                    onSelectAll = { selectAllInTab(selectedTab) },
+                    onDeselectAll = { deselectAllInTab(selectedTab) }
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Downloads",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 21.sp,
+                                color = theme.textPrimary
+                            )
+                            if (activeAndPendingTasks.isNotEmpty()) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .background(accent.color, CircleShape)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "${activeAndPendingTasks.size} active",
+                                        color = accent.text,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = theme.textPrimary
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = theme.phoneBg)
-            )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back",
+                                tint = theme.textPrimary
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = theme.phoneBg)
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -228,62 +325,64 @@ fun DownloadsScreen(
                 .animateContentSize()
         ) {
             // Action Pills Bar: "Pause All" & "Resume All"
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(99.dp),
-                    color = theme.cardBg,
-                    border = BorderStroke(1.dp, theme.dividerColor),
-                    modifier = Modifier.clickable { queueRepository.pauseAll() }
+            if (!activeSelection.active) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .height(44.dp)
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = theme.cardBg,
+                        border = BorderStroke(1.dp, theme.dividerColor),
+                        modifier = Modifier.clickable { queueRepository.pauseAll() }
                     ) {
-                        Text(
-                            text = "Pause All",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = theme.textPrimary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(44.dp)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Pause All",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = theme.textPrimary
+                            )
+                        }
                     }
-                }
 
-                Surface(
-                    shape = RoundedCornerShape(99.dp),
-                    color = theme.cardBg,
-                    border = BorderStroke(1.dp, theme.dividerColor),
-                    modifier = Modifier.clickable { queueRepository.resumeAll() }
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .height(44.dp)
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center
+                    Surface(
+                        shape = RoundedCornerShape(99.dp),
+                        color = theme.cardBg,
+                        border = BorderStroke(1.dp, theme.dividerColor),
+                        modifier = Modifier.clickable { queueRepository.resumeAll() }
                     ) {
-                        Text(
-                            text = "Resume All",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = theme.textPrimary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(44.dp)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Resume All",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = theme.textPrimary
+                            )
+                        }
                     }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Text(
+                        text = "${allTasks.size} tasks",
+                        fontSize = 13.sp,
+                        color = theme.textSecondary
+                    )
                 }
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                Text(
-                    text = "${allTasks.size} tasks",
-                    fontSize = 13.sp,
-                    color = theme.textSecondary
-                )
             }
 
             // Scrollable segmented tabs: All, Downloading, Completed, Paused
@@ -381,6 +480,10 @@ fun DownloadsScreen(
                             items(unfinishedTasks, key = { it.id }) { task ->
                                 DownloadCard(
                                     task = task,
+                                    selectionMode = activeSelection.active,
+                                    selected = task.id in activeSelectedIds,
+                                    onToggleSelect = { toggleTabSelection(0, task.id) },
+                                    onLongPressSelect = { enterTabSelection(0, task.id) },
                                     onPause = { queueRepository.pauseTask(task.id) },
                                     onResume = {
                                         if (task.status == TaskStatus.FAILED) {
@@ -393,12 +496,17 @@ fun DownloadsScreen(
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
                                     onRedownload = { handleRedownload(task) },
+                                    onRefreshLink = { refreshTaskLink(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
                             items(completedTasks, key = { it.id }) { task ->
                                 CompletedDownloadCard(
                                     task = task,
+                                    selectionMode = activeSelection.active,
+                                    selected = task.id in activeSelectedIds,
+                                    onToggleSelect = { toggleTabSelection(0, task.id) },
+                                    onLongPressSelect = { enterTabSelection(0, task.id) },
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
@@ -423,6 +531,10 @@ fun DownloadsScreen(
                             items(activeAndPendingTasks, key = { it.id }) { task ->
                                 DownloadCard(
                                     task = task,
+                                    selectionMode = activeSelection.active,
+                                    selected = task.id in activeSelectedIds,
+                                    onToggleSelect = { toggleTabSelection(1, task.id) },
+                                    onLongPressSelect = { enterTabSelection(1, task.id) },
                                     onPause = { queueRepository.pauseTask(task.id) },
                                     onResume = {
                                         if (task.status == TaskStatus.FAILED) {
@@ -435,6 +547,7 @@ fun DownloadsScreen(
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
                                     onRedownload = { handleRedownload(task) },
+                                    onRefreshLink = { refreshTaskLink(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -454,6 +567,10 @@ fun DownloadsScreen(
                             items(completedTasks, key = { it.id }) { task ->
                                 CompletedDownloadCard(
                                     task = task,
+                                    selectionMode = activeSelection.active,
+                                    selected = task.id in activeSelectedIds,
+                                    onToggleSelect = { toggleTabSelection(2, task.id) },
+                                    onLongPressSelect = { enterTabSelection(2, task.id) },
                                     onOpen = { openMediaFile(context, task.outputFileUri, task.isAudioOnly, task.outputExt) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onDelete = { queueRepository.deleteTask(task.id) },
@@ -478,12 +595,17 @@ fun DownloadsScreen(
                             items(pausedTasks, key = { it.id }) { task ->
                                 DownloadCard(
                                     task = task,
+                                    selectionMode = activeSelection.active,
+                                    selected = task.id in activeSelectedIds,
+                                    onToggleSelect = { toggleTabSelection(3, task.id) },
+                                    onLongPressSelect = { enterTabSelection(3, task.id) },
                                     onPause = { },
                                     onResume = { queueRepository.resumeTask(task.id) },
                                     onOpenYouTube = { onOpenUrl(task.url) },
                                     onCancel = { queueRepository.cancelTask(task.id) },
                                     onRename = { renameTarget = task },
                                     onRedownload = { handleRedownload(task) },
+                                    onRefreshLink = { refreshTaskLink(task) },
                                     onCopyDebug = { copyTaskDebug(task) }
                                 )
                             }
@@ -612,6 +734,141 @@ private fun RenameTaskDialog(
             }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SelectionTopBar(
+    countLabel: String,
+    selectedCount: Int,
+    totalCount: Int,
+    onExit: () -> Unit,
+    onDelete: () -> Unit,
+    onSelectAll: () -> Unit,
+    onDeselectAll: () -> Unit
+) {
+    val theme = AppTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(theme.phoneBg)
+    ) {
+        TopAppBar(
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = countLabel,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 21.sp,
+                        color = theme.textPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Selected",
+                        fontSize = 12.sp,
+                        color = theme.textSecondary
+                    )
+                }
+            },
+            navigationIcon = {
+                IconButton(onClick = onExit) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Exit Selection",
+                        tint = theme.textPrimary
+                    )
+                }
+            },
+            actions = {
+                IconButton(
+                    onClick = onDelete,
+                    enabled = selectedCount > 0
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Delete Selected",
+                        tint = if (selectedCount > 0) theme.errorRed else theme.textMuted
+                    )
+                }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = theme.phoneBg)
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp)
+                .padding(bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SelectionActionPill(
+                text = "Select All",
+                enabled = totalCount > 0,
+                onClick = onSelectAll
+            )
+            SelectionActionPill(
+                text = "Deselect All",
+                enabled = selectedCount > 0,
+                onClick = onDeselectAll
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectionActionPill(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val theme = AppTheme.colors
+    Surface(
+        shape = RoundedCornerShape(99.dp),
+        color = theme.cardBg,
+        border = BorderStroke(1.dp, theme.dividerColor),
+        modifier = Modifier.clickable(enabled = enabled) { onClick() }
+    ) {
+        Box(
+            modifier = Modifier
+                .height(36.dp)
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) theme.textPrimary else theme.textMuted
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectionCheck(selected: Boolean) {
+    val theme = AppTheme.colors
+    val accent = AppTheme.accent
+    Box(
+        modifier = Modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .background(if (selected) accent.color else Color.Transparent)
+            .border(
+                width = 1.5.dp,
+                color = if (selected) accent.color else theme.textMuted,
+                shape = CircleShape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Selected",
+                tint = accent.text,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
 }
 
 private enum class MetaBadgeTone { RESOLUTION, NEUTRAL }
@@ -1103,6 +1360,7 @@ private fun taskFailureReason(errorMessage: String?): String {
 private fun queuedEmphasisColor(theme: AppThemePalette): Color =
     if (theme.isDark) Color(0xFFC4C4CC) else theme.textSecondary
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DownloadCard(
     task: DownloadTaskEntity,
@@ -1110,8 +1368,13 @@ fun DownloadCard(
     onResume: () -> Unit,
     onOpenYouTube: () -> Unit,
     onCancel: () -> Unit,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongPressSelect: () -> Unit = {},
     onRename: () -> Unit = {},
     onRedownload: () -> Unit = {},
+    onRefreshLink: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1210,11 +1473,12 @@ fun DownloadCard(
 
     val isFailed = task.status == TaskStatus.FAILED
     val cardShape = RoundedCornerShape(16.dp)
-    val cardBorder = if (isFailed) {
-        if (theme.isDark) Color(0xFF5A2E2C) else theme.errorRed.copy(alpha = 0.35f)
-    } else {
-        theme.dividerColor
+    val cardBorder = when {
+        selected -> accent.color
+        isFailed -> if (theme.isDark) Color(0xFF5A2E2C) else theme.errorRed.copy(alpha = 0.35f)
+        else -> theme.dividerColor
     }
+    val cardBorderWidth = if (selected) 2.dp else 1.dp
     val failureBoxBg = if (theme.isDark) Color(0xFF33201F) else theme.errorRed.copy(alpha = 0.08f)
     val failureBoxText = if (theme.isDark) Color(0xFFFFC2BA) else Color(0xFF9B2C22)
 
@@ -1236,8 +1500,15 @@ fun DownloadCard(
     Surface(
         color = theme.cardBg,
         shape = cardShape,
-        border = BorderStroke(1.dp, cardBorder),
-        modifier = Modifier.fillMaxWidth()
+        border = BorderStroke(cardBorderWidth, cardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = { if (selectionMode) onToggleSelect() },
+                onLongClick = {
+                    if (selectionMode) onToggleSelect() else onLongPressSelect()
+                }
+            )
     ) {
         Box(
             modifier = Modifier
@@ -1333,81 +1604,93 @@ fun DownloadCard(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        when (task.status) {
-                            TaskStatus.PAUSED -> CardActionButton(
-                                onClick = onResume,
-                                contentDescription = "Resume",
-                                tint = pausedText,
-                                iconSize = 22.dp,
-                                icon = Icons.Default.PlayArrow
-                            )
-                            TaskStatus.FAILED -> CardActionButton(
-                                onClick = onResume,
-                                contentDescription = "Retry",
-                                tint = accent.color,
-                                iconSize = 21.dp,
-                                icon = Icons.Default.Refresh
-                            )
-                            else -> CardActionButton(
-                                onClick = onPause,
-                                contentDescription = "Pause",
-                                tint = accent.color,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.Pause
-                            )
-                        }
+                        if (selectionMode) {
+                            SelectionCheck(selected = selected)
+                        } else {
+                            when (task.status) {
+                                TaskStatus.PAUSED -> CardActionButton(
+                                    onClick = onResume,
+                                    contentDescription = "Resume",
+                                    tint = pausedText,
+                                    iconSize = 22.dp,
+                                    icon = Icons.Default.PlayArrow
+                                )
+                                TaskStatus.FAILED -> CardActionButton(
+                                    onClick = onResume,
+                                    contentDescription = "Retry",
+                                    tint = accent.color,
+                                    iconSize = 21.dp,
+                                    icon = Icons.Default.Refresh
+                                )
+                                else -> CardActionButton(
+                                    onClick = onPause,
+                                    contentDescription = "Pause",
+                                    tint = accent.color,
+                                    iconSize = 20.dp,
+                                    icon = Icons.Default.Pause
+                                )
+                            }
 
-                        Box {
-                            CardActionButton(
-                                onClick = { menuExpanded = true },
-                                contentDescription = "More options",
-                                tint = theme.textSecondary,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.MoreVert
-                            )
-                            DropdownMenu(
-                                expanded = menuExpanded,
-                                onDismissRequest = { menuExpanded = false }
-                            ) {
-                                CardMenuItem(
-                                    label = "Link",
-                                    icon = Icons.Default.SmartDisplay,
-                                    tint = accent.color
+                            Box {
+                                CardActionButton(
+                                    onClick = { menuExpanded = true },
+                                    contentDescription = "More options",
+                                    tint = theme.textSecondary,
+                                    iconSize = 20.dp,
+                                    icon = Icons.Default.MoreVert
+                                )
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false }
                                 ) {
-                                    menuExpanded = false
-                                    onOpenYouTube()
-                                }
-                                CardMenuItem(
-                                    label = "Rename",
-                                    icon = Icons.Default.Edit,
-                                    tint = accent.color
-                                ) {
-                                    menuExpanded = false
-                                    onRename()
-                                }
-                                CardMenuItem(
-                                    label = "Remove",
-                                    icon = Icons.Default.Close,
-                                    tint = theme.textSecondary
-                                ) {
-                                    menuExpanded = false
-                                    onCancel()
-                                }
-                                CardMenuItem(
-                                    label = "Redownload",
-                                    icon = Icons.Default.Refresh,
-                                    tint = accent.color
-                                ) {
-                                    menuExpanded = false
-                                    onRedownload()
-                                }
-                                CardMenuItem(
-                                    label = "Copy Debug",
-                                    icon = Icons.Default.ContentCopy,
-                                    tint = theme.textSecondary
-                                ) {
-                                    menuExpanded = false
-                                    onCopyDebug()
+                                    CardMenuItem(
+                                        label = "Link",
+                                        icon = Icons.Default.SmartDisplay,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onOpenYouTube()
+                                    }
+                                    CardMenuItem(
+                                        label = "Refresh Link",
+                                        icon = Icons.Default.Sync,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onRefreshLink()
+                                    }
+                                    CardMenuItem(
+                                        label = "Rename",
+                                        icon = Icons.Default.Edit,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onRename()
+                                    }
+                                    CardMenuItem(
+                                        label = "Remove",
+                                        icon = Icons.Default.Close,
+                                        tint = theme.textSecondary
+                                    ) {
+                                        menuExpanded = false
+                                        onCancel()
+                                    }
+                                    CardMenuItem(
+                                        label = "Redownload",
+                                        icon = Icons.Default.Refresh,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onRedownload()
+                                    }
+                                    CardMenuItem(
+                                        label = "Copy Debug",
+                                        icon = Icons.Default.ContentCopy,
+                                        tint = theme.textSecondary
+                                    ) {
+                                        menuExpanded = false
+                                        onCopyDebug()
+                                    }
                                 }
                             }
                         }
@@ -1447,12 +1730,17 @@ fun DownloadCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CompletedDownloadCard(
     task: DownloadTaskEntity,
     onOpen: () -> Unit,
     onOpenYouTube: () -> Unit,
     onDelete: () -> Unit,
+    selectionMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onLongPressSelect: () -> Unit = {},
     onRename: () -> Unit = {},
     onRedownload: () -> Unit = {},
     onCopyDebug: () -> Unit = {}
@@ -1473,10 +1761,18 @@ fun CompletedDownloadCard(
     Surface(
         color = theme.cardBg,
         shape = cardShape,
-        border = BorderStroke(1.dp, theme.dividerColor),
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) accent.color else theme.dividerColor
+        ),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onOpen() }
+            .combinedClickable(
+                onClick = { if (selectionMode) onToggleSelect() else onOpen() },
+                onLongClick = {
+                    if (selectionMode) onToggleSelect() else onLongPressSelect()
+                }
+            )
     ) {
         Box(
             modifier = Modifier
@@ -1537,65 +1833,69 @@ fun CompletedDownloadCard(
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box {
-                            CardActionButton(
-                                onClick = { menuExpanded = true },
-                                contentDescription = "More options",
-                                tint = theme.textSecondary,
-                                iconSize = 20.dp,
-                                icon = Icons.Default.MoreVert
-                            )
-                            DropdownMenu(
-                                expanded = menuExpanded,
-                                onDismissRequest = { menuExpanded = false }
-                            ) {
-                                CardMenuItem(
-                                    label = "Open",
-                                    icon = Icons.Default.FileOpen,
-                                    tint = accent.color
+                        if (selectionMode) {
+                            SelectionCheck(selected = selected)
+                        } else {
+                            Box {
+                                CardActionButton(
+                                    onClick = { menuExpanded = true },
+                                    contentDescription = "More options",
+                                    tint = theme.textSecondary,
+                                    iconSize = 20.dp,
+                                    icon = Icons.Default.MoreVert
+                                )
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false }
                                 ) {
-                                    menuExpanded = false
-                                    onOpen()
-                                }
-                                CardMenuItem(
-                                    label = "Link",
-                                    icon = Icons.Default.SmartDisplay,
-                                    tint = accent.color
-                                ) {
-                                    menuExpanded = false
-                                    onOpenYouTube()
-                                }
-                                CardMenuItem(
-                                    label = "Rename",
-                                    icon = Icons.Default.Edit,
-                                    tint = accent.color
-                                ) {
-                                    menuExpanded = false
-                                    onRename()
-                                }
-                                CardMenuItem(
-                                    label = "Remove",
-                                    icon = Icons.Default.Delete,
-                                    tint = theme.textSecondary
-                                ) {
-                                    menuExpanded = false
-                                    onDelete()
-                                }
-                                CardMenuItem(
-                                    label = "Redownload",
-                                    icon = Icons.Default.Refresh,
-                                    tint = accent.color
-                                ) {
-                                    menuExpanded = false
-                                    onRedownload()
-                                }
-                                CardMenuItem(
-                                    label = "Copy Debug",
-                                    icon = Icons.Default.ContentCopy,
-                                    tint = theme.textSecondary
-                                ) {
-                                    menuExpanded = false
-                                    onCopyDebug()
+                                    CardMenuItem(
+                                        label = "Open",
+                                        icon = Icons.Default.FileOpen,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onOpen()
+                                    }
+                                    CardMenuItem(
+                                        label = "Link",
+                                        icon = Icons.Default.SmartDisplay,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onOpenYouTube()
+                                    }
+                                    CardMenuItem(
+                                        label = "Rename",
+                                        icon = Icons.Default.Edit,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onRename()
+                                    }
+                                    CardMenuItem(
+                                        label = "Remove",
+                                        icon = Icons.Default.Delete,
+                                        tint = theme.textSecondary
+                                    ) {
+                                        menuExpanded = false
+                                        onDelete()
+                                    }
+                                    CardMenuItem(
+                                        label = "Redownload",
+                                        icon = Icons.Default.Refresh,
+                                        tint = accent.color
+                                    ) {
+                                        menuExpanded = false
+                                        onRedownload()
+                                    }
+                                    CardMenuItem(
+                                        label = "Copy Debug",
+                                        icon = Icons.Default.ContentCopy,
+                                        tint = theme.textSecondary
+                                    ) {
+                                        menuExpanded = false
+                                        onCopyDebug()
+                                    }
                                 }
                             }
                         }

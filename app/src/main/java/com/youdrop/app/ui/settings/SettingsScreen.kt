@@ -1028,6 +1028,26 @@ private fun DownloadDefaultsPage(
 
     Spacer(modifier = Modifier.height(14.dp))
 
+    SettingsCard(title = "Quick Download Button", icon = Icons.Default.SmartDisplay) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            DefaultsSwitchRow(
+                title = "Show Quick Download Button",
+                subtitle = "One-tap button on YouTube video and playlist pages",
+                checked = downloadDefaults.showQuickButton,
+                onCheckedChange = { DownloadDefaults.setShowQuickButton(context, it) }
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            DefaultsOptionRow(
+                label = "Video Card Button Action",
+                options = DownloadDefaults.CARD_ACTION_OPTIONS,
+                selectedKey = downloadDefaults.cardActionMode,
+                onSelect = { DownloadDefaults.setCardActionMode(context, it) }
+            )
+        }
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
     SettingsCard(title = "Download Defaults", icon = Icons.Default.Download) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Text(
@@ -1121,26 +1141,6 @@ private fun DownloadDefaultsPage(
                 text = "Subtitles are embedded as a soft subtitle track; yt-dlp handles subtitles as fallback.",
                 fontSize = 10.sp,
                 color = currentTheme.textMuted
-            )
-        }
-    }
-
-    Spacer(modifier = Modifier.height(14.dp))
-
-    SettingsCard(title = "YouTube Buttons", icon = Icons.Default.SmartDisplay) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            DefaultsSwitchRow(
-                title = "Show Quick Download Button",
-                subtitle = "One-tap button on YouTube video and playlist pages",
-                checked = downloadDefaults.showQuickButton,
-                onCheckedChange = { DownloadDefaults.setShowQuickButton(context, it) }
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            DefaultsOptionRow(
-                label = "Video Card Button Action",
-                options = DownloadDefaults.CARD_ACTION_OPTIONS,
-                selectedKey = downloadDefaults.cardActionMode,
-                onSelect = { DownloadDefaults.setCardActionMode(context, it) }
             )
         }
     }

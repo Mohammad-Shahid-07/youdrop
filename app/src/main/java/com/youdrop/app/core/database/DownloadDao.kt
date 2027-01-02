@@ -270,6 +270,28 @@ interface DownloadDao {
     @Query("UPDATE download_tasks SET status = 'PENDING', progressPercent = 0.0, downloadedBytes = 0, speedText = '', activeConnections = 0, segmentProgressCsv = '', errorMessage = NULL, subtitlesAttached = 0, updatedAt = :updatedAt WHERE id = :id")
     suspend fun resetForRetry(id: String, updatedAt: Long = System.currentTimeMillis()): Int
 
+    /**
+     * Requeues an unfinished task after its signed media URLs were discarded so the executor
+     * re-mints fresh links while keeping progress and partial-file resume state intact.
+     */
+    @Query("""
+        UPDATE download_tasks
+        SET status = 'PENDING',
+            errorMessage = NULL,
+            speedText = '',
+            etaSeconds = -1,
+            activeConnections = 0,
+            resolvedVideoStreamUrl = NULL,
+            resolvedAudioStreamUrl = NULL,
+            directVideoUrl = NULL,
+            directAudioUrl = NULL,
+            directVideoClientKey = NULL,
+            directAudioClientKey = NULL,
+            updatedAt = :updatedAt
+        WHERE id = :id AND status NOT IN ('COMPLETED', 'CANCELLED')
+    """)
+    suspend fun requeueForLinkRefresh(id: String, updatedAt: Long = System.currentTimeMillis()): Int
+
     @Query("UPDATE download_tasks SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun renameTask(id: String, title: String, updatedAt: Long = System.currentTimeMillis()): Int
 
