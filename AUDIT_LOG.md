@@ -4292,23 +4292,3 @@ All four are signed with certificate SHA-256 `21249cb9dc2c2c12f86771ce4aef597b03
 ### 3. Verification
 
 - `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL in 2m 30s` (all unit tests passed).
-
-## 2027-01-02 — Quick Button Visibility Hardening & Playlist Button Placement (`v2`)
-
-### 1. Summary
-
-- Hardened the injected `#idmyt-qfab` quick button so it stays visible on single-video pages in both **Quick** and **Panel** card-action modes.
-- Fixed injected style loss / detached DOM node after YouTube SPA navigation (style element now re-attached when missing; quick FAB recreated/reattached when disconnected).
-- Normalized `cardMode` values in `__youdropConfigure` and `vgUpdateQuickFab()`; `vgApplyCardMode()` now always runs `vgUpdateQuickFab()` even if a card scan throws.
-- Improved playlist card chip placement by skipping single-child menu/action wrappers when resolving the card's horizontal metadata row.
-- Raised the native playlist-page FAB above YouTube's bottom navigation/playlist controls (`72.dp` bottom padding on `PLAYLIST` URLs).
-
-### 2. Files Changed
-
-- `app/src/main/java/com/youdrop/app/core/webview/YouTubeJsScripts.kt`
-- `app/src/main/java/com/youdrop/app/ui/browser/YouTubeBrowserScreen.kt`
-
-### 3. Verification
-
-- `.\gradlew.bat :app:testDebugUnitTest :app:compileDebugKotlin --console=plain` -> `BUILD SUCCESSFUL` (all unit tests passed).
-- Live device UI verification unavailable; changes validated by compile/tests and code path review.
